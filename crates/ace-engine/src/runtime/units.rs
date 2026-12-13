@@ -204,8 +204,8 @@ impl ListenerUnits {
                 listener.local_addr()?.port()
             );
         }
-        let inbound = running.start_inbound(listener, config, monitor)?;
-        running.inbound = Some(inbound);
+        let bound = listener.local_addr()?;
+        running.inbound = Some(running.start_inbound(listener, bound, config, monitor));
         running.start_mapping(config).await;
         Ok(())
     }
@@ -505,13 +505,12 @@ impl Running {
                 .inbound
                 .as_ref()
                 .is_some_and(|inbound| inbound.requested == config.peer_listen);
+        // Bound now, so that a failure changes nothing; peers that dial it wait in its backlog
+        // until the old listener has stopped.
         let replacement = if config.enable_inbound && !keep {
             let listener = bind("peer", config.peer_listen).await?;
-            let monitor = self.monitor.get_or_insert_default().clone();
-            Some(
-                self.start_inbound(listener, config, monitor)
-                    .map_err(|_| BIND_FAILED)?,
-            )
+            let bound = listener.local_addr().map_err(|_| BIND_FAILED)?;
+            Some((listener, bound))
         } else {
             None
         };
@@ -519,12 +518,14 @@ impl Running {
         // external port. Its follower stops first, so it cannot announce a stale port.
         self.mapping.stop().await;
         if !keep {
-            if let Some(mut old) = std::mem::replace(&mut self.inbound, replacement) {
+            if let Some(mut old) = self.inbound.take() {
                 old.tasks.shutdown().await;
             }
+            let monitor = self.monitor.get_or_insert_default().clone();
             // That peers reached the old address says nothing about the new one.
-            if let Some(monitor) = &self.monitor {
-                monitor.listener_moved();
+            monitor.listener_moved();
+            if let Some((listener, bound)) = replacement {
+                self.inbound = Some(self.start_inbound(listener, bound, config, monitor));
             }
         }
         match &self.inbound {
@@ -543,10 +544,10 @@ impl Running {
     fn start_inbound(
         &self,
         listener: TcpListener,
+        bound: SocketAddr,
         config: &Config,
         monitor: Arc<ReachabilityMonitor>,
-    ) -> io::Result<Inbound> {
-        let bound = listener.local_addr()?;
+    ) -> Inbound {
         // Signed handshakes advertise the port we actually listen on.
         ace_swarm::engine_profile::set_listen_port(bound.port());
         let registry = self.shared.seed_registry.clone();
@@ -561,8 +562,6 @@ impl Running {
                 accepting: accepting.clone(),
             }));
             network.set_reachability(Some(monitor.clone()));
-            // A mapping that still runs leads to the listener before this one.
-            network.set_port_mapping(config.port_map_backend, None);
         });
         let mut tasks = RuntimeTasks::default();
         let rechoke = registry.clone();
@@ -593,12 +592,12 @@ impl Running {
                 rechoke.rechoke_all();
             }
         });
-        Ok(Inbound {
+        Inbound {
             requested: config.peer_listen,
             bound,
             monitor,
             tasks,
-        })
+        }
     }
 
     /// Announce the inbound port, map it on the gateway when asked to, and report

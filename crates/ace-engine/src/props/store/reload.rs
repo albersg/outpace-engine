@@ -250,17 +250,28 @@ impl PropertyStore {
         }
         for unit in UNITS {
             let name = unit_name(unit);
-            let pending = pending_of(&self.state(), unit);
+            let current = self.state();
+            let pending = pending_of(&current, unit);
             let stopped = self.stopped_units().contains(name);
-            let skip = match pending.first() {
-                Some(&index) => held.contains(PROPS[index].path),
-                None => !stopped,
-            };
-            if skip || tried.contains(name) {
+            if tried.contains(name) || (pending.is_empty() && !stopped) {
                 continue;
             }
-            // Not held when it was set, so what it names changed since: a file that is gone,
-            // say. Tell the caller instead of leaving it pending in silence.
+            // What was held before and is valid by itself still waits for what holds it.
+            // Otherwise something it names changed since it was set: a file that is gone, say.
+            // Tell the caller, on every reload, instead of leaving it pending in silence.
+            if pending
+                .first()
+                .is_some_and(|&index| held.contains(PROPS[index].path))
+            {
+                let valid = tokio::task::spawn_blocking(move || {
+                    check_units(&current.configured_raw, &pending).is_some()
+                })
+                .await
+                .map_err(|_| ReloadError::Internal)?;
+                if valid {
+                    continue;
+                }
+            }
             crate::alog!(
                 "[props] reload of {name}: the configuration it would run with no longer passes the startup checks; see outpace config check"
             );

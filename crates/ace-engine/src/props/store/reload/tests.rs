@@ -805,11 +805,14 @@ async fn a_missing_file_is_reported_after_another_unit_reloaded() {
     }}))
     .await;
     std::fs::remove_file(&key).unwrap();
-    let (status, body) = fx.reload(None).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert_eq!(body["reloaded"], json!(["relay"]));
-    assert_eq!(
-        body["failed"],
-        json!([{"unit": "srt", "code": "invalid_config", "kept": "previous"}])
-    );
+    // Every time, not only until the reload of the relay has it on record as held.
+    for reloaded in [json!(["relay"]), json!([])] {
+        let (status, body) = fx.reload(None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["reloaded"], reloaded);
+        assert_eq!(
+            body["failed"],
+            json!([{"unit": "srt", "code": "invalid_config", "kept": "previous"}])
+        );
+    }
 }

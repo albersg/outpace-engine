@@ -527,6 +527,7 @@ async fn the_peer_listener_moves_with_everything_that_names_it() {
             let moved = engine.reachability.borrow().clone().unwrap();
             assert!(Arc::ptr_eq(&monitor, &moved));
             until(|| monitor.inbound_peers() > 0).await;
+            until(|| monitor.is_reachable()).await;
             let peers = engine.engine().await["network"]["inbound"].clone();
             assert!(peers["accepted_total"].as_u64() > Some(0), "{peers}");
 
