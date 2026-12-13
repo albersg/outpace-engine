@@ -203,10 +203,11 @@ fn gate(data: &[u8], chunk_size: usize) -> Vec<u8> {
 fn repeats(data: &[u8], chunk_size: usize) {
     let (mut parser, mut filter) = (TsResync::new(), RepeatFilter::new());
     let now = std::time::Instant::now();
-    let (mut pending, mut dropped, mut skipped) = (Vec::new(), 0, false);
+    let mut pending = Vec::new();
     for chunk in data.chunks(chunk_size) {
         let report = parser.push_report(chunk);
         pending.extend_from_slice(&report.bytes);
+        let was_skipping = filter.skipping();
         let output = filter.push(report, now);
         assert!(output.consumed <= pending.len());
         let (mut last, mut kept) = (0, Vec::new());
@@ -223,9 +224,8 @@ fn repeats(data: &[u8], chunk_size: usize) {
             assert!(boundary.output_offset.is_multiple_of(TS_PACKET_LEN));
             last = boundary.output_offset;
         }
-        dropped += output.consumed - kept.len();
-        skipped |= !output.skipped.is_empty() || filter.skipping();
-        assert!(dropped == 0 || skipped);
+        let skipped = was_skipping || filter.skipping() || !output.skipped.is_empty();
+        assert!(skipped || kept.len() == output.consumed);
         pending.drain(..output.consumed);
     }
 }

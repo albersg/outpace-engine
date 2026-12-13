@@ -7,13 +7,13 @@ const AUDIO: u16 = 0x101;
 
 /// Synthetic program: PAT/PMT before each keyframe, video frames of several packets and
 /// one audio packet per frame. Every packet's content is unique to its frame and `seed`.
-struct Source {
+pub(crate) struct Source {
     cc: [u8; 4],
     seed: u64,
 }
 
 impl Source {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self { cc: [0; 4], seed }
     }
 
@@ -38,7 +38,7 @@ impl Source {
     }
 
     /// Frames `range`, with their clock shifted by `offset`.
-    fn frames(&mut self, range: std::ops::Range<u64>, offset: u64) -> Vec<u8> {
+    pub(crate) fn frames(&mut self, range: std::ops::Range<u64>, offset: u64) -> Vec<u8> {
         let mut out = Vec::new();
         for n in range {
             if n % 25 == 0 {
@@ -320,6 +320,142 @@ fn held_data_is_bounded() {
 }
 
 #[test]
+fn a_frame_too_large_to_hold_passes_at_any_read_size() {
+    let mut src = Source::new(1);
+    let mut s = Vec::new();
+    for n in 0..4u64 {
+        let packets = if n == 1 { MAX_HELD / PKT + 10 } else { 5 };
+        for i in 0..packets as u64 {
+            let head = if i == 0 { pes(0xe0, n * FRAME) } else { vec![] };
+            s.extend(src.packet(2, VIDEO, i == 0, &head, n << 32 | i));
+        }
+    }
+    // Goes back to the large frame.
+    let raw = [&s[..], &s[5 * PKT..]].concat();
+    let by_piece = run(&raw);
+    let at_once = run_at(&raw, raw.len(), |_| Duration::ZERO);
+    assert_same(&at_once.bytes, &by_piece.bytes);
+    assert!(at_once.bytes.len() >= 2 * MAX_HELD);
+}
+
+#[test]
+fn new_video_is_kept_when_many_audio_tracks_came_first() {
+    let mut raw = Vec::new();
+    let mut src = Source::new(1);
+    for pid in 0x200..0x208 {
+        raw.extend(src.packet(0, pid, true, &pes(0xc0, 0), u64::from(pid)));
+    }
+    raw.extend(src.frames(0..250, 0));
+    raw.extend(Source::new(2).frames(0..250, 0));
+    let got = run(&raw);
+    assert_same(&got.bytes, &aligned(&raw));
+    assert!(got.skipped.is_empty());
+}
+
+/// Frames where every second video PES has no timestamp.
+fn half_timed(seed: u64, range: std::ops::Range<u64>) -> Vec<u8> {
+    let mut src = Source::new(seed);
+    let mut out = Vec::new();
+    for n in range {
+        for i in 0..5 {
+            let mut head = if i == 0 { pes(0xe0, n * FRAME) } else { vec![] };
+            if i == 0 && n % 2 == 1 {
+                head = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
+            }
+            out.extend(src.packet(2, VIDEO, i == 0, &head, n * 64 + i));
+        }
+    }
+    out
+}
+
+#[test]
+fn video_without_timestamps_is_compared_with_the_frame_before_it() {
+    let s = half_timed(1, 0..400);
+    let frame = 5 * PKT;
+    let raw = [&s[..300 * frame], &s[100 * frame..]].concat();
+    let got = run(&raw);
+    assert_same(&got.bytes, &aligned(&s));
+    assert_eq!(got.skipped.len(), 1);
+    // A copy, then new untimed video, then a clock far ahead.
+    let new = &half_timed(2, 0..400)[121 * frame..122 * frame];
+    let far = half_timed(1, 2_000..2_010);
+    let raw = [&s[..300 * frame], &s[100 * frame..121 * frame], new, &far].concat();
+    let got = run(&raw);
+    let found = got
+        .bytes
+        .chunks(PKT)
+        .filter(|p| new.chunks(PKT).any(|n| n[4..] == p[4..]));
+    assert_eq!(found.count(), 5, "new video is not dropped");
+}
+
+#[test]
+fn a_loss_that_hides_the_cut_is_a_discontinuity() {
+    let s = Source::new(1).frames(0..1000, 0);
+    let cut = key(750) + 40 * PKT;
+    // The copy breaks off and the stream goes on a little after the cut.
+    let raw = [&s[..cut], &s[key(100)..key(725) + 70], &s[key(775)..]].concat();
+    let got = run(&raw);
+    let new = aligned(&s[key(775) + PKT..]);
+    assert!(got.bytes.starts_with(&s[..cut]) && got.bytes.ends_with(&new));
+    // The packet spliced at the loss may get out; the keyframe gate removes it.
+    assert!(got.bytes.len() <= cut + PKT + new.len());
+    assert_eq!(got.gaps, vec![cut]);
+}
+
+#[test]
+fn a_different_frame_at_the_cut_is_kept() {
+    let s = Source::new(1).frames(0..761, 0);
+    let other = Source::new(2).frames(760..800, 0);
+    // Frames up to 760 were shown. The copy stops before 760, and other pictures follow.
+    let last = 6 * PKT;
+    let raw = [&s[..], &s[key(100)..s.len() - last], &other[..]].concat();
+    let got = run(&raw);
+    assert_same(&got.bytes, &aligned(&[&s[..], &other[..]].concat()));
+    assert_eq!(got.gaps, vec![s.len()]);
+}
+
+#[test]
+fn an_unreported_splice_at_the_cut_still_joins() {
+    // Alignment can miss the cut, and then the spliced packet looks like any other.
+    let s = Source::new(1).frames(0..1000, 0);
+    let cut = key(750) + 14 * PKT;
+    let mut shown = s[..cut].to_vec();
+    shown[cut - 60..].fill(0x3a);
+    let now = Instant::now();
+    let mut filter = RepeatFilter::new();
+    let first = filter.push(whole(&shown), now);
+    let rest = filter.push(whole(&s[key(100)..]), now);
+    assert_same(&first.bytes, &shown);
+    assert_eq!(rest.skipped.len(), 1);
+    assert!(rest.boundaries.is_empty(), "{:?}", rest.boundaries);
+    // The damaged frame stays, and new frames follow it.
+    assert!(rest.bytes.ends_with(&s[key(750) + 23 * PKT..]));
+    assert!(rest.bytes.len() <= s.len() - key(750));
+}
+
+#[test]
+fn audio_is_not_held_for_long_while_video_is_missing() {
+    let s = Source::new(1).frames(0..250, 0);
+    let mut src = Source::new(2);
+    let mut filter = RepeatFilter::new();
+    let start = Instant::now();
+    filter.push(whole(&s), start);
+    // The clock restarts with a new picture, and then only audio follows.
+    let mut sent = src.packet(2, VIDEO, true, &pes(0xe0, 10 * FRAME), 1);
+    let mut got = filter.push(whole(&sent), start).bytes;
+    for i in 0..10u64 {
+        let audio = src.packet(3, AUDIO, true, &pes(0xc0, (10 + i) * FRAME), i);
+        got.extend(
+            filter
+                .push(whole(&audio), start + Duration::from_secs(i))
+                .bytes,
+        );
+        sent.extend(audio);
+    }
+    assert_same(&got, &sent);
+}
+
+#[test]
 fn reset_drops_what_was_held_and_still_finds_the_next_repeat() {
     let s = Source::new(1).frames(0..1000, 0);
     let mut filter = RepeatFilter::new();
@@ -411,23 +547,18 @@ fn random_cuts_copies_and_read_sizes_leave_the_original_stream() {
         let got = run_at(&raw, chunk, |_| Duration::ZERO);
         let label = format!("round {round}: cut {cut} from {from} chunk {chunk}");
         assert_eq!(got.skipped.len(), 1, "{label}");
-        let extra = (got.bytes.len() as i64 - want.len() as i64) / PKT as i64;
-        // One cut in 256 puts a byte equal to the sync byte where the next packet is expected.
-        // Alignment then notices a packet late and the exact cut is not found either.
+        // Nothing new is lost, whatever the cut. Where alignment saw no loss, packets of the
+        // copy's first, partial frame get out before its clock shows that it is old.
+        let mut kept = media(&got.bytes).into_iter();
+        let in_order = media(&want).into_iter().all(|w| kept.any(|k| k == w));
+        // One cut in 256 puts a byte equal to the sync byte where the next packet is expected,
+        // and alignment then reports the loss a packet late.
         let late = raw.get(cut - cut % PKT + PKT) == Some(&0x47) && !cut.is_multiple_of(PKT);
-        if whole_frames && !late {
-            // Program tables sent just before a cut may come twice; media may not.
-            assert!((0..=2).contains(&extra), "{label}: {extra} packets");
-            assert!(media(&got.bytes) == media(&want), "{label}");
-        } else {
-            // Packets before the copy's first whole frame may leave, and hide the exact cut:
-            // the stream then goes on at the next new frame.
-            assert!((-30..=30).contains(&extra), "{label}: {extra} packets");
-            assert!(
-                got.bytes
-                    .ends_with(&s[cut + 40 * PKT - cut % PKT..want.len()]),
-                "{label}"
-            );
-        }
+        assert!((in_order && got.gaps.is_empty()) || late, "{label}");
+        let extra = (got.bytes.len() as i64 - want.len() as i64) / PKT as i64;
+        let seen_loss = !cut.is_multiple_of(PKT) && !late;
+        // Program tables sent just before a cut may come twice.
+        let most = if whole_frames || seen_loss { 2 } else { 24 };
+        assert!((0..=most).contains(&extra), "{label}: {extra} packets");
     }
 }

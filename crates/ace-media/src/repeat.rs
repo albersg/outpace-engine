@@ -9,7 +9,7 @@
 //! already sent *and* that whole frame is identical: an encoder that restarts its clock
 //! also reaches old timestamps, with new pictures. The copy is dropped one verified frame at
 //! a time until the packets that preceded the cut come by again, and the stream goes on
-//! right after them. Whatever cannot be shown to be a copy passes through.
+//! where the copy gets past them. Whatever cannot be shown to be a copy passes through.
 //!
 //! Nothing is held back while the clock advances. One frame is held while a copy is being
 //! checked, and the packets around a loss until the next video frame starts, because
@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Frames remembered: 68 s at 60 fps, about 64 KiB.
 const MAX_FRAMES: usize = 4096;
@@ -35,8 +35,14 @@ const MAX_STEP: i64 = 90_000;
 const MAX_SKIPPING: Duration = Duration::from_secs(30);
 /// Most data held back while one frame is checked.
 const MAX_HELD: usize = 8 << 20;
-/// Elementary-stream packets that identify the cut.
-const TAIL: usize = 8;
+/// Longest wait for the next video frame, so audio without video still gets out well before
+/// the upstreams count as stale.
+const MAX_HOLD: Duration = Duration::from_secs(5);
+/// Elementary-stream packets remembered to find the cut in the copy, 8 KiB of hashes. More
+/// than most frames have: what slips out before a repeat is noticed is the rest of one frame.
+const SENT: usize = 1024;
+/// Packets in a row that identify a place among them.
+const MATCH: usize = 8;
 const CLOCK_BITS: u32 = 33;
 
 /// A repeat that was left out.
@@ -115,8 +121,10 @@ enum Expect {
     New,
     /// Held: a copy if the whole frame hashes to this.
     Copy(u64),
-    /// Held: part of a copy that cannot be compared (the frame that was cut).
-    Rest,
+    /// Held: part of a copy, but what was sent before is damaged and cannot be compared.
+    Damaged,
+    /// Held: the frame that was cut. Only the copy has all of it.
+    Cut,
 }
 
 struct Current {
@@ -126,11 +134,19 @@ struct Current {
     expect: Expect,
 }
 
+enum Reached {
+    /// The last packet sent before the cut.
+    End,
+    /// A packet that was not sent, in the frame that was cut.
+    Other,
+}
+
 /// Where the stream was when it went back.
-#[derive(Clone, Copy)]
 struct Cut {
     dts: u64,
-    tail: Option<[u64; TAIL]>,
+    /// The packets sent before it, oldest first. The last ones may already belong to the
+    /// copy, or be spliced, when no loss was reported at the cut.
+    sent: Vec<u64>,
 }
 
 /// The stream is at or before frames already sent.
@@ -140,26 +156,49 @@ struct Behind {
     skipping: Option<SkippedRepeat>,
     /// Frames were forwarded after the cut, so going on from it is a discontinuity.
     forwarded: bool,
+    /// The copy itself lost data, so only the packets before the cut prove a clean join.
+    damaged: bool,
+    /// Index in `cut.sent` that the copy has reached.
+    reached: Option<usize>,
+    /// Part of the frame that was cut has come by again.
+    in_cut: bool,
     looping: bool,
 }
 
 /// Hashes of the latest elementary-stream packets.
 #[derive(Default)]
-struct Tail {
-    hashes: [u64; TAIL],
-    len: usize,
+struct Sent {
+    hashes: Vec<u64>,
+    /// Where the next one goes once `hashes` is full.
+    next: usize,
 }
 
-impl Tail {
+impl Sent {
     fn push(&mut self, hash: u64) {
-        self.hashes[self.len % TAIL] = hash;
-        self.len += 1;
+        if self.hashes.len() < SENT {
+            self.hashes.push(hash);
+        } else {
+            self.hashes[self.next] = hash;
+            self.next = (self.next + 1) % SENT;
+        }
     }
 
-    /// The last [`TAIL`] packets, oldest first.
-    fn last(&self) -> Option<[u64; TAIL]> {
-        let start = self.len.checked_sub(TAIL)?;
-        Some(std::array::from_fn(|i| self.hashes[(start + i) % TAIL]))
+    /// Oldest first.
+    fn to_vec(&self) -> Vec<u64> {
+        let (newer, older) = self.hashes.split_at(self.next);
+        [older, newer].concat()
+    }
+
+    /// Where the last [`MATCH`] packets are in `sent`.
+    fn find_in(&self, sent: &[u64]) -> Option<usize> {
+        let len = self.hashes.len();
+        let back = |n: usize| self.hashes[(self.next + len - 1 - n) % len];
+        if len < MATCH {
+            return None;
+        }
+        (MATCH - 1..sent.len())
+            .rev()
+            .find(|&at| (0..MATCH).all(|n| sent[at - n] == back(n)))
     }
 }
 
@@ -168,6 +207,7 @@ impl Tail {
 pub struct RepeatFilter {
     held: Vec<u8>,
     holding: bool,
+    held_since: Option<Instant>,
     /// Losses inside the undecided data: position and discarded bytes.
     losses: Vec<(usize, usize)>,
     /// State at a loss, until the next video frame tells whether a repeat follows.
@@ -178,7 +218,7 @@ pub struct RepeatFilter {
     behind: Option<Behind>,
     /// When the first repeat since the last new frame was found.
     repeating_since: Option<Instant>,
-    tail: Tail,
+    sent: Sent,
     /// End of the last elementary-stream packet, in the undecided data.
     stream_end: usize,
     video_pid: Option<u16>,
@@ -200,7 +240,7 @@ impl RepeatFilter {
         self.current = None;
         self.behind = None;
         self.repeating_since = None;
-        self.tail = Tail::default();
+        self.sent = Sent::default();
         self.stream_end = 0;
     }
 
@@ -225,9 +265,10 @@ impl RepeatFilter {
         let mut at = base;
         loop {
             while let Some(loss) = losses.next_if(|loss| base + loss.output_offset <= at) {
-                self.cut(&mut out);
-                if !self.skipping() {
-                    self.losses.push((at, loss.discarded_bytes));
+                self.cut(now, &mut out);
+                match &mut self.behind {
+                    Some(behind) if behind.skipping.is_some() => behind.damaged = true,
+                    _ => self.losses.push((at, loss.discarded_bytes)),
                 }
             }
             let Some(packet) = data.get(at..at + TS_PACKET_LEN) else {
@@ -240,17 +281,19 @@ impl RepeatFilter {
             };
             if followed_by_loss {
                 // Cut short and completed with foreign bytes: not worth reading.
-                self.cut(&mut out);
+                self.cut(now, &mut out);
             } else {
                 self.packet(packet, at, now, &mut out);
             }
             at = next;
-        }
-        if self.holding && data.len() - out.consumed > MAX_HELD {
-            self.forward_held(data.len(), &mut out);
-            if let Some(current) = &mut self.current {
-                current.expect = Expect::New;
+            if self.holding && at - out.consumed > MAX_HELD {
+                self.give_up(at, &mut out);
             }
+        }
+        // Checked after reading: what arrives after a stall usually has the next frame.
+        let waited = |since| now.saturating_duration_since(since) >= MAX_HOLD;
+        if self.holding && self.held_since.is_some_and(waited) {
+            self.give_up(data.len(), &mut out);
         }
         if !self.holding {
             out.keep_to(data.len(), &mut self.losses);
@@ -273,9 +316,17 @@ impl RepeatFilter {
         out
     }
 
+    /// The held frame cannot be checked: forward it and the rest of it.
+    fn give_up(&mut self, at: usize, out: &mut RepeatOutput) {
+        self.forward_held(at, out);
+        if let Some(current) = &mut self.current {
+            current.expect = Expect::New;
+        }
+    }
+
     /// The stream was cut after the last packet read. Hold what follows until the next video
     /// frame shows whether the emitter went back.
-    fn cut(&mut self, out: &mut RepeatOutput) {
+    fn cut(&mut self, now: Instant, out: &mut RepeatOutput) {
         if let Some(current) = &mut self.current {
             current.damaged = true;
         }
@@ -285,11 +336,12 @@ impl RepeatFilter {
         if let Some(dts) = self.last_dts {
             self.loss_cut = Some(Cut {
                 dts,
-                tail: self.tail.last(),
+                sent: self.sent.to_vec(),
             });
             // Tables after the last stream packet come again with the copy.
             out.keep_to(self.stream_end, &mut self.losses);
             self.holding = true;
+            self.held_since = Some(now);
         }
     }
 
@@ -302,8 +354,9 @@ impl RepeatFilter {
         if packet[1] & 0x40 != 0 {
             if let [0, 0, 1, id @ 0xbd..=0xfd, rest @ ..] = &packet[payload..] {
                 self.learn(pid, *id);
-                if self.video_pid == Some(pid) {
-                    self.frame(decode_time(rest), at, now, out);
+                // Video without a timestamp is checked together with the frame before it.
+                if let Some(dts) = decode_time(rest).filter(|_| self.video_pid == Some(pid)) {
+                    self.frame(dts, at, now, out);
                 }
             }
         }
@@ -311,8 +364,8 @@ impl RepeatFilter {
             return;
         }
         let hash = packet_hash(packet);
-        self.tail.push(hash);
-        self.stream_end = at + TS_PACKET_LEN;
+        self.sent.push(hash);
+        let before = std::mem::replace(&mut self.stream_end, at + TS_PACKET_LEN);
         if let Some(current) = self
             .current
             .as_mut()
@@ -320,8 +373,12 @@ impl RepeatFilter {
         {
             current.hash = mix(current.hash, hash);
         }
-        if self.back_at_cut() {
-            out.drop_to(at + TS_PACKET_LEN, &mut self.losses);
+        if let Some(reached) = self.follow(hash) {
+            let end = match reached {
+                Reached::End => at + TS_PACKET_LEN,
+                Reached::Other => before,
+            };
+            out.drop_to(end, &mut self.losses);
             self.end_skip(false, out);
             if let Some(current) = &mut self.current {
                 current.expect = Expect::New;
@@ -334,7 +391,9 @@ impl RepeatFilter {
             self.video_pid = Some(pid);
         }
         let count = self.stream_pid_count;
-        if count < self.stream_pids.len() && !self.stream_pids[..count].contains(&pid) {
+        // The last place is kept for the video.
+        let free = self.stream_pids.len() - usize::from(self.video_pid.is_none());
+        if count < free && !self.stream_pids[..count].contains(&pid) {
             self.stream_pids[count] = pid;
             self.stream_pid_count += 1;
         }
@@ -345,16 +404,25 @@ impl RepeatFilter {
         self.behind.as_ref().is_some_and(|b| b.skipping.is_some())
     }
 
-    /// Whether the copy has just reached the last packets sent before the cut.
-    fn back_at_cut(&self) -> bool {
-        let (Some(behind), Some(current)) = (&self.behind, &self.current) else {
-            return false;
-        };
-        behind.skipping.is_some()
-            // The cut can fall in a frame's first packet, so its tail is the frame before.
-            && (0..=MAX_STEP).contains(&clock_delta(current.dts, behind.cut.dts))
-            && behind.cut.tail.is_some()
-            && self.tail.last() == behind.cut.tail
+    /// Follow the copy along what was sent before the cut, and tell when it gets past that.
+    fn follow(&mut self, hash: u64) -> Option<Reached> {
+        let behind = self.behind.as_mut().filter(|b| b.skipping.is_some())?;
+        let current = self.current.as_ref()?;
+        if !(0..=MAX_STEP).contains(&clock_delta(current.dts, behind.cut.dts)) {
+            return None;
+        }
+        let sent = &behind.cut.sent;
+        let next = behind.reached.map(|at| at + 1);
+        if next.is_some_and(|at| sent[at] == hash) {
+            behind.reached = next;
+        } else if behind.in_cut && next.is_some() && !current.damaged {
+            return Some(Reached::Other);
+        } else {
+            behind.reached = self.sent.find_in(sent);
+        }
+        behind.in_cut =
+            current.expect == Expect::Cut && (behind.in_cut || behind.reached.is_some());
+        (behind.reached? + 1 == sent.len()).then_some(Reached::End)
     }
 
     /// Stop dropping: the data from here on is forwarded.
@@ -384,14 +452,8 @@ impl RepeatFilter {
     }
 
     /// A video frame starts at `at`.
-    fn frame(&mut self, dts: Option<u64>, at: usize, now: Instant, out: &mut RepeatOutput) {
+    fn frame(&mut self, dts: u64, at: usize, now: Instant, out: &mut RepeatOutput) {
         self.finish_frame(at, now, out);
-        let Some(dts) = dts else {
-            if !self.skipping() {
-                self.forward_held(at, out);
-            }
-            return;
-        };
         let previous = self.last_dts.replace(dts);
         let went_back = previous.is_some_and(|previous| clock_delta(previous, dts) < 0);
         let loss_cut = self.loss_cut.take();
@@ -401,10 +463,13 @@ impl RepeatFilter {
             self.behind = previous.map(|previous| Behind {
                 cut: loss_cut.unwrap_or_else(|| Cut {
                     dts: previous,
-                    tail: self.tail.last(),
+                    sent: self.sent.to_vec(),
                 }),
                 skipping: None,
                 forwarded: false,
+                damaged: false,
+                reached: None,
+                in_cut: false,
                 looping,
             });
         }
@@ -414,6 +479,7 @@ impl RepeatFilter {
         }
         let expect = self.classify(dts, at, now, out);
         self.holding = expect != Expect::New;
+        self.held_since = self.holding.then_some(now);
         self.current = Some(Current {
             dts,
             hash: 0,
@@ -430,10 +496,16 @@ impl RepeatFilter {
         let hash = (!current.damaged).then_some(current.hash);
         match current.expect {
             Expect::New => {}
-            Expect::Rest => {
+            Expect::Damaged => {
                 out.drop_to(self.stream_end, &mut self.losses);
                 return;
             }
+            Expect::Cut if hash.is_none() || self.behind.as_ref().is_some_and(|b| b.in_cut) => {
+                out.drop_to(self.stream_end, &mut self.losses);
+                return;
+            }
+            // Nothing in it was sent before the cut: another frame with the same timestamp.
+            Expect::Cut => self.forward_held(at, out),
             // A loss inside a copy already under way is the emitter stopping short.
             Expect::Copy(sent) if hash == Some(sent) || (hash.is_none() && self.skipping()) => {
                 // Program tables after it may belong to new video.
@@ -477,10 +549,12 @@ impl RepeatFilter {
         };
         let ahead = clock_delta(behind.cut.dts, dts);
         let skipping = behind.skipping.is_some();
+        let damaged = behind.damaged;
         if !(-MAX_BACK..=0).contains(&ahead) {
             if skipping {
                 out.drop_to(self.stream_end, &mut self.losses);
-                self.end_skip(!(0..=MAX_STEP).contains(&ahead), out);
+                let follows = (0..=MAX_STEP).contains(&ahead) && !damaged;
+                self.end_skip(!follows, out);
             } else {
                 self.forward_held(at, out);
                 self.behind = None;
@@ -493,11 +567,10 @@ impl RepeatFilter {
         {
             behind.looping = true;
         }
-        let sent = if behind.looping {
+        let sent = if ahead == 0 && skipping {
+            return Expect::Cut;
+        } else if ahead == 0 || behind.looping {
             None
-        } else if ahead == 0 {
-            // The frame that was cut: only the copy has all of it.
-            Some(None)
         } else {
             // Latest first: after a clock restart the newer frame is the one on screen.
             let frames = self.frames.iter().rev();
@@ -505,7 +578,7 @@ impl RepeatFilter {
         };
         match sent {
             Some(Some(hash)) => Expect::Copy(hash),
-            Some(None) if skipping => Expect::Rest,
+            Some(None) if skipping => Expect::Damaged,
             _ => {
                 self.forward_held(at, out);
                 Expect::New
