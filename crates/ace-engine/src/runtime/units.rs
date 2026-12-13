@@ -112,6 +112,8 @@ struct Running {
     admission: InboundAdmission,
     relay: Option<RelayUnit>,
     srt: Option<SrtUnit>,
+    /// The last SRT listener ended without confirming its native cleanup, and none followed it.
+    srt_unconfirmed: bool,
     /// The completion of the current SRT listener, for the supervisor that stops the engine
     /// when it ends by itself. `None` while there is none or a reload replaces it.
     srt_completion: watch::Sender<Option<watch::Receiver<bool>>>,
@@ -166,6 +168,7 @@ impl ListenerUnits {
                 shared,
                 relay: None,
                 srt: None,
+                srt_unconfirmed: false,
                 srt_completion: watch::channel(None).0,
                 rtmp: None,
                 inbound: None,
@@ -312,10 +315,7 @@ impl ListenerUnits {
         if let Some(rtmp) = &mut running.rtmp {
             rtmp.stop(deadline).await;
         }
-        let srt = match &mut running.srt {
-            Some(srt) => srt.service.shutdown().await,
-            None => Ok(()),
-        };
+        let srt = running.stop_srt().await;
         running.mapping.tasks.shutdown().await;
         if let Some(inbound) = &mut running.inbound {
             inbound.tasks.shutdown().await;
@@ -464,21 +464,23 @@ impl Running {
         self.srt_completion
             .send_replace(unit.service.completion_receiver());
         self.srt = Some(unit);
+        self.srt_unconfirmed = false;
     }
 
     /// Close the SRT listener and its connections. Broadcasts keep their identity. An error
-    /// means that the native cleanup was not confirmed.
+    /// means that the native cleanup was not confirmed, now or before: that never changes, so
+    /// turning SRT off again must not succeed on that account.
     async fn stop_srt(&mut self) -> io::Result<()> {
         // First, so the supervisor does not take this for an unexpected exit.
         self.srt_completion.send_replace(None);
         if let Some(mut old) = self.srt.take() {
             if let Err(error) = old.service.shutdown().await {
-                crate::alog!("[srt] replaced listener: {error}");
-                // Kept on record: turning SRT off again must not succeed on that account, and
-                // the engine's shutdown reports it too. A new listener takes its place.
-                self.srt = Some(old);
-                return Err(error);
+                crate::alog!("[srt] stopped listener: {error}");
+                self.srt_unconfirmed = true;
             }
+        }
+        if self.srt_unconfirmed {
+            return Err(io::Error::other("srt_cleanup_unconfirmed"));
         }
         Ok(())
     }
