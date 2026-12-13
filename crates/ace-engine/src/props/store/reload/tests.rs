@@ -580,7 +580,7 @@ async fn a_resolver_with_a_token_source_stays_held_through_a_reload() {
 async fn properties_outside_the_listener_units_still_need_a_restart() {
     let fx = fixture("");
     let body = fx
-        .patch(json!({"set": {"cast.enabled": false, "broadcast.sources": {"demo": {"url": "https://source.example/live.ts"}}}}))
+        .patch(json!({"set": {"store.cache.type": "disk", "broadcast.sources": {"demo": {"url": "https://source.example/live.ts"}}}}))
         .await;
     for entry in body["pending"].as_array().unwrap() {
         assert_eq!(entry["needs"], "restart", "{entry}");
@@ -590,7 +590,7 @@ async fn properties_outside_the_listener_units_still_need_a_restart() {
     assert_eq!(body["reloaded"], json!([]));
     assert_eq!(
         body["pending"],
-        json!({"reload": [], "restart": ["broadcast.sources", "cast.enabled"]})
+        json!({"reload": [], "restart": ["store.cache.type", "broadcast.sources"]})
     );
     assert!(fx.store.effective().broadcast_sources.is_empty());
 }
