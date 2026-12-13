@@ -70,7 +70,7 @@ Columns:
 | `stream.hls.startup_timeout_ms` | `OUTPACE_HLS_STARTUP_TIMEOUT_MS` | `uint (ms)` | `45000` | restart | live (new HLS packagers) |  | Longest wait for the startup segments. |
 | `stream.hls.history.max_seconds` | `OUTPACE_HISTORY_SECONDS` | `uint (s)` | `0` | restart | live (new HLS packagers) |  | Retained HLS history (timeshift) per source; 0 is off. |
 | `stream.hls.history.max_bytes` | `OUTPACE_HISTORY_BYTES` | `uint (bytes)` | `134217728` | restart | live (new HLS packagers) |  | History byte budget per HLS source. |
-| `stream.hls.history.total_bytes` | `OUTPACE_HISTORY_TOTAL_BYTES` | `uint (bytes)` | `268435456` | restart | live (now) |  | History byte budget shared by every HLS source. |
+| `stream.hls.history.total_bytes` | `OUTPACE_HISTORY_TOTAL_BYTES` | `uint (bytes)` | `268435456` | now | live (now) |  | History byte budget shared by every HLS source. |
 | `stream.audio.hls_normalize` | `OUTPACE_HLS_AUDIO_NORMALIZE` | `bool` | `false` | restart | live (new sessions) |  | Convert HLS audio to the fixed AAC profile. |
 | `stream.audio.live_normalize` | `OUTPACE_LIVE_AUDIO_NORMALIZE` | `bool` | `false` | restart | live (new sessions) |  | Convert shared live TS audio to the fixed AAC profile. |
 | `stream.audio.ffmpeg_path` | `OUTPACE_FFMPEG_PATH` | `path` | `"ffmpeg"` | restart | live (new sessions) | local-access | FFmpeg executable used for audio conversion. |
@@ -80,18 +80,18 @@ Columns:
 | `peer.seeding.enabled` | `OUTPACE_ENABLE_SEEDING` | `bool` | `true` | restart | live (new sessions) |  | Upload to peers over connections the engine opens. |
 | `peer.inbound.enabled` | `OUTPACE_ENABLE_INBOUND` | `bool` | `true` | restart | reload (peer) |  | Accept inbound peer connections and seed them. |
 | `peer.inbound.adopt` | `OUTPACE_ADOPT_INBOUND` | `bool` | `false` | restart | live (new inbound connections) |  | Offer inbound peers to the live pool as download sources. |
-| `peer.inbound.max_connections` | `OUTPACE_MAX_INBOUND` | `uint (connections)` | `64` | restart | live (now) |  | Most inbound peer connections retained; 0 acts as 1. |
-| `peer.inbound.max_per_stream` | `OUTPACE_MAX_INBOUND_PER_STREAM` | `uint (connections)` | `16` | restart | live (now) |  | Most inbound connections per stream; 0 disables the per-stream cap. |
-| `peer.inbound.max_unchoked` | `OUTPACE_MAX_UNCHOKED` | `uint (peers)` | `8` | restart | live (now) |  | Stable unchoked peers per served stream, plus one optimistic slot. |
+| `peer.inbound.max_connections` | `OUTPACE_MAX_INBOUND` | `uint (connections)` | `64` | now | live (now) |  | Most inbound peer connections retained; 0 acts as 1. |
+| `peer.inbound.max_per_stream` | `OUTPACE_MAX_INBOUND_PER_STREAM` | `uint (connections)` | `16` | now | live (now) |  | Most inbound connections per stream; 0 disables the per-stream cap. |
+| `peer.inbound.max_unchoked` | `OUTPACE_MAX_UNCHOKED` | `uint (peers)` | `8` | now | live (now) |  | Stable unchoked peers per served stream, plus one optimistic slot. |
 | `peer.port_mapping.enabled` | `OUTPACE_ENABLE_PORT_MAPPING` | `bool` | `false` | restart | reload (peer) |  | Map the peer port on the home gateway. |
 | `peer.port_mapping.backend` | `OUTPACE_PORT_MAP_BACKEND` | `enum(auto, upnp, natpmp, none)` | `"auto"` | restart | reload (peer) |  | Gateway protocol used for port mapping. |
 | `peer.port_mapping.external_port` | `OUTPACE_PORT_MAP_EXTERNAL_PORT` | `uint (port)` | `(unset)` | restart | reload (peer) |  | External port requested on the gateway; unset uses the peer port. |
-| `store.seed.max_bytes` | `OUTPACE_SEED_STORE_BYTES` | `uint (bytes)` | `134217728` | restart | live (new stores) |  | Byte ceiling of each shared reseed store. |
-| `store.seed.retention_secs` | `OUTPACE_SEED_RETENTION_SECS` | `uint (s)` | `45` | restart | live (new stores) |  | Recent live data kept for reseeding; 0 keeps the byte bound only. |
-| `store.seed.ttl_secs` | `OUTPACE_SEED_TTL_SECS` | `uint (s)` | `300` | restart | live (now) |  | Idle time after which an ownerless seed entry is evicted; 0 disables the reaper. |
+| `store.seed.max_bytes` | `OUTPACE_SEED_STORE_BYTES` | `uint (bytes)` | `134217728` | now | live (new stores) |  | Byte ceiling of each shared reseed store. |
+| `store.seed.retention_secs` | `OUTPACE_SEED_RETENTION_SECS` | `uint (s)` | `45` | now | live (new stores) |  | Recent live data kept for reseeding; 0 keeps the byte bound only. |
+| `store.seed.ttl_secs` | `OUTPACE_SEED_TTL_SECS` | `uint (s)` | `300` | now | live (now) |  | Idle time after which an ownerless seed entry is evicted; 0 disables the reaper. |
 | `store.cache.type` | `OUTPACE_CACHE_TYPE` | `enum(memory, disk)` | `"memory"` | restart | restart |  | Backend the seed store keeps piece data in. |
 | `store.cache.dir` | `OUTPACE_CACHE_DIR` | `path` | `cache` under the data directory | restart | restart | local-access | Root of the disk cache; wiped at startup. |
-| `store.vod_disk_reserve_bytes` | `OUTPACE_VOD_DISK_RESERVE_BYTES` | `uint (bytes)` | `268435456` | restart | live (new VOD starts) |  | Free space a disk-mode VOD download leaves on the cache filesystem. |
+| `store.vod_disk_reserve_bytes` | `OUTPACE_VOD_DISK_RESERVE_BYTES` | `uint (bytes)` | `268435456` | now | live (new VOD starts) |  | Free space a disk-mode VOD download leaves on the cache filesystem. |
 | `discovery.trackers` | `OUTPACE_TRACKERS` | `list<URL>` | the built-in public tracker | restart | live (new broadcast identities and content-id lookups) |  | Extra trackers to announce to and ask. |
 | `discovery.bootstrap_peers` | `OUTPACE_ACE_PEERS` | `list<IPv4 address>` | `[]` | restart | live (new sessions) |  | Peers every session dials first. |
 | `discovery.tracker_allow_non_global` | `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` | `bool` | `false` | now | live (now) |  | Allow trackers on non-global addresses (env: exact `1`). |

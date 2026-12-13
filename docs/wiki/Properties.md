@@ -304,9 +304,10 @@ objects follow changes that took effect.
 > In this version a change reaches the running engine only for the properties listed under
 > "What takes effect at once" below. Through them a caller can turn off the DNS-rebinding guard
 > (`http.allowed_hosts` set to `*`, or `http.host_check`), add media CORS origins, lift or lower
-> the session cap, change the direct TS startup timeout, and switch the compat, search, cast
-> and metrics routes and the origin-HLS relay on or off. They can also change discovery and
-> broadcast policy at once:
+> the session cap, change the direct TS startup timeout, switch the compat, search, cast
+> and metrics routes and the origin-HLS relay on or off, raise or lower the inbound peer limits,
+> and change the seed store bounds, the HLS history budget and the VOD disk reserve (which can
+> fill memory or the disk). They can also change discovery and broadcast policy at once:
 >
 > - let trackers, transport-file fetches and broadcast pull sources reach private, loopback and
 >   link-local addresses (the `*_allow_non_global` properties), which turns the engine into a
@@ -318,7 +319,7 @@ objects follow changes that took effect.
 >   waits for a restart ([below](#pending-changes));
 > - register every public broadcast with the AceStream catalog (`broadcast.catalog_register`).
 >
-> Every other property, including `http.bind`, the peer settings, `broadcast.sources`,
+> Every other property, including `http.bind`, the other peer settings, `broadcast.sources`,
 > `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is only stored and
 > reported as pending: nothing applies it now, and a restart discards it unless it was saved.
 >
@@ -392,6 +393,14 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `cast.enabled` | The `/cast/*` routes. Off, they answer `404`, except `POST /cast/targets/{target}/stop`, so a cast that is already playing can still be stopped. |
 | `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
 | `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |
+| `stream.hls.history.total_bytes` | The next segment any HLS source keeps in its history. Lowering it drops nothing at once: each source sheds its own oldest history as it adds segments. |
+| `peer.inbound.max_connections` | The next inbound connection. Lowering it closes none: new ones are refused until fewer are open. |
+| `peer.inbound.max_per_stream` | The next inbound peer admitted to a stream. Peers already admitted stay. |
+| `peer.inbound.max_unchoked` | The next rechoke of each served stream, within 10 seconds. |
+| `store.seed.max_bytes` | Seed stores created afterwards, including those of broadcasts admitted later. Running streams and broadcasts keep their store's bounds. |
+| `store.seed.retention_secs` | In-memory live stream stores created afterwards. Running streams keep their window. Broadcasts, VODs and disk stores have no age limit, only the byte cap. |
+| `store.seed.ttl_secs` | The idle-entry reaper at once: its next sweep uses the new time. `0` pauses it, and a nonzero value starts it again. |
+| `store.vod_disk_reserve_bytes` | The free-space check of the next VOD start, or of the next file started in a multi-file VOD. A file that already passed is not checked again while its VOD stays loaded. |
 | `discovery.tracker_allow_non_global` | The next announce or lookup that resolves a tracker list. |
 | `discovery.transport_allow_non_global` | The next transport-file fetch. |
 | `discovery.catalog_hosts` | The next catalog lookup. A lookup already running keeps the hosts it started with. Never contacted in private peer mode. |

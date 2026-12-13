@@ -588,7 +588,7 @@ async fn disk_vod_start_is_refused_with_no_space_when_the_reserve_cannot_fit() {
         p.cache_type = cache_type;
         p.cache_dir = cache.clone();
         // No filesystem has u64::MAX bytes free; a memory store never asks.
-        p.vod_disk_reserve = u64::MAX;
+        p.store_policy.set_vod_disk_reserve(u64::MAX);
         let result = p
             .resolve_vod_inner_with_catalog(&format!("cid:{CID}"), ready(Ok(bytes)))
             .await;
@@ -873,7 +873,7 @@ async fn multi_file_disk_preflight_runs_per_selected_file_not_for_the_torrent() 
         let mut p = provider().with_bep9_content_id_fallback(true);
         p.cache_type = cache_type;
         p.cache_dir = cache.clone();
-        p.vod_disk_reserve = u64::MAX;
+        p.store_policy.set_vod_disk_reserve(u64::MAX);
         // Resolution itself never refuses a multi-file torrent for its aggregate size.
         let vod = p
             .resolve_vod_inner_with_catalog(
@@ -897,6 +897,10 @@ async fn multi_file_disk_preflight_runs_per_selected_file_not_for_the_torrent() 
                     ProviderError::NoSpace(_)
                 ))
             ));
+            // The resolved handle follows a live change: the file was not started yet.
+            p.store_policy.set_vod_disk_reserve(0);
+            let selected = crate::vod_select::select(vod.clone(), Some(2)).await;
+            assert_eq!(selected.unwrap().content_length(), 16_385);
         } else {
             assert_eq!(selected.unwrap().content_length(), 16_385);
         }

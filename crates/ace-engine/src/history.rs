@@ -90,21 +90,30 @@ impl std::error::Error for HlsHistoryError {}
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryBudget {
     used: Arc<AtomicUsize>,
-    max: usize,
+    /// Shared by every clone, so [`Self::set_max`] reaches every packager at its next
+    /// reservation (`stream.hls.history.total_bytes`).
+    max: Arc<AtomicUsize>,
 }
 
 impl HistoryBudget {
     pub(crate) fn new(max: usize) -> Self {
         Self {
             used: Arc::new(AtomicUsize::new(0)),
-            max,
+            max: Arc::new(AtomicUsize::new(max)),
         }
     }
 
+    /// Change the shared maximum. Retained history is never dropped for it: a lower maximum
+    /// refuses new reservations until the packagers' own eviction brings use below it.
+    pub(crate) fn set_max(&self, max: usize) {
+        self.max.store(max, Ordering::Relaxed);
+    }
+
     pub(crate) fn reserve(&self, bytes: usize) -> Option<Charge> {
+        let max = self.max.load(Ordering::Relaxed);
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|total| *total <= self.max)
+                used.checked_add(bytes).filter(|total| *total <= max)
             })
             .ok()?;
         Some(Charge {
@@ -685,6 +694,30 @@ mod tests {
         assert_eq!(status.retained_bytes, 1000);
         assert_eq!(status.first_seq, Some(10));
         assert_eq!(status.last_seq, Some(19));
+    }
+
+    #[test]
+    fn a_changed_shared_maximum_applies_at_the_next_segment() {
+        let now = Instant::now();
+        let budget = HistoryBudget::new(2048);
+        let mut store = HistoryStore::new(config(), budget.clone());
+        for seq in 0..5 {
+            push(&mut store, seq, true, now);
+        }
+        let before = budget.used();
+        assert!(before > 300, "{before}");
+        budget.set_max(300);
+        // The change itself drops nothing.
+        assert_eq!(budget.used(), before);
+        // The next segment sheds this source's oldest history to fit the new maximum.
+        push(&mut store, 5, true, now);
+        assert!(budget.used() <= 300, "{}", budget.used());
+        assert_eq!(store.status(now).last_seq, Some(5));
+        budget.set_max(2048);
+        for seq in 6..10 {
+            push(&mut store, seq, true, now);
+        }
+        assert!(budget.used() > 300, "{}", budget.used());
     }
 
     #[test]

@@ -506,14 +506,22 @@ fn apply_inbound_per_stream_env(
     Ok(())
 }
 
-/// Construct the actual listener domain once, including canonical admission capacity.
-fn inbound_admission_from_config(config: &Config) -> ace_swarm::listen::InboundAdmission {
+/// The inbound limits of `config`.
+pub(crate) fn inbound_policy_from_config(config: &Config) -> ace_swarm::listen::InboundPolicy {
     ace_swarm::listen::InboundPolicy {
         max_inbound: config.max_inbound_peers,
         max_per_stream: config.max_inbound_per_stream,
         max_unchoked: config.max_unchoked,
     }
-    .admission()
+}
+
+/// Construct the actual listener domain once, including canonical admission capacity. Its
+/// limits are the registry's, which `PATCH /properties` changes in place.
+fn inbound_admission_from_config(
+    registry: &ace_swarm::listen::SeedRegistry,
+    config: &Config,
+) -> ace_swarm::listen::InboundAdmission {
+    registry.admission(inbound_policy_from_config(config))
 }
 
 fn validate_descriptor_fallback_entries(entries: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -1040,6 +1048,9 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
         .acestream_services
         .validate(config.peer_policy.is_private())?;
     crate::broadcast::validate_key_labels(config)?;
+    config.hls_history.validate()?;
+    validate_cache_budget(config)?;
+    crate::broadcast::validate_store_fits_profiles(config)?;
     Ok(())
 }
 
@@ -1067,9 +1078,7 @@ pub async fn build_runtime(
     config.startup_buffer.validate()?;
     config.live_recovery.validate()?;
     config.hls.validate()?;
-    config.hls_history.validate()?;
     config.normalization_config().validate()?;
-    validate_cache_budget(&config)?;
     if let Some(relay) = &config.relay {
         relay.validate()?;
     }
@@ -1115,6 +1124,7 @@ pub async fn build_runtime(
 
     // Register enabled providers. Only "ace" exists today; the registry is the path for more.
     let seed_registry = ace_swarm::listen::SeedRegistry::new();
+    seed_registry.set_inbound_policy(inbound_policy_from_config(&config));
     if config.adopt_inbound {
         if config.enable_inbound {
             seed_registry.enable_inbound_adoption();
@@ -1154,6 +1164,9 @@ pub async fn build_runtime(
         config.cache_dir.clone(),
         config.broadcast_options.clone(),
     )?;
+    // Seed store bounds, the VOD reserve and the reaper TTL: shared by the provider, the
+    // broadcasts and the reaper, and updated in place by `PATCH /properties`.
+    let store_policy = crate::store_policy::StorePolicy::from_config(&config);
     let mut key_lookup = None;
     let mut playback_resolvers = None;
     let mut descriptor_fallback = None;
@@ -1167,10 +1180,8 @@ pub async fn build_runtime(
             .with_bootstrap_peers(bootstrap_peers)
             .with_seed_registry(seed_registry.clone())
             .with_broadcast_registry(broadcast_registry.clone())
-            .with_seed_store_bytes(config.seed_store_bytes)
-            .with_seed_store_retention(std::time::Duration::from_secs(config.seed_retention_secs))
-            .with_cache(config.cache_type, config.cache_dir.clone())
-            .with_vod_disk_reserve(config.vod_disk_reserve_bytes);
+            .with_store_policy(store_policy.clone())
+            .with_cache(config.cache_type, config.cache_dir.clone());
         let provider = ace_provider_with_resolvers(provider, &config, Arc::clone(&resolvers))
             .with_seeding_enabled(config.enable_seeding)
             .with_inbound_announce_port_receiver(announce_port_rx.clone())
@@ -1225,7 +1236,7 @@ pub async fn build_runtime(
         // Process trackers select fresh identities only. Resumed announcements use the
         // validated transport's own list, including an empty list.
         trackers: process_trackers,
-        store_bytes: config.seed_store_bytes,
+        store: store_policy.clone(),
         inbound_peer_port: announce_port_rx,
     };
 
@@ -1253,7 +1264,7 @@ pub async fn build_runtime(
         .registry
         .reload_persisted(
             &broadcasts.seed_registry,
-            broadcasts.store_bytes,
+            broadcasts.store_bytes(),
             &source_configs.keys().cloned().collect(),
         )
         .await
@@ -1275,21 +1286,11 @@ pub async fn build_runtime(
 
     // Start maintenance only once fallible construction has succeeded.
     let mut background = RuntimeTasks::default();
-    if config.seed_ttl_secs > 0 {
-        let seed_registry_reap = seed_registry.clone();
-        let ttl = std::time::Duration::from_secs(config.seed_ttl_secs);
-        background.spawn(async move {
-            // Sweep at a fraction of the TTL so an idle entry is reclaimed within ~1.25x the TTL.
-            let interval = (ttl / 4).max(std::time::Duration::from_secs(5));
-            loop {
-                tokio::time::sleep(interval).await;
-                let n = seed_registry_reap.reap(ttl);
-                if n > 0 {
-                    crate::alog!("[seed] reaped {n} idle leech registry entr(y/ies)");
-                }
-            }
-        });
-    }
+    // Runs even with a zero TTL (parked on the watch), so `store.seed.ttl_secs` can start it.
+    background.spawn(crate::store_policy::run_seed_reaper(
+        seed_registry.clone(),
+        store_policy.seed_ttl(),
+    ));
     if config.enable_inbound {
         let rechoke_registry = seed_registry.clone();
         background.spawn(async move {
@@ -1522,6 +1523,8 @@ async fn serve_http_inner(
             origin_hls: Some(origin_hls.clone()),
             hls_as_ts: Some(hls_as_ts.clone()),
             ace_sessions: Some(ace_sessions.clone()),
+            seeds: Some(seed_registry.clone()),
+            store: Some(broadcasts.store.clone()),
             broadcasts: Some(broadcasts.registry.clone()),
             resolvers: playback_resolvers,
             descriptor_fallback,
@@ -1562,7 +1565,7 @@ async fn serve_http_inner(
         );
         let listener_peer_id = ace_wire::handshake::random_peer_id();
         let inbound_registry = seed_registry.clone();
-        let inbound_admission = inbound_admission_from_config(&config);
+        let inbound_admission = inbound_admission_from_config(&seed_registry, &config);
         let listener_identity = identity.clone();
         let listener_reachability = reachability.clone();
         let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));

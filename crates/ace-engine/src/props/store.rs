@@ -11,10 +11,11 @@
 //!
 //! The published properties ([`WIRED`]) are the `http_guards` scope (Host guard, media CORS,
 //! the compat, search, cast and metrics route gates, `compat.ts_startup_timeout_ms` and the
-//! origin-HLS switches), `engine.max_sessions`, the discovery policy (the non-global opt-ins,
-//! catalog hosts, resolvers and attesters, the descriptor fallback bound), the broadcast
-//! policy (source destinations, profiles, catalog registration, key names) and
-//! `diagnostics.seed_debug`. Every other change is stored
+//! origin-HLS switches), `engine.max_sessions`, the shared HLS history budget, the inbound
+//! peer limits, the seed store bounds, reaper TTL and VOD disk reserve, the discovery policy
+//! (the non-global opt-ins, catalog hosts, resolvers and attesters, the descriptor fallback
+//! bound), the broadcast policy (source destinations, profiles, catalog registration, key
+//! names) and `diagnostics.seed_debug`. Every other change is stored
 //! and reported as pending until the next start. Before wired changes are published, the
 //! configuration the engine would then run (its effective values with those changes) is
 //! checked too. If that fails, the wired changes are added one at a time, greedily in
@@ -53,6 +54,14 @@ pub static WIRED: &[&Prop] = &[
     &super::STREAM_ORIGIN_HLS_AS_TS,
     &super::CAST_ENABLED,
     &super::DIAGNOSTICS_METRICS_ENABLED,
+    &super::STREAM_HLS_HISTORY_TOTAL_BYTES,
+    &super::PEER_INBOUND_MAX_CONNECTIONS,
+    &super::PEER_INBOUND_MAX_PER_STREAM,
+    &super::PEER_INBOUND_MAX_UNCHOKED,
+    &super::STORE_SEED_MAX_BYTES,
+    &super::STORE_SEED_RETENTION_SECS,
+    &super::STORE_SEED_TTL_SECS,
+    &super::STORE_VOD_DISK_RESERVE_BYTES,
     &super::DIAGNOSTICS_SEED_DEBUG,
     &super::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL,
     &super::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL,
@@ -185,6 +194,28 @@ fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
         path if path == STREAM_ORIGIN_HLS_AS_TS.path => effective.hls_as_ts = next.hls_as_ts,
         path if path == CAST_ENABLED.path => effective.enable_cast = next.enable_cast,
         path if path == DIAGNOSTICS_METRICS_ENABLED.path => effective.metrics = next.metrics,
+        path if path == STREAM_HLS_HISTORY_TOTAL_BYTES.path => {
+            effective.hls_history.global_max_bytes = next.hls_history.global_max_bytes
+        }
+        path if path == PEER_INBOUND_MAX_CONNECTIONS.path => {
+            effective.max_inbound_peers = next.max_inbound_peers
+        }
+        path if path == PEER_INBOUND_MAX_PER_STREAM.path => {
+            effective.max_inbound_per_stream = next.max_inbound_per_stream
+        }
+        path if path == PEER_INBOUND_MAX_UNCHOKED.path => {
+            effective.max_unchoked = next.max_unchoked
+        }
+        path if path == STORE_SEED_MAX_BYTES.path => {
+            effective.seed_store_bytes = next.seed_store_bytes
+        }
+        path if path == STORE_SEED_RETENTION_SECS.path => {
+            effective.seed_retention_secs = next.seed_retention_secs
+        }
+        path if path == STORE_SEED_TTL_SECS.path => effective.seed_ttl_secs = next.seed_ttl_secs,
+        path if path == STORE_VOD_DISK_RESERVE_BYTES.path => {
+            effective.vod_disk_reserve_bytes = next.vod_disk_reserve_bytes
+        }
         path if path == DIAGNOSTICS_SEED_DEBUG.path => effective.seed_debug = next.seed_debug,
         path if path == DISCOVERY_TRACKER_ALLOW_NON_GLOBAL.path => {
             effective.tracker_allow_non_global = next.tracker_allow_non_global
@@ -228,6 +259,11 @@ pub struct Targets {
     pub origin_hls: Option<Arc<crate::origin_hls::OriginHls>>,
     pub hls_as_ts: Option<Arc<crate::hls_as_ts::HlsAsTs>>,
     pub ace_sessions: Option<Arc<crate::http::AceSessionStore>>,
+    /// Inbound limits (`peer.inbound.max_*`), read at the next accept, admission and rechoke.
+    pub seeds: Option<ace_swarm::listen::SeedRegistry>,
+    /// Seed store bounds, the VOD reserve and the reaper TTL (`store.seed.*`,
+    /// `store.vod_disk_reserve_bytes`).
+    pub store: Option<Arc<crate::store_policy::StorePolicy>>,
     /// The broadcast registry: source policy, profiles, catalog registration, key names.
     pub broadcasts: Option<Arc<crate::broadcast::BroadcastRegistry>>,
     /// The playback provider's resolvers, replaced as a whole when they change.
@@ -282,6 +318,13 @@ impl Targets {
         }
         if let Some(manager) = &self.manager {
             manager.set_max_sessions(config.max_sessions);
+            manager.set_history_total_bytes(config.hls_history.global_max_bytes);
+        }
+        if let Some(seeds) = &self.seeds {
+            seeds.set_inbound_policy(crate::runtime::inbound_policy_from_config(config));
+        }
+        if let Some(store) = &self.store {
+            store.apply(config);
         }
         if let Some(relay) = &self.origin_hls {
             relay.set_accepting(config.managed_hls);

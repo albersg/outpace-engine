@@ -160,7 +160,7 @@ async fn fixed_one_or_four_stream_resource_profile() {
         registry: registry.clone(),
         seed_registry: SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     };
     let before = sample().unwrap();

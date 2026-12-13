@@ -231,7 +231,8 @@ pub struct BroadcastState {
     pub registry: Arc<BroadcastRegistry>,
     pub seed_registry: SeedRegistry,
     pub trackers: Vec<String>,
-    pub store_bytes: u64,
+    /// Seed store bounds; broadcasts admitted later read the current ceiling.
+    pub store: Arc<crate::store_policy::StorePolicy>,
     /// Inbound peer-listener port to advertise via tracker/DHT self-announce for a freshly
     /// minted broadcast — `None` when inbound serving is disabled, since announcing a port
     /// nobody's listening on would just misdirect real peers.
@@ -239,6 +240,11 @@ pub struct BroadcastState {
 }
 
 impl BroadcastState {
+    /// The seed store ceiling a broadcast created now gets (`store.seed.max_bytes`).
+    pub fn store_bytes(&self) -> u64 {
+        self.store.seed_bytes()
+    }
+
     pub async fn attach_source(
         &self,
         name: &str,
@@ -256,7 +262,7 @@ impl BroadcastState {
                 config,
                 &self.seed_registry,
                 &self.trackers,
-                self.store_bytes,
+                self.store_bytes(),
                 self.inbound_peer_port.clone(),
             )
             .await
@@ -288,7 +294,7 @@ impl BroadcastState {
                 name,
                 &self.trackers,
                 &self.seed_registry,
-                self.store_bytes,
+                self.store_bytes(),
                 kind,
             )
             .await?;
@@ -302,7 +308,12 @@ impl BroadcastState {
         name: &str,
     ) -> Result<crate::broadcast::Broadcast, crate::broadcast::BroadcastError> {
         self.registry
-            .mint(name, &self.trackers, &self.seed_registry, self.store_bytes)
+            .mint(
+                name,
+                &self.trackers,
+                &self.seed_registry,
+                self.store_bytes(),
+            )
             .await
     }
 

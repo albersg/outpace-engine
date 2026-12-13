@@ -383,7 +383,7 @@ async fn options51_resumed_announcer_uses_stored_trackers_for_both_keys() {
             registry: registry.clone(),
             seed_registry: seed,
             trackers: process,
-            store_bytes: 8 << 20,
+            store: crate::store_policy::StorePolicy::with_seed_bytes(8 << 20),
             inbound_peer_port: port,
         };
         state.ensure_announcing("synthetic-origin").await.unwrap();

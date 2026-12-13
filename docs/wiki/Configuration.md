@@ -22,9 +22,11 @@ start.
   (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
   (edge) `PATCH /properties` changes some settings while the daemon runs (the `Host` check,
   media CORS, the compat, search, cast and metrics routes, managed HLS origins,
-  `OUTPACE_MAX_SESSIONS`, the discovery and broadcast policy such as catalog hosts, resolvers
-  and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`) and keeps every other change until the
-  next start. [Properties](Properties#what-takes-effect-at-once) lists them. The
+  `OUTPACE_MAX_SESSIONS`, the inbound peer limits, the seed store bounds and reaper, the
+  shared timeshift budget, the VOD disk reserve, the discovery and broadcast policy such as
+  catalog hosts, resolvers and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`) and keeps
+  every other change until the next start.
+  [Properties](Properties#what-takes-effect-at-once) lists them. The
   [Property Reference](Property-Reference) marks each property `now` or `restart`.
   `POST /properties/save` writes those changes to the config file, so they apply after a
   restart too, unless an environment variable or `--set` still sets them: those win over the
@@ -73,8 +75,9 @@ These settings decide what the daemon exposes to the network. Change them delibe
 > **Warning:** the HTTP API has no authentication, and (edge) anyone who can reach it can
 > change settings with `PATCH /properties`. In this version that can turn off the `Host`
 > check, change media CORS, the session cap, the direct TS startup timeout, which compat,
-> search, cast and metrics routes are served and whether the origin-HLS relay accepts new
-> requests (the full list is under
+> search, cast and metrics routes are served, whether the origin-HLS relay accepts new
+> requests, the inbound peer limits, and the memory and disk bounds of the seed store,
+> timeshift history and VOD downloads (the full list is under
 > [What takes effect at once](Properties#what-takes-effect-at-once)), and probe whether local
 > files exist. Changes to any other property are stored but not applied, until the caller saves
 > them with `POST /properties/save`: the next start then applies them, which can mean running

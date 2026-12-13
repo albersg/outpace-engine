@@ -839,7 +839,7 @@ impl AceProvider {
             build_piece_store(
                 piece_length,
                 chunk_length,
-                self.seed_store_bytes,
+                self.store_policy.seed_bytes(),
                 // VOD keeps downloaded pieces for range serving — byte-only, no age bound.
                 None,
                 self.cache_type,
@@ -853,7 +853,7 @@ impl AceProvider {
             Some(files) => Some(super::vod::FilePreflight::new(
                 files.len(),
                 self.cache_dir.clone(),
-                self.vod_disk_reserve,
+                self.store_policy.clone(),
             )),
             None => {
                 self.check_vod_disk_space(&store.0, info.total_length, info.chunk_length)
@@ -903,7 +903,7 @@ impl AceProvider {
             held,
             chunk_length,
             available,
-            self.vod_disk_reserve,
+            self.store_policy.vod_disk_reserve(),
         )
         .map_err(|no_space| {
             crate::alog!(

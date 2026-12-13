@@ -636,6 +636,13 @@ impl StreamManager {
         self.admission.set_max(max);
     }
 
+    /// Change the history byte budget shared by every HLS source
+    /// (`stream.hls.history.total_bytes`). The next segment any source retains is charged
+    /// against the new maximum; a source over it sheds its own oldest history first.
+    pub fn set_history_total_bytes(&self, max: usize) {
+        self.hls_history_budget.set_max(max);
+    }
+
     /// Resolve `id` to a single-file VOD, caching the resolved handle per `(network, id)` so a
     /// whole playback — the HLS manifest plus every segment read — shares one resolution (and, for
     /// the ace provider, one piece cache + one peer discovery) instead of re-resolving per request.
