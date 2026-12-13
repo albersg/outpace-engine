@@ -15,7 +15,8 @@ properties in these places:
 
 The daemon reads the first four at startup. You can read every property over the HTTP API
 ([below](#reading-properties-over-http)) and change any of them there: some changes take effect
-at once, the others are kept and wait for the next start. A restart drops changes made over
+at once, changes to the listeners wait for a [reload](#reloading), and the others are kept and
+wait for the next start. A restart drops changes made over
 HTTP unless you save them to the config file with `POST /properties/save`
 ([below](#saving-to-the-config-file)).
 
@@ -232,13 +233,15 @@ curl 'http://127.0.0.1:6878/properties?prefix=stream.hls,proxy.url'
   `{"value": null, "set": ...}` objects instead of values.
 - `config_file` is the file the daemon read, `null` with `--no-config`. `changed_on_disk` is
   `true` once the file's size or modification time differs from when the daemon read it: the
-  running engine doesn't have those changes until you restart it.
+  running engine doesn't have those changes until you [reload with `reread_file`](#reloading)
+  or restart it.
 - `value` is the configured value. When the running engine still uses another one (a change
-  that waits for a restart), the property's `pending` says so, with the running value as
+  that waits for a reload or a restart), the property's `pending` says so, with the running value as
   `effective` (see [below](#pending-changes)); otherwise `pending` is `null`.
-- `revision` counts the changes made over HTTP since the daemon started, saves that changed the
-  config file included (`0` before the first one). The top-level `pending` lists name every
-  property with a pending change.
+- `revision` counts the changes since the daemon started (`0` before the first one): changes made
+  over HTTP, saves that changed the config file, and each part of the engine a
+  [reload](#reloading) replaced. The top-level `pending` lists name every property with a pending
+  change, under what applies it: `reload` or `restart`.
 - A property whose `source` is `api` also has `saved`: whether the config file holds that value
   (see [Saving to the config file](#saving-to-the-config-file)).
 
@@ -253,7 +256,8 @@ Query parameters:
   `aliases`, `apply` (the planned class: `live`, `reload` or `restart`) with its `effect` or
   `reload_unit`, `applies` (what a change does in this version: `now` if it
   [takes effect at once](#what-takes-effect-at-once) unless it is
-  [held](#pending-changes), `restart` if it stays pending until the next start), `secret`, `local_access`, `api_writable`
+  [held](#pending-changes), `reload` if it waits for a [reload](#reloading), `restart` if it stays
+  pending until the next start), `secret`, `local_access`, `api_writable`
   and `doc`. `outpace config schema` describes the same properties as a host-independent
   reference, so its output differs in places. Among the differences: it has no `api_writable`
   (every property is writable), it uses its own JSON layout (enum values and list items are part
@@ -327,9 +331,27 @@ objects follow changes that took effect.
 > applies. This happens for a dry run and for a request that is then refused too, and every new
 > stream runs it afterwards.
 >
-> Every other property, including `http.bind`, the other peer settings, `broadcast.sources`,
-> `engine.data_dir` and `store.cache.dir`, is only stored and
-> reported as pending: nothing applies it now, and a restart discards it unless it was saved.
+> **With a [reload](#reloading), a caller can move or open listeners at once.** A `PATCH` followed
+> by `POST /engine/reload` can:
+>
+> - bind the HTTP API itself (`http.bind`) to every interface, which exposes all of the above to
+>   the network, or to an address you can't reach. The same goes for RTMP ingest, which has no
+>   password, and for the peer listener;
+> - turn on port mapping, which opens the peer port on your router;
+> - turn on the [resolver relay](Resolvers), SRT ingest or inbound peers, or turn them off;
+> - choose which local file the relay reads its tokens from (`relay.tokens_file`), which file it
+>   signs with (`relay.attestation_key_file`) and which file holds the SRT passphrase
+>   (`broadcast.ingest.srt.passphrase_file`). The contents are never shown, but a caller who can
+>   write a file on this host, or knows what one contains, can make the engine accept it as a
+>   credential. Pointing the attestation key at another 64-hex seed file, such as the
+>   [broadcast key](Broadcasting#key-names), makes the relay sign with it and show its public key.
+>
+> `reread_file` applies whatever the config file says now, so anyone who can write that file can
+> change the running engine too.
+>
+> Every other property, including `broadcast.sources`, `support.sources`, `engine.data_dir` and
+> `store.cache.dir`, is only stored and reported as pending: nothing applies it now, and a restart
+> discards it unless it was saved.
 >
 > **Saving makes every change reach the engine at the next start.** `POST /properties/save`
 > writes changes to the config file ([below](#saving-to-the-config-file)), so after a restart a
@@ -344,9 +366,6 @@ objects follow changes that took effect.
 > as `[props] dry run from api checked local-access <paths>` or
 > `[props] refused write from api checked local-access <paths>`. The log names properties,
 > never values.
->
-> A later version that applies more changes without a restart will let a caller do more at
-> once. Restrict access now rather than then.
 
 (edge) `PATCH /properties` sets and unsets properties in the `api` layer, which wins over every
 other layer, including the environment and `--set`, until the daemon restarts.
@@ -361,7 +380,7 @@ curl -X PATCH http://127.0.0.1:6878/properties \
 {
   "revision": 3,
   "applied": [{"path": "engine.max_sessions", "apply": "live", "effect": "now"}],
-  "pending": [{"path": "http.bind", "needs": "restart", "apply": "reload", "unit": "http"}],
+  "pending": [{"path": "http.bind", "needs": "reload", "apply": "reload", "unit": "http"}],
   "unchanged": ["http.host_check"]
 }
 ```
@@ -417,7 +436,7 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `discovery.transport_allow_non_global` | The next transport-file fetch. |
 | `discovery.catalog_hosts` | The next catalog lookup. A lookup already running keeps the hosts it started with. Never contacted in private peer mode. |
 | `discovery.descriptor_fallback_entries` | The saved-descriptor store. A lower bound drops the oldest entries at once, in memory and on disk; `0` turns the store off (nothing is served or written, a remembered catalog outage is forgotten, and what it holds waits for a later resize); raising it from `0` turns it back on and writes the evictions it put off meanwhile. |
-| `discovery.resolvers`, `discovery.resolver_attesters` | The next lookup during playback. The resolvers are rebuilt, so their caches and down-memory start empty, but the newest key-name pointer and attestation accepted for each name are remembered; a lookup already running keeps the old ones. A `discovery.resolvers` value with `token-file=` or `token-env=` set over HTTP [waits for a restart](#pending-changes). The [resolver relay](Resolvers) keeps the resolvers it started with until the next start. |
+| `discovery.resolvers`, `discovery.resolver_attesters` | The next lookup during playback. The resolvers are rebuilt, so their caches and down-memory start empty, but the newest key-name pointer and attestation accepted for each name are remembered; a lookup already running keeps the old ones. A `discovery.resolvers` value with `token-file=` or `token-env=` set over HTTP [waits for a restart](#pending-changes). The [resolver relay](Resolvers) keeps the resolvers it has until a [reload](#reloading) replaces it for a `relay.*` change, or the next start. |
 | `broadcast.sources_allow_non_global` | Source attachments and reconnects that start afterwards. A source already connected is not dropped. |
 | `broadcast.options` | Identities admitted afterwards. A broadcast that already has an identity keeps the profile it was minted with, its [key label](Broadcasting#key-names) included: another broadcast whose new profile names a label that is still held by `key_label` gets `409 key_label_in_use` until the holder is deleted. |
 | `broadcast.catalog_register` | Switching it on starts registering every announcing public broadcast that is not registered yet. Switching it off stops no registration already started, and a broadcast's own saved request still applies. Never in private peer mode. |
@@ -426,12 +445,19 @@ embedder's private running configuration). They are the ones with `"applies": "n
 
 ### Pending changes
 
-Every other property (`"applies": "restart"`) is accepted and kept, and the running engine goes
-on with its current value until the next start. The response lists it under `pending` with
-`"needs": "restart"` and the property's planned `apply` class from the registry (`live`,
-`reload` or `restart`), which says how later versions will apply it, not how this one does. In `GET /properties` the property has the same `pending`
-object plus `effective`, the value the engine runs now (`null`, with `effective_set`, for a
-secret).
+Every other property is accepted and kept, and the running engine goes on with its current
+value. The response lists it under `pending`, where `needs` says what applies it:
+
+- `reload`: the [next reload](#reloading). These are the listener properties, `"applies": "reload"`
+  in `GET /properties?meta=true`. The entry also has `unit`, the part of the engine that is
+  replaced.
+- `restart`: the next start. The entry's `apply` is the property's planned class from the registry
+  (`live`, `reload` or `restart`), which says how later versions will apply it, not how this one
+  does.
+
+In `GET /properties` the property has the same `pending` object plus `effective`, the value the
+engine runs now (`null`, with `effective_set`, for a secret). `relay.tokens` set over HTTP is
+pending until a reload even if it is the value already in use, so the answer never confirms a guess.
 
 A change can only take effect together with values it depends on. When the configuration the
 engine would run with is invalid until a pending change also applies, the changes in the table
@@ -440,7 +466,9 @@ property that makes the configuration valid when applied together with the held 
 the held change needs several of them at once, `blocked_by` lists every other pending
 property. When several changes from the table can't all apply together, they're tried one at
 a time in the order of the table, and each one that still works is kept. So a change can be
-held because of one listed above it, even though it would work on its own.
+held because of one listed above it, even though it would work on its own. Listener changes are
+checked in the same way, one part of the engine at a time, against what the engine runs: if the
+new relay settings can't run, a reload leaves the relay alone and still applies the others.
 
 A change from the table can also be held when no other property is pending, because the running
 configuration itself rules it out: an embedder's private peer mode holds `compat.search.enabled`.
@@ -465,9 +493,6 @@ next start. A value without those options applies at once, and so does unsetting
 to return to the resolvers the engine started with, tokens included. While a value is held, the
 engine keeps using the resolvers it has.
 
-A pending entry for a property whose `apply` class is `reload` also has `unit`, the part of
-the engine a later version will reload for it.
-
 A restart applies only what the config file, the environment and `--set` say. To keep a change
 made over HTTP, save it to the config file (next section).
 
@@ -482,6 +507,7 @@ Errors are JSON and never repeat a value:
 | `403` | `host_guard_off` | A browser sent it (the request has an `Origin` header) while `http.allowed_hosts` contains `*`. Checked after `cross_origin`. |
 | `404` | `unknown_property` | A name no property has; `errors` lists them. |
 | `409` | `revision_conflict` | `if_revision` isn't the current revision. |
+| `409` | `reload_in_progress` | A [reload](#reloading) is running. Try again when it has finished. |
 | `413` | `body_too_large` | The body is over 512 KiB. |
 | `415` | `unsupported_media_type` | The request has no `Content-Type: application/json`. |
 | `422` | `validation_failed` | A wrong type or a rule broken; `errors` lists `{"path", "code", "message"}`, with `paths` when a rule involves several properties. |
@@ -502,6 +528,108 @@ engine and pass the `Host` check too. On a network whose DNS you don't trust, se
 [Strict mode](Configuration#strict-mode)). None of this replaces the warning above: it only
 stops web pages, not someone who can reach the API directly.
 
+## Reloading
+
+(edge) `POST /engine/reload` applies the changes that wait for a reload to the running engine: it
+replaces the listeners whose settings changed, and nothing else. Playback, broadcasts, the node
+identity and the DHT keep running.
+
+```bash
+curl -X PATCH http://127.0.0.1:6878/properties \
+  -H 'Content-Type: application/json' -d '{"set": {"http.bind": "127.0.0.1:7878"}}'
+curl -X POST http://127.0.0.1:6878/engine/reload
+```
+
+```json
+{
+  "revision": 5,
+  "applied": [],
+  "reloaded": ["http"],
+  "failed": [],
+  "pending": {"reload": [], "restart": []}
+}
+```
+
+The answer arrives on the connection that asked, after everything else has finished. From then on
+the API is on the new address. With nothing to apply, the answer is `200` with empty lists.
+
+The body is optional. With one, send `Content-Type: application/json`:
+
+- `reread_file`: `true` to read the [config file](#which-file) again first, so you can edit it
+  and apply it without a restart. Its listener changes are reloaded, changes to the properties
+  that [take effect at once](#what-takes-effect-at-once) apply too and are listed under
+  `applied`, and the rest become pending. Values set over HTTP, `--set` and the environment still
+  win over the file. A file that is broken or gives an invalid configuration is refused with `422`
+  and nothing changes, not even what was already pending.
+
+| Part (`reloaded`) | Properties | What happens |
+| --- | --- | --- |
+| `relay` | `relay.*` | The [resolver relay](Resolvers) is replaced, after requests it is answering finish (a few seconds at most). It then uses the current `discovery.resolvers`. Its address stays open when only other settings change. |
+| `srt` | `broadcast.ingest.srt.*` | SRT publishers are disconnected and have to reconnect. Their broadcasts keep their ids and continue when they do. |
+| `rtmp` | `broadcast.ingest.rtmp.bind` | New publishers use the new address. Publishers already connected keep publishing. |
+| `peer` | `peer.listen`, `peer.inbound.enabled`, `peer.port_mapping.*` | The inbound listener moves and the new port is announced and mapped. Peers that connected to the old address are dropped and can dial again; connections the engine opened, and playback, are unaffected. A port-mapping change alone replaces only the mapping. |
+| `http` | `http.bind` | Always last. New connections go to the new address. Connections to the old one, streams included, keep running until they end. |
+
+Every new address is opened before the old one closes. If that fails, the part keeps running as it
+was, its changes stay pending, and the others still apply. The answer is then `500`:
+
+```json
+{
+  "error": {"code": "reload_failed"},
+  "revision": 5,
+  "applied": [],
+  "reloaded": ["relay"],
+  "failed": [{"unit": "http", "code": "bind_failed", "kept": "previous"}],
+  "pending": {"reload": ["http.bind"], "restart": []}
+}
+```
+
+`code` is `bind_failed` (the address can't be opened; the log says why), `invalid_config` (the SRT
+settings or passphrase file can't be used), `listen_failed` or `start_failed` (the new listener
+opened but didn't start), or `shutting_down`. `kept` is `previous` when the old listener still
+runs, and `none` in the rare case that it is gone: a `listen_failed` after changing SRT settings
+on the same address, or a relay that failed to start. Reload again, or restart.
+
+Things to know:
+
+- **The same port on another interface can fail.** On Linux, `127.0.0.1:6878` to `0.0.0.0:6878`
+  gives `bind_failed`, because the old address is still open while the new one is tried. Move to
+  another port, or save the change and restart.
+- **New contents of a tokens or passphrase file aren't noticed.** The SRT passphrase file is read
+  again whenever the `srt` part is replaced, and `relay.tokens_file` when `relay.tokens` or
+  `relay.tokens_file` changed. If you only edit the file, restart, or point the property at a file
+  with another name and reload. `relay.attestation_key_file` is compared by key, so a reload with
+  `reread_file` does pick up a new one.
+- **A cast that is playing** keeps its old URL. If the TV reconnects after `http.bind` moved, start
+  the cast again.
+- **One reload at a time.** While one runs, another reload, `PATCH` and save get
+  `409 reload_in_progress`. A reload finishes even if the client that asked hangs up.
+
+### Reloading with SIGHUP
+
+On Linux, macOS and the BSDs, `SIGHUP` does the same as `POST /engine/reload` with `reread_file`:
+
+```bash
+kill -HUP "$(pidof outpace)"            # or: docker kill --signal=HUP outpace
+```
+
+The result is in the log, on lines that start with `[props]`. When the daemon runs in a terminal
+and the terminal closes, that still ends it. Windows has no such signal; use the HTTP API.
+
+### Reload errors
+
+`POST /engine/reload` has the same protection against web pages as `PATCH`, and these errors:
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400` | `invalid_json`, `invalid_request` | The body isn't JSON, or isn't an object with only `reread_file` as `true` or `false`. |
+| `403` | `cross_origin`, `host_guard_off` | As for [`PATCH`](#errors). |
+| `409` | `reload_in_progress` | Another reload is running. |
+| `413`, `415` | `body_too_large`, `unsupported_media_type` | As for [`PATCH`](#errors). |
+| `422` | `config_file_invalid` | `reread_file`: the file can't be read or isn't a valid config file. The message gives the line, not the file's path. |
+| `422` | `validation_failed` | `reread_file`: the file gives an invalid configuration; `errors` as for `PATCH`. |
+| `500` | `reload_failed` | At least one part didn't reload, as above. |
+
 ## Saving to the config file
 
 (edge) `POST /properties/save` writes changes made over HTTP to the
@@ -510,7 +638,8 @@ environment or `--set` still sets them (the response lists those under `shadowed
 Saving changes nothing in the running engine: it applies nothing, and every property keeps its
 running value. A property set over HTTP also keeps its `api` source; a property whose value
 came only from the file, and that a save removes or a forced save finds changed, reports its new
-source and a [pending](#pending-changes) change until the restart.
+source and a [pending](#pending-changes) change until a [reload](#reloading) (listener properties
+only) or the restart.
 
 ```bash
 curl -X POST http://127.0.0.1:6878/properties/save
@@ -550,7 +679,7 @@ variable or flag to let the saved value apply. A property set over HTTP reads
 `"saved": true` in `GET /properties` once the file holds its value, and a save in `overrides`
 mode skips it until it changes again. The flag compares with the file as the daemon last read or
 saved it, not with the disk: after you edit the file by hand it can still read `true` for a
-value you removed, until a forced save or a restart reads the file again (`config_file.changed_on_disk`
+value you removed, until a forced save, a reload with `reread_file` or a restart reads the file again (`config_file.changed_on_disk`
 shows the edit). With nothing to write or remove, the file isn't touched.
 
 How the file is written:

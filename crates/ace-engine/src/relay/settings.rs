@@ -1,4 +1,5 @@
-//! The relay's settings (`OUTPACE_RESOLVER_*`), read once at startup.
+//! The relay's settings (`OUTPACE_RESOLVER_*`), read at startup, and again when a change to
+//! them is checked or reloaded.
 
 use ace_resolve::attest::AttestationKey;
 use sha2::{Digest, Sha256};

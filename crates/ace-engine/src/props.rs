@@ -9,8 +9,8 @@
 //! takes each variable name from here, and [`annotate_env_error`] makes every configuration
 //! error name the property next to its variable. [`layers`] adds the config file, the image
 //! defaults file and `--set` beneath and above the environment; [`report`] renders the
-//! registry and the layers for `outpace config`. The apply classes are metadata for the later
-//! steps (HTTP API, reload); nothing reads them at runtime yet.
+//! registry and the layers for `outpace config`. [`store`] reads the apply classes: a live
+//! change applies when written, a reload one with `POST /engine/reload` ([`store::reload`]).
 
 pub mod api;
 pub mod layers;

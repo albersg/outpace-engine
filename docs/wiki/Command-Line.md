@@ -197,14 +197,17 @@ then exits `0` if it does and `1` if it doesn't. Use it for container and servic
 on systems without `curl`, such as the minimal image.
 
 ```bash
-outpace healthcheck                       # probes http.bind, else 127.0.0.1:6878
+outpace healthcheck                       # probes the address the daemon listens on
 outpace healthcheck --addr 127.0.0.1:7000 --timeout 5
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--addr IP:PORT` | The HTTP API to probe. Defaults to `http.bind` as the daemon would read it: from the image defaults file, the config file, `OUTPACE_BIND` and `--set`, in that order of precedence. A wildcard bind (`0.0.0.0` or `[::]`) is probed on loopback. |
+| `--addr IP:PORT` | The HTTP API to probe. (edge) Defaults to the address the daemon recorded in `http-addr` in its [data directory](Configuration), which follows a [reload](Properties#reloading) that moved it. Without that file, and before edge, it defaults to `http.bind` as the daemon would read it: from the image defaults file, the config file, `OUTPACE_BIND` and `--set`, in that order of precedence. A wildcard bind (`0.0.0.0` or `[::]`) is probed on loopback. |
 | `--timeout SECONDS` | How long to wait for the connection and the response. Default `3`. |
+
+Run it with the daemon's `OUTPACE_DATA_DIR` or config file, so it finds that data directory. If
+another daemon used the directory last, pass `--addr`.
 
 It reads the startup layers but validates only `http.bind`, and doesn't start anything. A
 config file that can't be read or parsed makes it fail, as it makes the daemon fail.
@@ -227,7 +230,7 @@ outpace config schema --format markdown
 | `show --prefix PATH` | Only properties at or under `PATH`, on dotted-segment boundaries. Repeat it for several. An unknown prefix is an error. |
 | `show --layers` | Under each property, list its built-in default and every layer that sets it, with the config file's line number. |
 | `check` | Read the defaults file, the config file, the environment and `--set`, and validate them together exactly as `serve` would. Exits `0` and prints `outpace config: valid (...)`, or exits `1` with the error. It doesn't check what only happens at startup, such as whether a port is free or the disk cache directory is usable. |
-| `schema` | Print the property registry: path, variable, type, unit, default, `applies` (how a change over HTTP applies in this version: `now` or `restart`), the planned `apply` class (`live`, `reload` or `restart`), and the `secret` and `local_access` flags. The [Property Reference](Property-Reference) is its Markdown output. |
+| `schema` | Print the property registry: path, variable, type, unit, default, `applies` (how a change over HTTP applies in this version: `now`, `reload` or `restart`), the planned `apply` class (`live`, `reload` or `restart`), and the `secret` and `local_access` flags. The [Property Reference](Property-Reference) is its Markdown output. |
 | `schema --format json\|markdown` | JSON (the default) or a Markdown table. `schema` reads no config file. |
 
 

@@ -185,7 +185,7 @@ The counters above are examples; the config values are the defaults.
 | `network.port_mapping` | `{"enabled": false, "state": "disabled"}` unless UPnP or NAT-PMP mapping runs. Otherwise the configured `backend`, the `state`, the `protocol` in use, `external_ip`, `external_port`, `lease_seconds`, `last_refresh_unix`, `expires_unix` and `last_error`. See [NAT and Port Mapping](NAT-and-Port-Mapping#checking-the-mapping-from-the-api). |
 | `traffic` | Media moved since the engine started, split by kind (see [Traffic totals](#traffic-totals)). |
 | `network.dht` | Mainline DHT activity: `enabled`, `disabled_reason` (`private` or `proxy`), `cached_nodes`, `bootstrap`, `lookups_started`, `lookups_in_flight` and the Unix times of the last answer (`last_response_unix`) and of the last answer that carried peers or a key-name record (`last_success_unix`), `null` until one arrives. See [NAT and Port Mapping](NAT-and-Port-Mapping#dht-state). |
-| `properties` | (edge) The properties `revision` and the `pending` lists of [properties](Properties#reading-properties-over-http) waiting for a reload or restart. `{"revision": 0, "pending": {"reload": [], "restart": []}}` until the first `PATCH /properties`. |
+| `properties` | (edge) The properties `revision` and the `pending` lists of [properties](Properties#reading-properties-over-http) waiting for a [reload](Properties#reloading) or a restart. `{"revision": 0, "pending": {"reload": [], "restart": []}}` until the first `PATCH /properties`. |
 
 #### Traffic totals
 

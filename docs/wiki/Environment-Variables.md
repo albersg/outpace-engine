@@ -12,7 +12,8 @@ config file and the image defaults file, and `--set` outranks the variable; see
 [Property Reference](Property-Reference) lists every property with its type and default.
 
 Restart the daemon after any change to a variable. (edge) The same settings can also be changed
-over HTTP while the daemon runs; a few apply at once and the rest at the next start. See
+over HTTP while the daemon runs; some apply at once, the listener settings with a
+[reload](Properties#reloading) and the rest at the next start. See
 [Properties](Properties#changing-properties-over-http) and the
 [Property Reference](Property-Reference). Booleans accept exactly `1`, `true`, `0` or `false`.
 Variables marked "exact `1`" turn on only for the string `1`. **Avail.** says where a variable

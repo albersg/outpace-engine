@@ -1,6 +1,7 @@
 //! The properties API (design sections 4.2, 4.3 and 4.5): `GET /properties`,
-//! `GET /properties/{path}`, `GET /properties/defaults`, `PATCH /properties`, and the
-//! `properties` object of `GET /engine`.
+//! `GET /properties/{path}`, `GET /properties/defaults`, `PATCH /properties`,
+//! `POST /properties/save`, `POST /engine/reload`, and the `properties` object of
+//! `GET /engine`.
 //!
 //! Every entry is built when a revision is committed ([`super::store::PropertyStore`]), from
 //! the layers, the environment and the configured [`Config`]. A read only filters the
