@@ -1,0 +1,81 @@
+name: macOS capacity retry
+
+# GitHub sometimes cancels a hosted macOS job before any runner picks it up ("The job was not
+# acquired by Runner of type hosted even after multiple attempts"). Since Dec 2026 this has hit
+# about 7% of macos-26 and 5% of macos-15 jobs. It says nothing about the code but turns the
+# check red (#780).
+#
+# When a watched run finishes, this reruns its failed jobs, but only when every job that did not
+# pass was cancelled that way. A real failure, a timeout, or a run superseded by a newer push is
+# left alone. Each run gets at most two retries. No code from the run is checked out here.
+on:
+  workflow_run:
+    workflows: [CI, Service managers, Portability]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  retry:
+    name: Retry runner-capacity cancellations
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+    steps:
+      - name: Rerun if every failure is a runner-capacity cancellation
+        run: |
+          set -euo pipefail
+
+          # A run whose pull request or ref has moved on is stale; the newer run is what counts.
+          # The pull request lookup uses the head repository's owner, so fork branches match. The
+          # commits lookup takes a branch or a tag (a manual run can be on either). `-f` encodes
+          # the names.
+          if [ "$EVENT" = pull_request ]; then
+            current=$(gh api -X GET "repos/$REPO/pulls" -f state=open \
+              -f head="$HEAD_OWNER:$HEAD_BRANCH" --jq '.[0].head.sha // empty')
+          else
+            current=$(gh api -X GET "repos/$REPO/commits" -f sha="$HEAD_BRANCH" -f per_page=1 \
+              --jq '.[0].sha // empty') || current= # deleted ref
+          fi
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "Run is for $HEAD_SHA but the head is now '${current:-none}'; skipping."
+            exit 0
+          fi
+
+          jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+                  | "\(.id) \(.conclusion) \(.runner_name // "")"')
+          if [ -z "$jobs" ]; then
+            echo "No failed jobs."
+            exit 0
+          fi
+
+          while read -r id conclusion runner; do
+            if [ "$conclusion" != cancelled ] || [ -n "$runner" ]; then
+              echo "Job $id ended '$conclusion' on runner '${runner:-none}'; not a capacity cancellation."
+              exit 0
+            fi
+            if ! gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message' \
+                | grep -q 'not acquired by Runner'; then
+              echo "Job $id was cancelled for another reason; skipping."
+              exit 0
+            fi
+          done <<< "$jobs"
+
+          echo "Every failed job was cancelled for runner capacity; rerunning them."
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
