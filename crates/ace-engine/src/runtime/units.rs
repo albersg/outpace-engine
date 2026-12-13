@@ -474,6 +474,9 @@ impl Running {
         if let Some(mut old) = self.srt.take() {
             if let Err(error) = old.service.shutdown().await {
                 crate::alog!("[srt] replaced listener: {error}");
+                // Kept on record: turning SRT off again must not succeed on that account, and
+                // the engine's shutdown reports it too. A new listener takes its place.
+                self.srt = Some(old);
                 return Err(error);
             }
         }

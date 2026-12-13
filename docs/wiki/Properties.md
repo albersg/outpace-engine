@@ -591,7 +591,8 @@ be written to the data directory, where `outpace healthcheck` looks for it), `li
 didn't confirm that it closed), or `shutting_down`. `kept` is `previous` when the old listener still
 runs, and `none` in the rare case that it is gone: a `listen_failed` after changing SRT settings
 on the same address, or a relay that failed to start. Fix the settings or put the old ones back, then reload again; a
-reload always tries a stopped part again.
+reload always tries a stopped part again. `cleanup_failed` repeats until SRT is turned on again or
+the engine restarts.
 
 Things to know:
 
