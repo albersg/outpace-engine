@@ -271,9 +271,9 @@ async fn vod_manifest_serves_a_terminated_vod_playlist() {
     assert_eq!(
         segments,
         [
-            "/vod/memvod/x/seg/0.ts",
-            "/vod/memvod/x/seg/1.ts",
-            "/vod/memvod/x/seg/2.ts"
+            "/vod/memvod/x/seg/0.ts?segment_packets=3",
+            "/vod/memvod/x/seg/1.ts?segment_packets=3",
+            "/vod/memvod/x/seg/2.ts?segment_packets=3"
         ]
     );
     assert!(text.trim_end().ends_with("#EXT-X-ENDLIST"));
@@ -665,9 +665,9 @@ async fn vod_hls_selector_round_trips_from_manifest_into_every_segment() {
     assert_eq!(
         segments,
         [
-            "/vod/multivod/x/seg/0.ts?index=3",
-            "/vod/multivod/x/seg/1.ts?index=3",
-            "/vod/multivod/x/seg/2.ts?index=3",
+            "/vod/multivod/x/seg/0.ts?index=3&segment_packets=3",
+            "/vod/multivod/x/seg/1.ts?index=3&segment_packets=3",
+            "/vod/multivod/x/seg/2.ts?index=3&segment_packets=3",
         ]
     );
     let mut joined = Vec::new();
@@ -692,7 +692,7 @@ async fn vod_hls_selector_round_trips_from_manifest_into_every_segment() {
 }
 
 #[tokio::test]
-async fn single_file_hls_without_a_selector_is_unchanged_and_index_zero_is_carried() {
+async fn single_file_hls_carries_no_selector_unless_given_and_index_zero_is_carried() {
     let data: Vec<u8> = (0..255u8).cycle().take(1500).collect();
     let app = memvod_hls_router(data.clone(), 3);
     let (status, _, body) = get(&app, "/vod/memvod/x/manifest.m3u8", None).await;
@@ -707,15 +707,173 @@ async fn single_file_hls_without_a_selector_is_unchanged_and_index_zero_is_carri
         },
     );
     assert_eq!(std::str::from_utf8(&body).unwrap(), layout.playlist());
-    assert!(!layout.playlist().contains('?'));
+    assert!(!layout.playlist().contains("index="));
 
     let (_, _, body) = get(&app, "/vod/memvod/x/manifest.m3u8?index=0", None).await;
     let text = std::str::from_utf8(&body).unwrap();
-    assert!(text.contains("\n./seg/1.ts?index=0\n"));
+    assert!(text.contains("\n./seg/1.ts?index=0&segment_packets=3\n"));
     let (status, _, body) = get(&app, "/vod/memvod/x/seg/1.ts?index=0", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&body[..], &data[564..1128]);
     let (status, _, body) = get(&app, "/vod/memvod/x?index=0", Some("bytes=5-9")).await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(&body[..], &data[5..=9]);
+}
+
+/// A single-file router over `data` whose session policy the returned sender changes.
+fn policy_vod_router(
+    data: Vec<u8>,
+    segment_packets: usize,
+) -> (
+    Router,
+    Arc<StreamManager>,
+    tokio::sync::watch::Sender<Arc<crate::session_policy::SessionPolicy>>,
+) {
+    let mut r = ProviderRegistry::new();
+    r.register(Arc::new(MemVodProvider { data }));
+    let (tx, rx) = tokio::sync::watch::channel(vod_policy(segment_packets));
+    let manager = StreamManager::with_session_policy(r, rx, 0);
+    let app = router(AppState {
+        peer_policy: Default::default(),
+        manager: manager.clone(),
+        networks: vec!["memvod".into()],
+        resolve_content_ids_in_getstream: false,
+        ace_sessions: Arc::new(AceSessionStore::default()),
+        experimental_ace_compat: false,
+        search: None,
+        origin_hls: None,
+        hls_as_ts: None,
+        broadcasts: None,
+    });
+    (app, manager, tx)
+}
+
+fn vod_policy(segment_packets: usize) -> Arc<crate::session_policy::SessionPolicy> {
+    Arc::new(crate::session_policy::SessionPolicy {
+        hls: crate::config::HlsConfig {
+            segment_packets,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+async fn manifest_segments(app: &Router) -> Vec<String> {
+    let (status, _, body) = get(app, "/vod/memvod/x/manifest.m3u8", None).await;
+    assert_eq!(status, StatusCode::OK);
+    std::str::from_utf8(&body)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|uri| crate::test_url::resolve("/vod/memvod/x/manifest.m3u8", uri))
+        .collect()
+}
+
+/// A playlist keeps its layout when `stream.hls.segment_packets` changes, also after the VOD's
+/// cache entry expired and a later request resolved it again under the new geometry.
+#[tokio::test]
+async fn a_vod_playlist_keeps_its_layout_after_expiry_and_a_geometry_change() {
+    let data: Vec<u8> = (0..251u8).cycle().take(3000).collect();
+    let (app, manager, policy) = policy_vod_router(data.clone(), 3);
+    let segments = manifest_segments(&app).await;
+    assert_eq!(segments.len(), 6);
+    let read = |segments: Vec<String>| {
+        let app = app.clone();
+        async move {
+            let mut joined = Vec::new();
+            for segment in &segments {
+                let (status, _, body) = get(&app, segment, None).await;
+                assert_eq!(status, StatusCode::OK, "{segment}");
+                joined.extend_from_slice(&body);
+            }
+            joined
+        }
+    };
+
+    policy.send_replace(vod_policy(6));
+    // Still cached: the entry keeps the geometry it was resolved under.
+    assert_eq!(read(segments.clone()).await, data);
+    assert_eq!(manifest_segments(&app).await, segments);
+
+    manager
+        .reap_idle_at(std::time::Instant::now() + std::time::Duration::from_secs(3600))
+        .await;
+    // Resolved again under the new geometry: a new playlist uses it, the old one still plays.
+    let fresh = manifest_segments(&app).await;
+    assert_eq!(fresh.len(), 3);
+    assert!(
+        fresh[0].ends_with("seg/0.ts?segment_packets=6"),
+        "{fresh:?}"
+    );
+    assert_eq!(read(segments).await, data);
+    assert_eq!(read(fresh).await, data);
+
+    // A segment URL without a size, as older versions listed them, uses the cached geometry.
+    let (status, _, body) = get(&app, "/vod/memvod/x/seg/1.ts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], &data[6 * 188..12 * 188]);
+}
+
+/// The handle and its geometry come from one cache entry: one held across expiry and a
+/// re-resolution keeps its own.
+#[tokio::test]
+async fn a_resolved_vod_keeps_the_geometry_of_its_own_cache_entry() {
+    let (_, manager, policy) = policy_vod_router(vec![0; 3000], 3);
+    let (held, held_hls) = manager.resolve_vod_with_hls("memvod", "x").await.unwrap();
+    policy.send_replace(vod_policy(6));
+    let (cached, cached_hls) = manager.resolve_vod_with_hls("memvod", "x").await.unwrap();
+    assert!(Arc::ptr_eq(&held, &cached));
+    assert_eq!(cached_hls, held_hls);
+    manager
+        .reap_idle_at(std::time::Instant::now() + std::time::Duration::from_secs(3600))
+        .await;
+    let (replaced, replaced_hls) = manager.resolve_vod_with_hls("memvod", "x").await.unwrap();
+    assert!(!Arc::ptr_eq(&held, &replaced));
+    assert_eq!(held_hls.segment_packets, 3);
+    assert_eq!(replaced_hls.segment_packets, 6);
+}
+
+#[tokio::test]
+async fn malformed_segment_sizes_are_refused_before_resolution() {
+    let (app, resolutions) = multivod_router();
+    for query in [
+        "segment_packets=",
+        "segment_packets",
+        "segment_packets=abc",
+        "segment_packets=-3",
+        "segment_packets=+3",
+        "segment_packets=3.0",
+        "segment_packets=%33%",
+        "segment_packets=0",
+        // Below the smallest segment a configuration may set.
+        "segment_packets=2",
+        // A segment larger than any configuration may retain, then past `u32`.
+        "segment_packets=4294967295",
+        "segment_packets=18446744073709551615",
+        "segment_packets=3&segment_packets=3",
+        "segment_packets=3&%73egment_packets=6",
+    ] {
+        let uri = format!("/vod/multivod/x/seg/0.ts?index=3&{query}");
+        let (status, _, body) = get(&app, &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_segment_packets", "{uri}");
+    }
+    assert_eq!(resolutions.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // A valid size cuts the selected file, and its index is still checked against the length.
+    let (status, _, body) = get(
+        &app,
+        "/vod/multivod/x/seg/1.ts?segment_packets=6&index=3",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], &multi_data()[752 + 6 * 188..2252]);
+    for uri in [
+        "/vod/multivod/x/seg/2.ts?index=3&segment_packets=6",
+        "/vod/multivod/x/seg/18446744073709551615.ts?index=3&segment_packets=3",
+    ] {
+        assert_eq!(get(&app, uri, None).await.0, StatusCode::NOT_FOUND, "{uri}");
+    }
 }

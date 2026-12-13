@@ -1,4 +1,6 @@
 use super::*;
+use crate::config::HlsConfig;
+use crate::hls::{VodHlsLayout, SEGMENT_PACKETS_PARAM};
 use axum::extract::RawQuery;
 
 /// `GET /vod/{network}/{id}[?index=N]` — resolve `id` as a VOD, select one file (the whole
@@ -13,7 +15,7 @@ pub(super) async fn vod_stream(
     headers: HeaderMap,
 ) -> Response {
     let vod = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
-        Ok((vod, _)) => vod,
+        Ok(selection) => selection.vod,
         Err(resp) => return *resp,
     };
     let total = vod.content_length();
@@ -155,16 +157,16 @@ fn vod_partial_response(
         .into_response()
 }
 
-/// Resolve `id` on `network` to a VOD torrent via the manager's shared cache, or the HTTP
-/// error response to return: `404` for an unknown network, `422` for protection
+/// Resolve `id` on `network` to a VOD torrent and the HLS geometry it was resolved under, via
+/// the manager's shared cache, or the HTTP error response to return: `404` for an unknown network, `422` for protection
 /// policy refusal, `507` when the download would not fit in the disk cache, `502` for other
 /// resolution failures.
 pub(super) async fn resolve_vod(
     s: &AppState,
     network: &str,
     id: &str,
-) -> Result<Arc<dyn VodContent>, Box<Response>> {
-    let error = match s.manager.resolve_vod(network, id).await {
+) -> Result<(Arc<dyn VodContent>, HlsConfig), Box<Response>> {
+    let error = match s.manager.resolve_vod_with_hls(network, id).await {
         Ok(v) => return Ok(v),
         Err(error) => error,
     };
@@ -190,20 +192,28 @@ pub(super) async fn resolve_vod(
     )))
 }
 
-/// Resolve `id` and return the selected file and parsed `index`, or the HTTP error
-/// response to return. A malformed selector is refused before resolution; a missing,
+/// One request's file of a resolved VOD.
+pub(super) struct Selection {
+    pub(super) vod: crate::vod_select::SelectedVod,
+    /// The parsed `index`, `None` when the request had none.
+    index: Option<u32>,
+    /// The HLS geometry of the cache entry `vod` came from.
+    hls: HlsConfig,
+}
+
+/// Resolve `id` and return the selected file, or the HTTP error response to return. A malformed selector is refused before resolution; a missing,
 /// out-of-range or padding selector after it (only the descriptor knows its file list).
 pub(super) async fn resolve_selected_vod(
     s: &AppState,
     network: &str,
     id: &str,
     query: Option<&str>,
-) -> Result<(crate::vod_select::SelectedVod, Option<u32>), Box<Response>> {
+) -> Result<Selection, Box<Response>> {
     let index =
         crate::vod_select::index_from_query(query).map_err(|e| Box::new(selection_error(e)))?;
-    let torrent = resolve_vod(s, network, id).await?;
+    let (torrent, hls) = resolve_vod(s, network, id).await?;
     match crate::vod_select::select(torrent, index).await {
-        Ok(selected) => Ok((selected, index)),
+        Ok(vod) => Ok(Selection { vod, index, hls }),
         Err(crate::vod_select::SelectError::Selection(error)) => {
             Err(Box::new(selection_error(error)))
         }
@@ -231,11 +241,45 @@ fn selection_error(error: crate::vod_select::FileSelectionError) -> Response {
         FileSelectionError::OutOfRange | FileSelectionError::Padding => StatusCode::NOT_FOUND,
     };
     crate::alog!("[vod] file selection refused: code={}", error.code());
+    request_error(status, error.code(), error.message())
+}
+
+/// A typed JSON refusal of a malformed or unsatisfiable request parameter.
+fn request_error(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
-        Json(json!({ "error": { "code": error.code(), "message": error.message() } })),
+        Json(json!({ "error": { "code": code, "message": message } })),
     )
         .into_response()
+}
+
+/// The segment size a VOD segment URL names ([`SEGMENT_PACKETS_PARAM`]), `None` when it names
+/// none. It is client input: only one plain decimal number that `stream.hls.segment_packets`
+/// itself could hold is accepted.
+fn segment_packets_from_query(query: Option<&str>) -> Result<Option<usize>, Box<Response>> {
+    let refused = || {
+        Box::new(request_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_segment_packets",
+            "segment_packets must be the value the playlist gave",
+        ))
+    };
+    let Some(packets) = crate::vod_select::u32_from_query(query, SEGMENT_PACKETS_PARAM)
+        .map_err(|crate::vod_select::InvalidParameter| refused())?
+    else {
+        return Ok(None);
+    };
+    let segment_packets = usize::try_from(packets).map_err(|_| refused())?;
+    // The smallest window leaves the most room, so every valid configuration's size passes.
+    HlsConfig {
+        segment_packets,
+        window_segments: 1,
+        startup_segments: 1,
+        ..HlsConfig::default()
+    }
+    .validate()
+    .map_err(|_| refused())?;
+    Ok(Some(segment_packets))
 }
 
 /// A failed VOD range open: the typed JSON error body, `507` for `no_space` (the disk filled
@@ -264,27 +308,30 @@ async fn vod_range_error(
 /// selected file. Its length is known, so the playlist lists every byte-range segment up front
 /// and ends with `#EXT-X-ENDLIST`; segments are fetched lazily via [`vod_hls_segment`], and an
 /// explicit selector is carried into every segment URL. Segment geometry comes from the shared
-/// HLS config (same knobs as live).
+/// HLS config (same knobs as live), and every segment URL names it.
 pub(super) async fn vod_manifest(
     State(s): State<AppState>,
     Path((network, id)): Path<(String, String)>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let (vod, selector) = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
-        Ok(selection) => selection,
-        Err(resp) => return *resp,
-    };
-    let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
+    let Selection { vod, index, hls } =
+        match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
+            Ok(selection) => selection,
+            Err(resp) => return *resp,
+        };
+    let layout = VodHlsLayout::new(vod.content_length(), hls);
     (
         [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
-        layout.playlist_for_file(selector),
+        layout.playlist_for_file(index),
     )
         .into_response()
 }
 
-/// `GET /vod/{network}/{id}/seg/{n}.ts[?index=N]` — HLS segment `n` of the selected file,
-/// served as the verified byte range the [`VodHlsLayout`](crate::hls::VodHlsLayout) assigns to
-/// it. A segment index past the last segment (or a malformed name) 404s.
+/// `GET /vod/{network}/{id}/seg/{n}.ts[?index=N][&segment_packets=P]` — HLS segment `n` of the
+/// selected file, served as the verified byte range the [`VodHlsLayout`] assigns to it. The
+/// layout is the one the playlist named in the URL; without `segment_packets` (a hand-built URL,
+/// or a playlist from an older version) it is the cached VOD's. A malformed or out-of-bounds
+/// size is a `400`; a segment index past the last segment (or a malformed name) 404s.
 pub(super) async fn vod_hls_segment(
     State(s): State<AppState>,
     Path((network, id, seg)): Path<(String, String, String)>,
@@ -293,11 +340,19 @@ pub(super) async fn vod_hls_segment(
     let Some(index) = seg.strip_suffix(".ts").and_then(|n| n.parse::<u64>().ok()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let vod = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
-        Ok((vod, _)) => vod,
+    let segment_packets = match segment_packets_from_query(query.as_deref()) {
+        Ok(segment_packets) => segment_packets,
         Err(resp) => return *resp,
     };
-    let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
+    let Selection { vod, mut hls, .. } =
+        match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
+            Ok(selection) => selection,
+            Err(resp) => return *resp,
+        };
+    if let Some(segment_packets) = segment_packets {
+        hls.segment_packets = segment_packets;
+    }
+    let layout = VodHlsLayout::new(vod.content_length(), hls);
     let Some((start, end)) = layout.segment_range(index) else {
         return StatusCode::NOT_FOUND.into_response();
     };

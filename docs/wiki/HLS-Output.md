@@ -147,7 +147,9 @@ With both on, only the shared conversion runs. VOD is never converted, whichever
 ### What it requires
 
 - FFmpeg installed (see [Installation](Installation#ffmpeg)), and `OUTPACE_FFMPEG_PATH` if it
-  isn't on `PATH`. Outpace tests it at startup and refuses to start if the test fails.
+  isn't on `PATH`. Outpace tests it at startup and refuses to start if the test fails. (edge)
+  Turning conversion on over [`PATCH /properties`](Properties#what-takes-effect-at-once) runs
+  the same test and refuses the change if it fails; streams started afterwards use it.
 - An unencrypted 188-byte MPEG-TS stream with:
   - one program;
   - one MPEG-2, H.264 or HEVC video stream;
@@ -197,7 +199,7 @@ playlists are absolute and built from the request's `Host` header.
 
 Native playlists use relative segment URLs (`./<id>/seg/<n>.ts` in `/streams/ace/<id>.m3u8`),
 so players resolve them against the playlist URL. They work through a reverse proxy on the same
-host name and under a sub-path. VOD playlists (`./seg/<n>.ts`) and
+host name and under a sub-path. VOD playlists (`./seg/<n>.ts?segment_packets=<p>`) and
 [managed origin](Managed-HLS-Origins#managed-relay) playlists do the same.
 
 ### Choosing an audio language

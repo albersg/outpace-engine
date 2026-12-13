@@ -228,6 +228,15 @@ pub fn schema_json() -> String {
     text
 }
 
+/// The `Applies` cell of the Markdown table: [`applies`](super::store::applies), and for a
+/// property that applies now but only to what starts afterwards, which things those are.
+fn applies_cell(prop: &Prop) -> String {
+    match (super::store::applies(prop), prop.apply) {
+        (applies @ "now", Apply::Live(Effect::New(what))) => format!("{applies} (new {what})"),
+        (applies, _) => applies.to_owned(),
+    }
+}
+
 /// `outpace config schema --format markdown`: the registry as a Markdown table.
 pub fn schema_markdown() -> String {
     let mut out = String::from(
@@ -259,7 +268,7 @@ pub fn schema_markdown() -> String {
             "| `{}` | {env} | `{}` | {default} | {} | {} | {} | {} |",
             prop.path,
             ty.replace('|', "\\|"),
-            super::store::applies(prop),
+            applies_cell(prop),
             apply_name(prop.apply),
             flags.join(", "),
             prop.doc.replace('|', "\\|"),

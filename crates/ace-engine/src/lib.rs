@@ -67,6 +67,7 @@ pub mod rtmp_ts;
 pub mod runtime;
 pub mod server_api;
 pub mod session;
+pub mod session_policy;
 mod source_options;
 pub mod srt;
 pub mod start_failure;

@@ -337,9 +337,8 @@ pub struct AceProvider {
     /// created, so a change reaches the next one. Defaults `SEED_STORE_BYTES`,
     /// `SEED_STORE_RETENTION` and [`DEFAULT_VOD_DISK_RESERVE_BYTES`](crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES).
     store_policy: Arc<crate::store_policy::StorePolicy>,
-    prefetch_pieces: Option<u64>,
-    startup_buffer: StartupBufferConfig,
-    live_recovery: LiveRecoveryConfig,
+    /// Prefetch, startup buffering and live recovery for new sessions: one snapshot per open.
+    session_policy: crate::session_policy::SessionPolicyRx,
     enable_seeding: bool,
     cache_type: CacheType,
     cache_dir: PathBuf,
@@ -394,9 +393,7 @@ impl AceProvider {
                 crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES,
                 Duration::ZERO,
             ),
-            prefetch_pieces: None,
-            startup_buffer: StartupBufferConfig::default(),
-            live_recovery: LiveRecoveryConfig::default(),
+            session_policy: crate::session_policy::SessionPolicy::default().fixed(),
             enable_seeding: true,
             cache_type: CacheType::Memory,
             cache_dir: PathBuf::new(),
@@ -661,51 +658,63 @@ impl AceProvider {
         self
     }
 
-    /// Set an exact operator prefetch depth, or preserve `None` for derived policy selection.
-    pub fn with_prefetch_pieces(mut self, pieces: Option<u64>) -> Self {
-        self.prefetch_pieces = pieces;
+    /// Read the session policy from `policy` at each open, so a published change reaches the
+    /// next session. Replaces what the fixed-policy builders below set.
+    pub fn with_session_policy(mut self, policy: crate::session_policy::SessionPolicyRx) -> Self {
+        self.session_policy = policy;
         self
     }
 
-    /// Store the validated startup buffering policy for installation around the live source.
-    pub fn with_startup_buffer(mut self, startup_buffer: StartupBufferConfig) -> Self {
-        self.startup_buffer = startup_buffer;
+    /// The policy a new session starts with: one `Arc` clone, never read again by the session.
+    fn session_policy(&self) -> Arc<crate::session_policy::SessionPolicy> {
+        self.session_policy.borrow().clone()
+    }
+
+    /// Change one field of a fixed policy (the builders below).
+    fn with_fixed_policy(
+        mut self,
+        change: impl FnOnce(&mut crate::session_policy::SessionPolicy),
+    ) -> Self {
+        let mut policy = (*self.session_policy()).clone();
+        change(&mut policy);
+        self.session_policy = policy.fixed();
         self
+    }
+
+    /// Set an exact operator prefetch depth, or preserve `None` for derived policy selection.
+    pub fn with_prefetch_pieces(self, pieces: Option<u64>) -> Self {
+        self.with_fixed_policy(|policy| policy.prefetch_pieces = pieces)
+    }
+
+    /// Store the validated startup buffering policy for installation around the live source.
+    pub fn with_startup_buffer(self, startup_buffer: StartupBufferConfig) -> Self {
+        self.with_fixed_policy(|policy| policy.startup_buffer = startup_buffer)
     }
 
     #[cfg(test)]
     pub(crate) fn prefetch_policy(&self) -> Option<u64> {
-        self.prefetch_pieces
+        self.session_policy().prefetch_pieces
     }
 
     #[cfg(test)]
     pub(crate) fn startup_buffer_config(&self) -> StartupBufferConfig {
-        self.startup_buffer
+        self.session_policy().startup_buffer
     }
 
     #[cfg(test)]
     pub(crate) fn live_recovery_config(&self) -> LiveRecoveryConfig {
-        self.live_recovery
+        self.session_policy().live_recovery
     }
 
-    fn prefetch_policy_for(&self, info: &StreamInfo) -> u64 {
-        self.prefetch_pieces
-            .unwrap_or_else(|| {
-                derived_prefetch_pieces(
-                    self.startup_buffer.target_ms,
-                    info.metadata.bitrate,
-                    info.piece_length,
-                    info.sig_len,
-                )
-            })
-            .min(self.live_recovery.max_reasm_pieces_ahead)
+    #[cfg(test)]
+    pub(crate) fn prefetch_policy_for(&self, info: &StreamInfo) -> u64 {
+        prefetch_policy_for(&self.session_policy(), info)
     }
 
     /// Override the live lag-recovery and active upstream policy. Values are validated by
     /// runtime config parsing before this builder is called.
-    pub fn with_live_recovery(mut self, live_recovery: LiveRecoveryConfig) -> Self {
-        self.live_recovery = live_recovery;
-        self
+    pub fn with_live_recovery(self, live_recovery: LiveRecoveryConfig) -> Self {
+        self.with_fixed_policy(|policy| policy.live_recovery = live_recovery)
     }
 
     /// Enable/disable reciprocal serving over outbound (leecher) connections — answering a
@@ -717,6 +726,22 @@ impl AceProvider {
         self.enable_seeding = enabled;
         self
     }
+}
+
+/// The live prefetch depth for `info` under `policy`: the operator's exact depth or the
+/// derived one, capped by the reassembly window.
+fn prefetch_policy_for(policy: &crate::session_policy::SessionPolicy, info: &StreamInfo) -> u64 {
+    policy
+        .prefetch_pieces
+        .unwrap_or_else(|| {
+            derived_prefetch_pieces(
+                policy.startup_buffer.target_ms,
+                info.metadata.bitrate,
+                info.piece_length,
+                info.sig_len,
+            )
+        })
+        .min(policy.live_recovery.max_reasm_pieces_ahead)
 }
 
 /// Resolve the live history depth needed to fill the startup reservoir. Descriptor bytes/s use
@@ -888,7 +913,7 @@ impl StreamProvider for AceProvider {
             let bitrate = info.metadata.bitrate;
             let mut source = StartupBufferedSource::for_live(
                 Box::new(live::BroadcastSource::new(broadcast, info.metadata)),
-                self.startup_buffer,
+                self.session_policy().startup_buffer,
                 bitrate,
                 resolved_at,
             );

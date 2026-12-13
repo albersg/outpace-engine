@@ -37,7 +37,8 @@ a local mock BitTorrent seeder — no live swarm required.
     each segment is served as the verified byte range `hls::VodHlsLayout` assigns to it (so it
     reuses `VodContent::open_range` and its per-piece SHA-1 verification). Segmentation is
     byte-based and aligned to whole 188-byte TS packets — the same MPEG-TS, non-keyframe-aware
-    approach as the live packager (`hls.rs`), sized by the shared `HlsConfig`.
+    approach as the live packager (`hls.rs`), sized by the shared `HlsConfig`. Each segment URL in
+    the manifest names that size (`?segment_packets=P`), so the layout outlives the cached handle.
   - `outpace play --vod <target>` — verified VOD download to stdout.
 
   VOD resolution is cached so a playback resolves once and reuses downloaded pieces (#75):

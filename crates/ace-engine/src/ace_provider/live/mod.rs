@@ -198,8 +198,10 @@ impl AceProvider {
         // counted by that key's coordinator.
         metrics.set_seed_key(info.infohash);
         let sampler = crate::live_stats::spawn_sampler(metrics.clone());
-        let prefetch_pieces = self.prefetch_policy_for(&info);
-        let startup_buffer = self.startup_buffer;
+        // One snapshot for this session; a later policy change reaches only later sessions.
+        let policy = self.session_policy();
+        let prefetch_pieces = super::prefetch_policy_for(&policy, &info);
+        let startup_buffer = policy.startup_buffer;
         let bitrate = info.metadata.bitrate;
         let seed = LiveSeedOptions {
             peer_policy: self.peer_policy.clone(),
@@ -208,7 +210,7 @@ impl AceProvider {
             store_factory: self.store_factory(&info),
             enabled: self.enable_seeding,
             prefetch_pieces,
-            live_recovery: self.live_recovery.into(),
+            live_recovery: policy.live_recovery.into(),
             warm_peers: self.warm_peers.clone(),
         };
         let announce_info = info.clone();

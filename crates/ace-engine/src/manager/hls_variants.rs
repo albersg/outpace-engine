@@ -320,15 +320,15 @@ impl StreamManager {
         language: AudioLanguage,
     ) -> Option<HlsVariantPin> {
         // Normalization selected one shared track (and would need one FFmpeg child per variant).
-        if self.normalizer.is_some()
-            || self.live_normalizer.is_some()
-            || session.playback_state().is_some()
-        {
+        if default.audio_converted() || session.playback_state().is_some() {
             return None;
         }
         let id = &*self.canonical_id(network, id);
         let key = (network.to_string(), id.to_string());
-        let deadline = tokio::time::Instant::now() + self.hls_startup_timeout();
+        // One snapshot for the variant packager this request may create.
+        let policy = self.session_policy();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(policy.hls.startup_timeout_ms);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let crate::hls::AudioChoice::Track(pid) =
@@ -365,16 +365,16 @@ impl StreamManager {
                         .acquire(&key, pid, session, session.source_ended(), || {
                             let media = HlsPackager::create_with_history(
                                 session,
-                                self.hls,
+                                policy.hls,
                                 false,
-                                self.hls_history,
+                                policy.hls_history,
                                 self.hls_history_budget.clone(),
                             );
                             media.set_audio_track(pid);
                             let control = crate::hls_audio::spawn_worker(
                                 session,
                                 media.clone(),
-                                self.hls,
+                                policy.hls,
                                 None,
                                 &self.cleanup,
                             );
@@ -646,9 +646,9 @@ mod tests {
         // variant would subscribe at the tail and only see EOF, so the default is served.
         let lagging = HlsPackager::create_with_history(
             &session,
-            manager.hls,
+            manager.session_policy().hls,
             false,
-            manager.hls_history,
+            manager.session_policy().hls_history,
             manager.hls_history_budget.clone(),
         );
         let mut out = Vec::new();

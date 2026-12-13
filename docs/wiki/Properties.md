@@ -305,7 +305,8 @@ objects follow changes that took effect.
 > "What takes effect at once" below. Through them a caller can turn off the DNS-rebinding guard
 > (`http.allowed_hosts` set to `*`, or `http.host_check`), add media CORS origins, lift or lower
 > the session cap, change the direct TS startup timeout, switch the compat, search, cast
-> and metrics routes and the origin-HLS relay on or off, raise or lower the inbound peer limits,
+> and metrics routes and the origin-HLS relay on or off, change how new streams
+> are buffered, recovered, packaged as HLS and converted, raise or lower the inbound peer limits,
 > and change the seed store bounds, the HLS history budget and the VOD disk reserve (which can
 > fill memory or the disk). They can also change discovery and broadcast policy at once:
 >
@@ -319,15 +320,20 @@ objects follow changes that took effect.
 >   waits for a restart ([below](#pending-changes));
 > - register every public broadcast with the AceStream catalog (`broadcast.catalog_register`).
 >
+> **A caller can run any local binary as the engine's user, at once.** Audio conversion runs
+> the program `stream.audio.ffmpeg_path` names. A request that turns conversion on
+> (`stream.audio.hls_normalize` or `stream.audio.live_normalize`) or changes that path while it
+> is on runs the program during the check, to make sure it is a working FFmpeg, before anything
+> applies. This happens for a dry run and for a request that is then refused too, and every new
+> stream runs it afterwards.
+>
 > Every other property, including `http.bind`, the other peer settings, `broadcast.sources`,
-> `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is only stored and
+> `engine.data_dir` and `store.cache.dir`, is only stored and
 > reported as pending: nothing applies it now, and a restart discards it unless it was saved.
 >
 > **Saving makes every change reach the engine at the next start.** `POST /properties/save`
 > writes changes to the config file ([below](#saving-to-the-config-file)), so after a restart a
-> caller's `stream.audio.ffmpeg_path` runs that binary, and their `engine.data_dir` or
-> `store.cache.dir` becomes where the engine writes and wipes. In effect, a caller who can
-> reach the API and wait for a restart can run any local binary as the engine's user.
+> caller's `engine.data_dir` or `store.cache.dir` becomes where the engine writes and wipes.
 >
 > Checking a request does touch this host. It runs the same file and directory checks as
 > startup on the paths the request names (`*_file` properties, resolver `token-file=` and
@@ -339,8 +345,8 @@ objects follow changes that took effect.
 > `[props] refused write from api checked local-access <paths>`. The log names properties,
 > never values.
 >
-> A later version that applies pending changes without a restart will let a caller do the same
-> at once. Restrict access now rather than then.
+> A later version that applies more changes without a restart will let a caller do more at
+> once. Restrict access now rather than then.
 
 (edge) `PATCH /properties` sets and unsets properties in the `api` layer, which wins over every
 other layer, including the environment and `--set`, until the daemon restarts.
@@ -348,14 +354,14 @@ other layer, including the environment and `--set`, until the daemon restarts.
 ```bash
 curl -X PATCH http://127.0.0.1:6878/properties \
   -H 'Content-Type: application/json' \
-  -d '{"set": {"engine.max_sessions": 4, "stream.hls.window_segments": 10}, "unset": ["http.host_check"]}'
+  -d '{"set": {"engine.max_sessions": 4, "http.bind": "0.0.0.0:6878"}, "unset": ["http.host_check"]}'
 ```
 
 ```json
 {
   "revision": 3,
   "applied": [{"path": "engine.max_sessions", "apply": "live", "effect": "now"}],
-  "pending": [{"path": "stream.hls.window_segments", "needs": "restart", "apply": "live", "effect": "new_hls_packagers"}],
+  "pending": [{"path": "http.bind", "needs": "restart", "apply": "reload", "unit": "http"}],
   "unchanged": ["http.host_check"]
 }
 ```
@@ -380,7 +386,8 @@ and changes nothing; a secret is never reported as unchanged.
 These properties apply as soon as `PATCH` returns, unless the change is held (see
 [Pending changes](#pending-changes): behind another pending change it depends on, or by an
 embedder's private running configuration). They are the ones with `"applies": "now"` in
-`GET /properties?meta=true` and `now` in the [Property Reference](Property-Reference):
+`GET /properties?meta=true` and `now` in the [Property Reference](Property-Reference), which adds
+`(new …)` to those that reach only what starts afterwards:
 
 | Property | Effect |
 | --- | --- |
@@ -393,6 +400,11 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `cast.enabled` | The `/cast/*` routes. Off, they answer `404`, except `POST /cast/targets/{target}/stop`, so a cast that is already playing can still be stopped. |
 | `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
 | `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |
+| `stream.session_buffer`, `stream.prefetch_pieces`, `stream.prebuffer.*`, `stream.recovery.*` | Streams started afterwards. A running stream keeps the values it started with. |
+| `stream.hls.segment_packets`, `segment_duration_ms` | Live HLS packagers started afterwards, and VODs opened afterwards. A running packager keeps its segment geometry. A VOD that is still open keeps the values it was opened with, also for files you select from it later. A VOD playlist keeps its segment size for as long as a player uses it, because its [segment URLs name that size](Playing-Streams#live-and-vod). |
+| `stream.hls.window_segments`, `startup_segments`, `startup_timeout_ms` | Live HLS packagers started afterwards. The startup timeout also applies to later requests that wait for a packager. VOD does not use them. |
+| `stream.hls.history.max_seconds`, `stream.hls.history.max_bytes` | Timeshift history of HLS packagers and origin-HLS relay playbacks started afterwards. The shared `stream.hls.history.total_bytes` applies to running sources too. |
+| `stream.audio.hls_normalize`, `stream.audio.live_normalize`, `stream.audio.ffmpeg_path` | Streams started afterwards. Turning conversion on, or changing the path while it is on, runs the FFmpeg check first, so a path that is not a working FFmpeg is refused with `422 validation_failed` and nothing changes. A stream that was started with shared TS conversion keeps it, and its HLS is never converted a second time. |
 | `stream.hls.history.total_bytes` | The next segment any HLS source keeps in its history. Lowering it drops nothing at once: each source sheds its own oldest history as it adds segments. |
 | `peer.inbound.max_connections` | The next inbound connection. Lowering it closes none: new ones are refused until fewer are open. |
 | `peer.inbound.max_per_stream` | The next inbound peer admitted to a stream. Peers already admitted stay. |

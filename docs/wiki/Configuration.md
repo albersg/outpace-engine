@@ -22,11 +22,11 @@ start.
   (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
   (edge) `PATCH /properties` changes some settings while the daemon runs (the `Host` check,
   media CORS, the compat, search, cast and metrics routes, managed HLS origins,
-  `OUTPACE_MAX_SESSIONS`, the inbound peer limits, the seed store bounds and reaper, the
-  shared timeshift budget, the VOD disk reserve, the discovery and broadcast policy such as
-  catalog hosts, resolvers and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`) and keeps
-  every other change until the next start.
-  [Properties](Properties#what-takes-effect-at-once) lists them. The
+  `OUTPACE_MAX_SESSIONS`, the buffering, recovery, HLS, timeshift and audio settings of streams
+  started afterwards, the inbound peer limits, the seed store bounds and reaper, the shared
+  timeshift budget, the VOD disk reserve, the discovery and broadcast policy such as catalog
+  hosts, resolvers and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`) and keeps every other
+  change until the next start. [Properties](Properties#what-takes-effect-at-once) lists them. The
   [Property Reference](Property-Reference) marks each property `now` or `restart`.
   `POST /properties/save` writes those changes to the config file, so they apply after a
   restart too, unless an environment variable or `--set` still sets them: those win over the
@@ -76,12 +76,13 @@ These settings decide what the daemon exposes to the network. Change them delibe
 > change settings with `PATCH /properties`. In this version that can turn off the `Host`
 > check, change media CORS, the session cap, the direct TS startup timeout, which compat,
 > search, cast and metrics routes are served, whether the origin-HLS relay accepts new
-> requests, the inbound peer limits, and the memory and disk bounds of the seed store,
-> timeshift history and VOD downloads (the full list is under
-> [What takes effect at once](Properties#what-takes-effect-at-once)), and probe whether local
-> files exist. Changes to any other property are stored but not applied, until the caller saves
-> them with `POST /properties/save`: the next start then applies them, which can mean running
-> a local binary (`stream.audio.ffmpeg_path`) or changing where the engine writes. Keep `OUTPACE_BIND`
+> requests, how new streams are buffered, packaged and converted, the inbound peer limits, and
+> the memory and disk bounds of the seed store, timeshift history and VOD downloads (the full
+> list is under [What takes effect at once](Properties#what-takes-effect-at-once)), probe
+> whether local files exist, and run any local binary at once: turning audio conversion on with
+> `stream.audio.ffmpeg_path` runs that program to check it. Changes to any other property are
+> stored but not applied, until the caller saves them with `POST /properties/save`: the next
+> start then applies them, which can mean changing where the engine writes. Keep `OUTPACE_BIND`
 > on loopback, or put the API behind a reverse proxy with authentication, unless every host
 > that can reach it is trusted. Web pages on other origins can't send these changes while the
 > `Host` check is on. A DNS-rebinding page counts as the API's own origin, so the `Host` check
@@ -245,7 +246,7 @@ peers stall. The defaults favour smooth playback over a fast start.
 | `OUTPACE_PREBUFFER_BYTES`<br>`stream.prebuffer.max_bytes` | `134217728` (128 MiB) | bytes, at least `188` | all | Hard cap on the startup queue. Reaching it releases playback early. |
 | `OUTPACE_PREBUFFER_TIMEOUT_MS`<br>`stream.prebuffer.timeout_ms` | `15000` | ms, at least `1` when prebuffering is on | all | Longest wait, counted from the **first media byte**, before releasing whatever is queued. A short live window degrades to a shorter buffer, not a failure. It is absolute: source gaps don't restart it. |
 | `OUTPACE_PREFETCH_PIECES`<br>`stream.prefetch_pieces` | unset (automatic) | pieces | all | How far behind the live edge to start. When unset it is derived from the prebuffer target and the advertised bitrate, or 32 pieces if the bitrate is unknown. Leave unset unless you are debugging. |
-| `OUTPACE_SESSION_BUFFER`<br>`stream.session_buffer` | `256` | messages, at least `1` | all | Per-viewer fan-out queue depth. Lower it (for example `64`) on small devices. A viewer that falls this far behind skips ahead and sees a discontinuity. |
+| `OUTPACE_SESSION_BUFFER`<br>`stream.session_buffer` | `256` | messages, at least `1` and (edge) at most `1048576` | all | Per-viewer fan-out queue depth. Lower it (for example `64`) on small devices. A viewer that falls this far behind skips ahead and sees a discontinuity. |
 
 ### Live recovery (advanced)
 
@@ -293,7 +294,7 @@ Off by default. Turning either switch on requires FFmpeg; see
 | --- | --- | --- | --- | --- |
 | `OUTPACE_HLS_AUDIO_NORMALIZE`<br>`stream.audio.hls_normalize` | `false` | boolean | all | Convert AC-3 or MPEG audio to ADTS AAC for live HLS only. E-AC-3 and LATM-AAC conversion is edge-only until a numbered release. |
 | `OUTPACE_LIVE_AUDIO_NORMALIZE`<br>`stream.audio.live_normalize` | `false` | boolean | all | Convert once per source, before TS, HLS and support fan-out. Takes over from the HLS-only switch when both are on. |
-| `OUTPACE_FFMPEG_PATH`<br>`stream.audio.ffmpeg_path` | `ffmpeg` | path or name on `PATH` | all | The FFmpeg executable. Resolved once at startup and only used when a switch above is on. |
+| `OUTPACE_FFMPEG_PATH`<br>`stream.audio.ffmpeg_path` | `ffmpeg` | path or name on `PATH` | all | The FFmpeg executable. Resolved and tested at startup, and (edge) again by a `PATCH /properties` that turns a switch above on or changes the path while one is on. Only used when a switch above is on. |
 
 ## Timeshift
 

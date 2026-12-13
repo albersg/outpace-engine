@@ -11,12 +11,15 @@
 //!
 //! The published properties ([`WIRED`]) are the `http_guards` scope (Host guard, media CORS,
 //! the compat, search, cast and metrics route gates, `compat.ts_startup_timeout_ms` and the
-//! origin-HLS switches), `engine.max_sessions`, the shared HLS history budget, the inbound
-//! peer limits, the seed store bounds, reaper TTL and VOD disk reserve, the discovery policy
-//! (the non-global opt-ins, catalog hosts, resolvers and attesters, the descriptor fallback
-//! bound), the broadcast policy (source destinations, profiles, catalog registration, key
-//! names) and `diagnostics.seed_debug`. Every other change is stored
-//! and reported as pending until the next start. Before wired changes are published, the
+//! origin-HLS switches), `engine.max_sessions`, the `session` scope (the `stream.*` values
+//! new sessions, HLS packagers and relay leases copy when they are created,
+//! [`crate::session_policy`]), the shared HLS history budget, the inbound peer limits, the seed
+//! store bounds, reaper TTL and VOD disk reserve, the discovery policy (the non-global opt-ins,
+//! catalog hosts, resolvers and attesters, the descriptor fallback bound), the broadcast policy
+//! (source destinations, profiles, catalog registration, key names) and
+//! `diagnostics.seed_debug`. A change to audio conversion runs the FFmpeg preflight as part of
+//! validation, so a broken `stream.audio.ffmpeg_path` is refused, never half applied. Every
+//! other change is stored and reported as pending until the next start. Before wired changes are published, the
 //! configuration the engine would then run (its effective values with those changes) is
 //! checked too. If that fails, the wired changes are added one at a time, greedily in
 //! [`WIRED`] order, and the ones that cannot run yet are held as pending with `blocked_by`
@@ -28,7 +31,9 @@ use super::api::{apply_fields, Snapshot};
 use super::layers::{raw_value, Layers, Setting, Source};
 use super::{DefaultValue, Prop, PROPS};
 use crate::config::Config;
+use crate::hls_audio::PreparedNormalizer;
 use crate::http::guards::HttpGuards;
+use crate::session_policy::SessionPolicy;
 use ace_swarm::config_env::{self, Overlay};
 use serde_json::{json, Map, Value as JsonValue};
 use std::collections::BTreeMap;
@@ -54,6 +59,29 @@ pub static WIRED: &[&Prop] = &[
     &super::STREAM_ORIGIN_HLS_AS_TS,
     &super::CAST_ENABLED,
     &super::DIAGNOSTICS_METRICS_ENABLED,
+    // The session scope: read when a session, packager or relay lease is created.
+    &super::STREAM_SESSION_BUFFER,
+    &super::STREAM_PREFETCH_PIECES,
+    &super::STREAM_PREBUFFER_DURATION_MS,
+    &super::STREAM_PREBUFFER_MAX_BYTES,
+    &super::STREAM_PREBUFFER_TIMEOUT_MS,
+    &super::STREAM_RECOVERY_REQUEST_TIMEOUT_MS,
+    &super::STREAM_RECOVERY_STALE_UPSTREAM_TIMEOUT_MS,
+    &super::STREAM_RECOVERY_REQUEST_CHECK_INTERVAL_MS,
+    &super::STREAM_RECOVERY_MAX_ACTIVE_UPSTREAMS,
+    &super::STREAM_RECOVERY_MAX_PARALLEL_CONNECT,
+    &super::STREAM_RECOVERY_MAX_PIECE_ADVANCE,
+    &super::STREAM_RECOVERY_MAX_REASM_PIECES_AHEAD,
+    &super::STREAM_HLS_SEGMENT_PACKETS,
+    &super::STREAM_HLS_WINDOW_SEGMENTS,
+    &super::STREAM_HLS_SEGMENT_DURATION_MS,
+    &super::STREAM_HLS_STARTUP_SEGMENTS,
+    &super::STREAM_HLS_STARTUP_TIMEOUT_MS,
+    &super::STREAM_HLS_HISTORY_MAX_SECONDS,
+    &super::STREAM_HLS_HISTORY_MAX_BYTES,
+    &super::STREAM_AUDIO_HLS_NORMALIZE,
+    &super::STREAM_AUDIO_LIVE_NORMALIZE,
+    &super::STREAM_AUDIO_FFMPEG_PATH,
     &super::STREAM_HLS_HISTORY_TOTAL_BYTES,
     &super::PEER_INBOUND_MAX_CONNECTIONS,
     &super::PEER_INBOUND_MAX_PER_STREAM,
@@ -194,6 +222,75 @@ fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
         path if path == STREAM_ORIGIN_HLS_AS_TS.path => effective.hls_as_ts = next.hls_as_ts,
         path if path == CAST_ENABLED.path => effective.enable_cast = next.enable_cast,
         path if path == DIAGNOSTICS_METRICS_ENABLED.path => effective.metrics = next.metrics,
+        path if path == STREAM_SESSION_BUFFER.path => {
+            effective.session_buffer = next.session_buffer
+        }
+        path if path == STREAM_PREFETCH_PIECES.path => {
+            effective.prefetch_pieces = next.prefetch_pieces
+        }
+        path if path == STREAM_PREBUFFER_DURATION_MS.path => {
+            effective.startup_buffer.target_ms = next.startup_buffer.target_ms
+        }
+        path if path == STREAM_PREBUFFER_MAX_BYTES.path => {
+            effective.startup_buffer.max_bytes = next.startup_buffer.max_bytes
+        }
+        path if path == STREAM_PREBUFFER_TIMEOUT_MS.path => {
+            effective.startup_buffer.timeout_ms = next.startup_buffer.timeout_ms
+        }
+        path if path == STREAM_RECOVERY_REQUEST_TIMEOUT_MS.path => {
+            effective.live_recovery.request_timeout_ms = next.live_recovery.request_timeout_ms
+        }
+        path if path == STREAM_RECOVERY_STALE_UPSTREAM_TIMEOUT_MS.path => {
+            effective.live_recovery.stale_upstream_timeout_ms =
+                next.live_recovery.stale_upstream_timeout_ms
+        }
+        path if path == STREAM_RECOVERY_REQUEST_CHECK_INTERVAL_MS.path => {
+            effective.live_recovery.request_check_interval_ms =
+                next.live_recovery.request_check_interval_ms
+        }
+        path if path == STREAM_RECOVERY_MAX_ACTIVE_UPSTREAMS.path => {
+            effective.live_recovery.max_active_upstreams = next.live_recovery.max_active_upstreams
+        }
+        path if path == STREAM_RECOVERY_MAX_PARALLEL_CONNECT.path => {
+            effective.live_recovery.max_parallel_connect = next.live_recovery.max_parallel_connect
+        }
+        path if path == STREAM_RECOVERY_MAX_PIECE_ADVANCE.path => {
+            effective.live_recovery.max_piece_advance = next.live_recovery.max_piece_advance
+        }
+        path if path == STREAM_RECOVERY_MAX_REASM_PIECES_AHEAD.path => {
+            effective.live_recovery.max_reasm_pieces_ahead =
+                next.live_recovery.max_reasm_pieces_ahead
+        }
+        path if path == STREAM_HLS_SEGMENT_PACKETS.path => {
+            effective.hls.segment_packets = next.hls.segment_packets
+        }
+        path if path == STREAM_HLS_WINDOW_SEGMENTS.path => {
+            effective.hls.window_segments = next.hls.window_segments
+        }
+        path if path == STREAM_HLS_SEGMENT_DURATION_MS.path => {
+            effective.hls.segment_duration_ms = next.hls.segment_duration_ms
+        }
+        path if path == STREAM_HLS_STARTUP_SEGMENTS.path => {
+            effective.hls.startup_segments = next.hls.startup_segments
+        }
+        path if path == STREAM_HLS_STARTUP_TIMEOUT_MS.path => {
+            effective.hls.startup_timeout_ms = next.hls.startup_timeout_ms
+        }
+        path if path == STREAM_HLS_HISTORY_MAX_SECONDS.path => {
+            effective.hls_history.max_seconds = next.hls_history.max_seconds
+        }
+        path if path == STREAM_HLS_HISTORY_MAX_BYTES.path => {
+            effective.hls_history.max_bytes = next.hls_history.max_bytes
+        }
+        path if path == STREAM_AUDIO_HLS_NORMALIZE.path => {
+            effective.hls_audio.normalize = next.hls_audio.normalize
+        }
+        path if path == STREAM_AUDIO_LIVE_NORMALIZE.path => {
+            effective.live_audio_normalize = next.live_audio_normalize
+        }
+        path if path == STREAM_AUDIO_FFMPEG_PATH.path => {
+            effective.hls_audio.ffmpeg_path = next.hls_audio.ffmpeg_path.clone()
+        }
         path if path == STREAM_HLS_HISTORY_TOTAL_BYTES.path => {
             effective.hls_history.global_max_bytes = next.hls_history.global_max_bytes
         }
@@ -259,6 +356,8 @@ pub struct Targets {
     pub origin_hls: Option<Arc<crate::origin_hls::OriginHls>>,
     pub hls_as_ts: Option<Arc<crate::hls_as_ts::HlsAsTs>>,
     pub ace_sessions: Option<Arc<crate::http::AceSessionStore>>,
+    /// The `session` scope the provider, the manager and the origin relay read.
+    pub session: Option<watch::Sender<Arc<SessionPolicy>>>,
     /// Inbound limits (`peer.inbound.max_*`), read at the next accept, admission and rechoke.
     pub seeds: Option<ace_swarm::listen::SeedRegistry>,
     /// Seed store bounds, the VOD reserve and the reaper TTL (`store.seed.*`,
@@ -277,11 +376,19 @@ pub struct Targets {
     pub process: bool,
 }
 
+/// A change to the prepared FFmpeg that [`Targets::publish`] installs: `None` keeps the one
+/// the published session policy holds, `Some` replaces it (`Some(None)` when conversion is off).
+type NormalizerChange = Option<Option<PreparedNormalizer>>;
+
 impl Targets {
     /// Make the running engine use `config`'s wired values, moving from `previous`. Work that
     /// rebuilds state (resolvers, profiles, the key-name publisher) runs only when its values
     /// changed.
-    fn publish(&self, previous: &Config, config: &Config) {
+    fn publish(&self, previous: &Config, config: &Config, normalizer: NormalizerChange) {
+        if let Some(session) = &self.session {
+            let normalizer = normalizer.unwrap_or_else(|| session.borrow().normalizer().cloned());
+            session.send_replace(Arc::new(SessionPolicy::from_config(config, normalizer)));
+        }
         if self.process {
             crate::runtime::publish_process_policy(previous, config);
         }
@@ -696,6 +803,13 @@ impl PropertyStore {
                 return Err(error);
             }
         };
+        let normalizer = match preflight_audio(&current, &next).await {
+            Ok(normalizer) => normalizer,
+            Err(error) => {
+                log_probes("refused write", &changed);
+                return Err(error);
+            }
+        };
 
         let mut applied = Vec::new();
         let mut pending = Vec::new();
@@ -736,7 +850,8 @@ impl PropertyStore {
         // keeps concurrent writes in order, and the state lock is not held, so reads never wait
         // for the key files a publish can load.
         if publish {
-            self.targets.publish(&current.effective, &effective);
+            self.targets
+                .publish(&current.effective, &effective, normalizer);
         }
         *self
             .state
@@ -751,6 +866,56 @@ impl PropertyStore {
             dry_run: false,
         })
     }
+}
+
+/// Run the FFmpeg preflight (bounded by its own timeout) for the audio conversion `next` would
+/// run, when it is on and differs from the running one, and for the configured one when this
+/// write changes it and it differs again: a broken executable is a validation error, never a
+/// half-applied change. The result is the prepared FFmpeg to publish with `next`.
+async fn preflight_audio(current: &State, next: &State) -> Result<NormalizerChange, PatchError> {
+    let running = current.effective.normalization_config();
+    let applied = next.effective.normalization_config();
+    let configured = next.configured.normalization_config();
+    let mut change = None;
+    if applied != running {
+        change = Some(preflight(&applied).await?);
+    }
+    if configured.normalize
+        && configured != applied
+        && configured != running
+        && configured_audio_changes(current, next)
+    {
+        preflight(&configured).await?;
+    }
+    Ok(change)
+}
+
+/// Whether `next` configures another audio conversion than `current` does. An embedder's
+/// running [`Config`] can keep the two apart from the effective one for good, and a write to
+/// another property must not run the configured FFmpeg again. The raw values are compared too:
+/// before the first write, `current.configured` is the running `Config`, not what the layers say.
+fn configured_audio_changes(current: &State, next: &State) -> bool {
+    [
+        &super::STREAM_AUDIO_HLS_NORMALIZE,
+        &super::STREAM_AUDIO_LIVE_NORMALIZE,
+        &super::STREAM_AUDIO_FFMPEG_PATH,
+    ]
+    .into_iter()
+    .map(index_of)
+    .any(|index| current.configured_raw[index] != next.configured_raw[index])
+        && current.configured.normalization_config() != next.configured.normalization_config()
+}
+
+async fn preflight(
+    audio: &crate::config::HlsAudioConfig,
+) -> Result<Option<PreparedNormalizer>, PatchError> {
+    crate::hls_audio::preflight(audio).await.map_err(|error| {
+        PatchError::Validation(vec![json!({
+            "path": super::STREAM_AUDIO_FFMPEG_PATH.path,
+            "code": "invalid_value",
+            "message": error.to_string(),
+        })])
+    })
 }
 
 /// Log the local-access properties a write that commits nothing still validated. Validation

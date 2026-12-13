@@ -82,18 +82,31 @@ pub fn parse_index(value: &str) -> Result<u32, FileSelectionError> {
 /// percent-decoded before comparison, so an encoded duplicate is still a duplicate. Other
 /// parameters are ignored, as they were before selection existed.
 pub fn index_from_query(query: Option<&str>) -> Result<Option<u32>, FileSelectionError> {
-    let mut index = None;
+    u32_from_query(query, "index").map_err(|InvalidParameter| FileSelectionError::Invalid)
+}
+
+/// A query parameter that is not one plain decimal `u32`, or is given more than once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InvalidParameter;
+
+/// The strict `u32` query parameter `name`, under the rules of [`index_from_query`].
+pub(crate) fn u32_from_query(
+    query: Option<&str>,
+    name: &str,
+) -> Result<Option<u32>, InvalidParameter> {
+    let mut found = None;
     for pair in query.unwrap_or_default().split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(key).as_deref() != Some("index") {
+        if percent_decode(key).as_deref() != Some(name) {
             continue;
         }
-        let value = percent_decode(value).ok_or(FileSelectionError::Invalid)?;
-        if index.replace(parse_index(&value)?).is_some() {
-            return Err(FileSelectionError::Invalid);
+        let value = percent_decode(value).ok_or(InvalidParameter)?;
+        let value = parse_index(&value).map_err(|_| InvalidParameter)?;
+        if found.replace(value).is_some() {
+            return Err(InvalidParameter);
         }
     }
-    Ok(index)
+    Ok(found)
 }
 
 /// Strict percent-decoding: a malformed escape or non-UTF-8 result is `None`.
