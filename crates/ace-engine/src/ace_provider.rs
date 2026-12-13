@@ -349,8 +349,9 @@ pub struct AceProvider {
     /// Disabled unless configured, and always in private mode.
     descriptor_fallback: DescriptorFallback,
     /// The user's open resolvers (`OUTPACE_RESOLVERS`, #613). Empty unless configured; their
-    /// answers never enter the catalog-only stores above.
-    resolvers: Arc<crate::resolvers::Resolvers>,
+    /// answers never enter the catalog-only stores above. Replaceable while running: each
+    /// lookup takes the current ones once.
+    resolvers: crate::resolvers::SharedResolvers,
     /// `key:` name lookups (#616): where DHT lookups start, content by hash, and the last
     /// accepted pointer per name.
     key_names: Arc<crate::key_names::KeyNames>,
@@ -399,7 +400,7 @@ impl AceProvider {
             cache_dir: PathBuf::new(),
             warm_peers: WarmPeerCache::memory(),
             descriptor_fallback: DescriptorFallback::default(),
-            resolvers: Arc::default(),
+            resolvers: Default::default(),
             key_names: Arc::default(),
             reachability: None,
             #[cfg(test)]
@@ -484,8 +485,18 @@ impl AceProvider {
     /// Ask these open resolvers for content ids and infohashes (#613). Private mode never
     /// uses them: startup refuses that combination.
     pub fn with_resolvers(mut self, resolvers: Arc<crate::resolvers::Resolvers>) -> Self {
-        self.resolvers = resolvers;
+        self.resolvers = crate::resolvers::SharedResolvers::new(resolvers);
         self
+    }
+
+    /// The cell that holds this provider's resolvers, for replacing them while it runs.
+    pub(crate) fn shared_resolvers(&self) -> crate::resolvers::SharedResolvers {
+        self.resolvers.clone()
+    }
+
+    /// This provider's descriptor fallback store, for resizing it while it runs.
+    pub(crate) fn descriptor_fallback_store(&self) -> DescriptorFallback {
+        self.descriptor_fallback.clone()
     }
 
     /// Opt into resolving content ids as raw wrapped-transport hashes over BEP-9.

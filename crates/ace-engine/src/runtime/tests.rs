@@ -1930,3 +1930,36 @@ async fn accepting_guard_clears_the_flag_when_the_serve_task_is_cancelled() {
     let _ = task.await;
     assert!(!accepting.load(std::sync::atomic::Ordering::Relaxed));
 }
+
+/// #794: the environment variables that were read where they are used now set properties in
+/// the snapshot, with the same semantics: the non-global opt-ins only for exactly `1`, and
+/// `OUTPACE_SEED_DEBUG` for any value, even empty or `0`.
+#[test]
+fn moved_switches_keep_their_environment_semantics() {
+    let names = [
+        "OUTPACE_TRACKER_ALLOW_NON_GLOBAL",
+        "OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT",
+        "OUTPACE_SEED_DEBUG",
+    ];
+    let _lock = ENV_LOCK.lock().unwrap();
+    let _restore = EnvRestore::clear(&names);
+    let config = config_from_env().unwrap();
+    assert!(!config.tracker_allow_non_global);
+    assert!(!config.transport_allow_non_global);
+    assert!(!config.seed_debug);
+    for value in ["0", "true", "", " 1"] {
+        std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", value);
+        std::env::set_var("OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT", value);
+        let config = config_from_env().unwrap();
+        assert!(!config.tracker_allow_non_global, "{value:?}");
+        assert!(!config.transport_allow_non_global, "{value:?}");
+    }
+    std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", "1");
+    std::env::set_var("OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT", "1");
+    let config = config_from_env().unwrap();
+    assert!(config.tracker_allow_non_global && config.transport_allow_non_global);
+    for value in ["", "0", "1"] {
+        std::env::set_var("OUTPACE_SEED_DEBUG", value);
+        assert!(config_from_env().unwrap().seed_debug, "{value:?}");
+    }
+}

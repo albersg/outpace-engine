@@ -234,6 +234,32 @@ fn labels_are_claimed_once_and_released_by_their_own_claim() {
     assert!(publisher.claim("three", Some("news")).is_ok());
 }
 
+/// An evicted holder that already passed its held check allocates no further `seq`, so the new
+/// holder's pointers are above every one it signed.
+#[test]
+fn an_evicted_claim_signs_nothing() {
+    let publisher = publisher();
+    let label = Some("news");
+    let sign = |broadcast: &str, token| {
+        publisher.sign_held(broadcast, token, label, b"synthetic", None, CLOCK_FLOOR)
+    };
+    let one = publisher.claim("one", label).unwrap();
+    let (before, _) = sign("one", one).unwrap().unwrap();
+    assert!(publisher.holds("one", label, one));
+    publisher.evict("news");
+    assert_eq!(sign("one", one).err(), Some(Evicted));
+    let two = publisher.claim("two", label).unwrap();
+    let (first, _) = sign("two", two).unwrap().unwrap();
+    assert!(first.seq > before.seq);
+    assert_eq!(sign("one", one).err(), Some(Evicted));
+    let (next, _) = sign("two", two).unwrap().unwrap();
+    assert_eq!(next.seq, first.seq + 1, "nothing was allocated in between");
+    // A recreated broadcast's older claim is as good as evicted.
+    let again = publisher.claim("two", label).unwrap();
+    assert_eq!(sign("two", two).err(), Some(Evicted));
+    assert!(sign("two", again).is_ok());
+}
+
 fn tmp_dir(tag: &str) -> crate::test_dir::TestDir {
     crate::test_dir::TestDir::new(&format!("keyname-{tag}"))
 }

@@ -892,7 +892,7 @@ props! {
         apply: Live(Now),
         flags: NONE,
         default: Fixed(Value::Bool(false)),
-        get: |_| Value::External,
+        get: |c| Value::Bool(c.tracker_allow_non_global),
         doc: "Allow trackers on non-global addresses (env: exact `1`).",
     }
     DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL {
@@ -902,7 +902,7 @@ props! {
         apply: Live(Now),
         flags: NONE,
         default: Fixed(Value::Bool(false)),
-        get: |_| Value::External,
+        get: |c| Value::Bool(c.transport_allow_non_global),
         doc: "Allow transport-file fetches from non-global addresses (env: exact `1`).",
     }
     DISCOVERY_BEP9_CONTENT_ID_FALLBACK {
@@ -1215,7 +1215,7 @@ props! {
         apply: Live(New("seeding sessions")),
         flags: NONE,
         default: Fixed(Value::Bool(false)),
-        get: |_| Value::External,
+        get: |c| Value::Bool(c.seed_debug),
         doc: "Log seeding sessions in detail (env: set with any value).",
     }
 }

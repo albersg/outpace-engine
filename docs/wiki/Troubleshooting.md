@@ -139,6 +139,10 @@ Check the stream's `/status` while it stalls:
   Open the stream again.
 - `peers` dropping, or `recovery.upstream_reconnects` and `recovery.stale_teardowns` climbing:
   Outpace is rebuilding the pool after peers disconnected or stopped delivering contiguous media.
+  Each `upstream peer lost (<reason>)` line names the failing phase and cause: `read/...` or
+  `write/...` followed by `closed`, `timeout`, `io(<ErrorKind>)`, `wire`, `protocol` or
+  `infohash_mismatch`; `worker_closed` marks a loss synthesized after the worker exited;
+  `signature_rejected` marks a peer the pool disconnected after a failed source-signature fetch.
 - `harvesting gossip only` during a reconnect means a peer's advertised window ends before the
   resume point. Outpace briefly reads peer and source referrals from that connection, then closes
   it. When no current peer is available, Outpace tries eligible referrals before waiting on

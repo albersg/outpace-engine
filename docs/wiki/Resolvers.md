@@ -54,6 +54,17 @@ Each entry is a URL followed by optional space-separated options:
 - A malformed entry, an unreadable token file or more than four resolvers stops the daemon at
   startup with a message naming the entry's position. Resolvers can't be used in
   [private peer mode](Private-Peer-Mode).
+- (edge) `discovery.resolvers` and `discovery.resolver_attesters` can be changed while the
+  daemon runs with `PATCH /properties` ([Properties](Properties#what-takes-effect-at-once)).
+  The next lookup uses the new resolvers, which start with empty caches and down-memory; a
+  lookup already running finishes with the old ones. The highest [key-name](#key-names)
+  sequence number and the newest attestation accepted for each name are kept, so a change
+  never makes an older pointer acceptable again. A `discovery.resolvers` value set over HTTP in
+  which any entry has `token-file=` or `token-env=` is the exception: it doesn't apply until a restart
+  (after [saving](Properties#saving-to-the-config-file) it), because it would otherwise send a
+  local file or variable to a server the caller picked. The property then shows as pending with
+  `"reason": "token_source"`. A [relay](#running-a-relay) keeps the resolvers
+  it started with until the next start.
 
 ## What is asked, and when
 

@@ -20,9 +20,11 @@ start.
 - **Read at startup.** The config file, the environment and `--set` are read once; restart the
   daemon after changing them. With Docker Compose, recreate the container
   (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
-  (edge) `PATCH /properties` changes a few settings while the daemon runs (the `Host` check,
-  media CORS, the compat, search, cast and metrics routes, managed HLS origins and
-  `OUTPACE_MAX_SESSIONS`) and keeps every other change until the next start. The
+  (edge) `PATCH /properties` changes some settings while the daemon runs (the `Host` check,
+  media CORS, the compat, search, cast and metrics routes, managed HLS origins,
+  `OUTPACE_MAX_SESSIONS`, the discovery and broadcast policy such as catalog hosts, resolvers
+  and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`) and keeps every other change until the
+  next start. [Properties](Properties#what-takes-effect-at-once) lists them. The
   [Property Reference](Property-Reference) marks each property `now` or `restart`.
   `POST /properties/save` writes those changes to the config file, so they apply after a
   restart too, unless an environment variable or `--set` still sets them: those win over the
@@ -322,7 +324,7 @@ See [Broadcasting](Broadcasting).
 | `OUTPACE_BROADCAST_OPTIONS`<br>`broadcast.options` | `{}` | JSON object, at most 64 names and 262144 bytes | all | Per-broadcast title, bitrate, piece size, quality and categories, applied when a broadcast identity is created. From v1.5.0, also `register`, which opts one broadcast into catalog registration when it is created or resumed (ignored in private peer mode). |
 | `OUTPACE_BROADCAST_SOURCES`<br>`broadcast.sources` | `{}` | JSON object, at most 64 names and 256 KiB | all | HTTP(S) MPEG-TS sources to pull from and broadcast at startup. URLs can contain tokens, so treat this as a secret. An explicitly empty value is an error. |
 | `OUTPACE_BROADCAST_CATALOG_REGISTER`<br>`broadcast.catalog_register` | `false` | boolean | 1.3.0 | Register each public broadcast with the AceStream catalog, as the original engine does, so its catalog `acestream://` id plays on stock clients. Sends the transport descriptor to the catalog operator. Ignored in private peer mode. When off, broadcasts can still opt in one at a time (from v1.5.0): `outpace broadcast <name> --register`, `POST /broadcast/<name>/register` or a profile's `register` key. Turning the flag off doesn't clear such a saved choice. See [Broadcasting](Broadcasting#registering-with-the-acestream-catalog). |
-| `OUTPACE_BROADCAST_KEY_NAMES`<br>`broadcast.key_names` | `false` | boolean | 1.5.0 | Give every broadcast a self-certifying `key:` name, published in the BitTorrent DHT and kept across restarts. The ed25519 seed is created as `key-name.ed25519` in the data directory (owner-only) on first use; an unreadable or world-readable seed stops startup. Ignored in private peer mode. When off, broadcasts can still opt in one at a time: `outpace broadcast <name> --key-name` or a profile's `key_name`/`key_label`. See [Broadcasting](Broadcasting#key-names). |
+| `OUTPACE_BROADCAST_KEY_NAMES`<br>`broadcast.key_names` | `false` | boolean | 1.5.0 | Give every broadcast a self-certifying `key:` name, published in the BitTorrent DHT and kept across restarts. The ed25519 seed is created as `key-name.ed25519` in the data directory (owner-only) on first use; an unreadable or world-readable seed stops startup. (edge) Turned on over `PATCH /properties`, it loads the seed then. A seed it cannot load is logged as `[keyname] key names stay off` instead, and tried again at the next change to `broadcast.key_names` or `broadcast.options`. Ignored in private peer mode. When off, broadcasts can still opt in one at a time: `outpace broadcast <name> --key-name` or a profile's `key_name`/`key_label`. See [Broadcasting](Broadcasting#key-names). |
 | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`<br>`broadcast.sources_allow_non_global` | off | exact `1` | all | Let broadcast pull sources use private, loopback, CGNAT and IPv6 ULA addresses. Link-local and cloud-metadata addresses stay blocked. |
 | `OUTPACE_TRACKERS`<br>`discovery.trackers` | built-in public tracker | comma-separated URLs, at most 64 kept | all | Trackers written into **new** broadcast descriptors and used for their announcements. When set, it fully replaces the default. Outpace itself only announces to lowercase `udp://` entries. Existing broadcasts keep the trackers they were created with. From v1.5.0 the entries are also asked, after the built-in tracker, when this daemon or `outpace play` resolves a content id through `OUTPACE_BEP9_CONTENT_ID_FALLBACK`. |
 | `OUTPACE_SRT_BIND`<br>`broadcast.ingest.srt.bind` | unset (off) | numeric socket address | srt build | Turns on the SRT listener (UDP), for example `127.0.0.1:9000`. Starting a non-SRT build with this set fails. |
@@ -468,6 +470,10 @@ catalog isn't.
   swarm) ends that start with the catalog's answer instead of the saved copy.
 - A fresh catalog answer always wins and replaces the saved copy, because live infohashes
   change.
+- (edge) `PATCH /properties` can change `discovery.descriptor_fallback_entries` while the daemon
+  runs. A lower bound drops the oldest saved copies at once; `0` turns the fallback off
+  (nothing is used or saved, and the saved copies wait on disk); a later non-zero value turns it
+  back on.
 - The first start that falls back still waits for every catalog host to fail. Hosts that
   refuse connections fail at once; hosts that drop packets take about 6 seconds with the
   built-in list (see [Catalog hosts](#catalog-hosts)).
@@ -546,6 +552,8 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   host start at once. A healthy host answers in well under a second, so a
   reachable first host is normally the only one asked. A blocked host delays the next one by
   at most 0.75 seconds: the fifth host in a list starts at most 3 seconds after the first.
+- (edge) `PATCH /properties` can change `discovery.catalog_hosts` while the daemon runs: the
+  next lookup uses the new list, and a lookup already running keeps the hosts it started with.
 - Each host gets at most 4 seconds and the whole lookup at most 16 seconds. When every
   built-in host drops packets, the lookup gives up after about 6 seconds. Up to 8 hosts
   are asked at once, one request each. The `[catalog] lookup failed on every host:` log line
@@ -560,9 +568,10 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   so a slow connection attempt may use the time available to subsequent addresses.
 - The daemon and `outpace play` both read the list, and their startup log shows the number
   of configured hosts. Private peer mode skips the list because it never contacts the catalog.
-- The first custom list installed at startup applies to the whole process. Restart Outpace
-  to change or remove it. When embedding Outpace, later runtime instances share that list,
-  even if created with the default configuration.
+- A custom list applies to the whole process. Restart Outpace to change or remove it, or
+  (edge) change `discovery.catalog_hosts` with `PATCH /properties`
+  ([Properties](Properties#what-takes-effect-at-once)). When embedding Outpace, later runtime
+  instances share that list, even if created with the default configuration.
 - Stream search and broadcast catalog registration use other services and ignore it.
 - If every host fails, a readable HTTP `200` reply that fails catalog validation, an
   authenticated malformed descriptor or a mismatched swarm counts as a rejection. For a live

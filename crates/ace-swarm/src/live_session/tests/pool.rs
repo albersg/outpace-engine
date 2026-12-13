@@ -1,5 +1,142 @@
 use super::*;
 
+struct WriteFails;
+
+impl tokio::io::AsyncRead for WriteFails {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncWrite for WriteFails {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "write fails",
+        )))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn peer_loss_reason_classifies_every_peer_error() {
+    use std::io::{Error, ErrorKind};
+
+    let cases = [
+        (ace_peer::PeerError::Closed, "closed"),
+        (ace_peer::PeerError::Timeout, "timeout"),
+        (
+            ace_peer::PeerError::Io(Error::from(ErrorKind::ConnectionReset)),
+            "io(ConnectionReset)",
+        ),
+        (
+            ace_peer::PeerError::Wire(ace_wire::WireError::Truncated),
+            "wire",
+        ),
+        (ace_peer::PeerError::Protocol("bad exchange"), "protocol"),
+        (ace_peer::PeerError::InfohashMismatch, "infohash_mismatch"),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(PeerLossCause::of(&error).to_string(), expected);
+    }
+    assert_eq!(
+        PeerLossReason::read(&ace_peer::PeerError::Timeout).to_string(),
+        "read/timeout"
+    );
+    assert_eq!(
+        PeerLossReason::read(&ace_peer::PeerError::Closed),
+        PeerLossReason::Read(PeerLossCause::Closed)
+    );
+    assert_eq!(
+        PeerLossReason::write(&ace_peer::PeerError::Closed).to_string(),
+        "write/closed"
+    );
+    assert_eq!(PeerLossReason::WorkerClosed.to_string(), "worker_closed");
+}
+
+#[tokio::test]
+async fn peer_worker_reports_read_closed_reason() {
+    let (client, remote) = tokio::io::duplex(64);
+    drop(remote);
+    let addr: SocketAddrV4 = "127.0.0.1:8691".parse().unwrap();
+    let (events, mut event_rx) = mpsc::channel(8);
+    let (_commands, command_rx) = mpsc::channel(8);
+    let worker = tokio::spawn(peer_worker(
+        9,
+        addr,
+        PeerSession::new(client),
+        command_rx,
+        events,
+        Arc::new(AtomicU64::new(1)),
+    ));
+    let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("worker event")
+        .expect("event");
+    match event {
+        PeerEvent::Lost { reason, .. } => assert_eq!(
+            reason,
+            PeerLossReason::Read(PeerLossCause::Closed),
+            "an EOF on the read path must keep its phase and cause"
+        ),
+        other => panic!("expected a loss event, got {other:?}"),
+    }
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_worker_reports_write_io_reason() {
+    let addr: SocketAddrV4 = "127.0.0.1:8692".parse().unwrap();
+    let (events, mut event_rx) = mpsc::channel(8);
+    let (commands, command_rx) = mpsc::channel(8);
+    let worker = tokio::spawn(peer_worker(
+        10,
+        addr,
+        PeerSession::new(WriteFails),
+        command_rx,
+        events,
+        Arc::new(AtomicU64::new(1)),
+    ));
+    commands
+        .send(PeerCommand::Send(PeerMessage::KeepAlive))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("worker event")
+        .expect("event");
+    match event {
+        PeerEvent::Lost { reason, .. } => assert_eq!(
+            reason,
+            PeerLossReason::Write(PeerLossCause::Io(std::io::ErrorKind::BrokenPipe)),
+            "a write failure must keep its phase and ErrorKind"
+        ),
+        other => panic!("expected a loss event, got {other:?}"),
+    }
+    worker.await.unwrap();
+}
+
 struct PendingWriteIo<S> {
     inner: S,
     pending_writes: Arc<AtomicU64>,
@@ -643,6 +780,8 @@ async fn closed_peer_waits_for_synthetic_terminal_without_clearing_other_state()
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                reason: PeerLossReason::WorkerClosed,
+                ..
             }) if *addr == a_addr
         );
     let mut candidates = SessionCandidates::default();
@@ -652,6 +791,7 @@ async fn closed_peer_waits_for_synthetic_terminal_without_clearing_other_state()
     let pool_empty = if terminal_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             2,
@@ -666,6 +806,7 @@ async fn closed_peer_waits_for_synthetic_terminal_without_clearing_other_state()
     let stale_duplicate = PeerEvent::Lost {
         peer_id: 1,
         addr: a_addr,
+        reason: PeerLossReason::WorkerClosed,
     };
     let duplicate_current = stale_duplicate.is_current(&peers);
     let pending_after_terminal = poll_closed_peer_event(&peers, &mut events, &mut closed_prefix);
@@ -892,6 +1033,8 @@ async fn missing_lost_fallback_drains_bounded_prefix_while_healthy_events_contin
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                reason: PeerLossReason::WorkerClosed,
+                ..
             }) if *addr == a_addr
         );
     let mut candidates = SessionCandidates::default();
@@ -901,6 +1044,7 @@ async fn missing_lost_fallback_drains_bounded_prefix_while_healthy_events_contin
     let pool_empty = if terminal_is_a_lost {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1016,6 +1160,7 @@ async fn reserved_event_permit_blocks_fallback_and_replacement_prunes_old_genera
     let stale_old_event = PeerEvent::Lost {
         peer_id: 1,
         addr: old_addr,
+        reason: PeerLossReason::WorkerClosed,
     };
     event_tx.send(stale_old_event).await.unwrap();
     let stale_received = events.recv().await.unwrap();
@@ -1247,11 +1392,13 @@ async fn queued_worker_message_remains_current_before_terminal_loss_is_drained()
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr: event_addr,
+                ..
             }) if *event_addr == addr
         );
     let pool_empty = if terminal_is_current_lost {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1265,7 +1412,11 @@ async fn queued_worker_message_remains_current_before_terminal_loss_is_drained()
     };
     let pending_after_terminal = poll_closed_peer_event(&peers, &mut event_rx, &mut closed_prefix);
     let event_queue_empty = event_rx.is_empty();
-    let stale_duplicate = PeerEvent::Lost { peer_id: 1, addr };
+    let stale_duplicate = PeerEvent::Lost {
+        peer_id: 1,
+        addr,
+        reason: PeerLossReason::WorkerClosed,
+    };
     let duplicate_is_stale = !stale_duplicate.is_current(&peers);
     let loss_accounted_once = loss_count == 1
         && !candidates.eligible(Instant::now()).contains(&addr)
@@ -1480,6 +1631,7 @@ async fn another_verified_producer_suppresses_stale_source_refresh() {
     let terminal = PeerEvent::Lost {
         peer_id: 1,
         addr: producer,
+        reason: PeerLossReason::WorkerClosed,
     };
     let terminal_current = terminal.is_current(&peers);
     let mut loss_count = 0;
@@ -1487,6 +1639,7 @@ async fn another_verified_producer_suppresses_stale_source_refresh() {
     let pool_empty = if terminal_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1509,6 +1662,7 @@ async fn another_verified_producer_suppresses_stale_source_refresh() {
     let stale_duplicate = PeerEvent::Lost {
         peer_id: 1,
         addr: producer,
+        reason: PeerLossReason::WorkerClosed,
     };
     let duplicate_is_stale = !stale_duplicate.is_current(&peers);
 
@@ -1706,12 +1860,14 @@ async fn a_full_send_queue_drops_the_message_and_keeps_the_peer() {
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                ..
             }) if *addr == a_addr
         );
     let peer_count = AtomicU32::new(2);
     let pool_empty = if terminal_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1865,12 +2021,14 @@ async fn a_send_closed_marker_defers_loss_until_terminal_event() {
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                ..
             }) if *addr == a_addr
         );
     let peer_count = AtomicU32::new(2);
     let pool_empty = if terminal_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1887,6 +2045,7 @@ async fn a_send_closed_marker_defers_loss_until_terminal_event() {
     let duplicate_current = PeerEvent::Lost {
         peer_id: 1,
         addr: a_addr,
+        reason: PeerLossReason::WorkerClosed,
     }
     .is_current(&peers);
     let pending_after_terminal = poll_closed_peer_event(&peers, &mut events, &mut closed_prefix);
@@ -2122,6 +2281,8 @@ async fn saturated_send_enqueue_does_not_stall_other_peer_commands() {
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                reason: PeerLossReason::WorkerClosed,
+                ..
             }) if *addr == a_addr
         );
     let mut candidates = SessionCandidates::default();
@@ -2131,6 +2292,7 @@ async fn saturated_send_enqueue_does_not_stall_other_peer_commands() {
     let pool_empty = if terminal_is_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,

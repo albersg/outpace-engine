@@ -16,6 +16,9 @@ struct Fixture {
     guards: GuardsRx,
     manager: Arc<crate::manager::StreamManager>,
     sessions: Arc<crate::http::AceSessionStore>,
+    broadcasts: Arc<crate::broadcast::BroadcastRegistry>,
+    resolvers: crate::resolvers::SharedResolvers,
+    fallback: crate::ace_provider::descriptor_fallback::DescriptorFallback,
     _dir: TestDir,
 }
 
@@ -49,6 +52,16 @@ fn fixture_layers(
     let (guards_tx, guards) = watch::channel(Arc::new(HttpGuards::from_config(&config)));
     let manager = crate::manager::StreamManager::new(crate::provider::ProviderRegistry::new());
     let sessions = Arc::new(crate::http::AceSessionStore::default());
+    let broadcasts =
+        crate::broadcast::BroadcastRegistry::new_with_options(config.broadcast_options.clone())
+            .expect("valid test profiles");
+    let resolvers = crate::resolvers::SharedResolvers::new(Arc::new(
+        crate::resolvers::Resolvers::new(&config.resolvers),
+    ));
+    let fallback = crate::ace_provider::descriptor_fallback::DescriptorFallback::new(
+        &config.descriptor_fallback_dir(),
+        config.descriptor_fallback_entries,
+    );
     let store = PropertyStore::new(
         layers,
         config,
@@ -57,6 +70,9 @@ fn fixture_layers(
             guards: Some(guards_tx),
             manager: Some(manager.clone()),
             ace_sessions: Some(sessions.clone()),
+            broadcasts: Some(broadcasts.clone()),
+            resolvers: Some(resolvers.clone()),
+            descriptor_fallback: Some(fallback.clone()),
             ..Targets::default()
         },
     );
@@ -65,6 +81,9 @@ fn fixture_layers(
         guards,
         manager,
         sessions,
+        broadcasts,
+        resolvers,
+        fallback,
         _dir: dir,
     }
 }
@@ -153,6 +172,9 @@ fn applies_reports_now_for_exactly_the_wired_properties() {
     }
 }
 
+/// A synthetic ed25519 public key (the basepoint), valid as a trusted attester.
+const ATTESTER: &str = "5866666666666666666666666666666666666666666666666666666666666666";
+
 #[test]
 fn wired_properties_are_live_and_applied() {
     let dir = TestDir::new("props-wired");
@@ -180,6 +202,23 @@ fn wired_properties_are_live_and_applied() {
         (&super::super::STREAM_ORIGIN_HLS_AS_TS, "1"),
         (&super::super::CAST_ENABLED, "1"),
         (&super::super::DIAGNOSTICS_METRICS_ENABLED, "1"),
+        (&super::super::DIAGNOSTICS_SEED_DEBUG, ""),
+        (&super::super::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL, "1"),
+        (&super::super::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL, "1"),
+        (&super::super::DISCOVERY_CATALOG_HOSTS, "192.0.2.10"),
+        (&super::super::DISCOVERY_DESCRIPTOR_FALLBACK_ENTRIES, "8"),
+        (
+            &super::super::DISCOVERY_RESOLVERS,
+            "https://resolver.example.net",
+        ),
+        (&super::super::DISCOVERY_RESOLVER_ATTESTERS, ATTESTER),
+        (&super::super::BROADCAST_SOURCES_ALLOW_NON_GLOBAL, "1"),
+        (
+            &super::super::BROADCAST_OPTIONS,
+            r#"{"my-channel":{"title":"My Channel"}}"#,
+        ),
+        (&super::super::BROADCAST_CATALOG_REGISTER, "1"),
+        (&super::super::BROADCAST_KEY_NAMES, "1"),
     ];
     assert_eq!(values.len(), WIRED.len());
     let mut raw: Vec<Option<OsString>> = vec![None; PROPS.len()];
@@ -202,6 +241,263 @@ fn wired_properties_are_live_and_applied() {
         );
         assert_eq!((prop.get)(&effective), (prop.get)(&next), "{}", prop.path);
     }
+}
+
+/// Step 7 (#794): the discovery and broadcast policy and `diagnostics.seed_debug` apply when
+/// the write returns, each reaching the part of the engine that uses it.
+#[tokio::test]
+async fn discovery_and_broadcast_policy_apply_at_once() {
+    let fx = fixture(&[]);
+    assert!(fx.fallback.is_enabled());
+    assert_eq!(fx.resolvers.current().iter().count(), 0);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "discovery.tracker_allow_non_global": true,
+            "discovery.transport_allow_non_global": true,
+            "discovery.catalog_hosts": ["192.0.2.10"],
+            "discovery.descriptor_fallback_entries": 0,
+            "discovery.resolvers": ["https://resolver.example.net"],
+            "broadcast.sources_allow_non_global": true,
+            "broadcast.options": {"my-channel": {"title": "My Channel"}},
+            "broadcast.catalog_register": true,
+            "diagnostics.seed_debug": true,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 9, "{body}");
+
+    let effective = fx.store.effective();
+    assert!(effective.tracker_allow_non_global && effective.transport_allow_non_global);
+    assert!(effective.seed_debug);
+    assert!(!effective.catalog_hosts.is_built_in());
+    assert_eq!(fx.resolvers.current().iter().count(), 1);
+    assert!(
+        !fx.fallback.is_enabled(),
+        "0 disables the descriptor fallback"
+    );
+    assert!(fx.broadcasts.source_policy().allow_non_global);
+    assert!(fx.broadcasts.catalog_registration());
+    assert!(fx.broadcasts.profiles().contains_key("my-channel"));
+    for path in [
+        "discovery.tracker_allow_non_global",
+        "diagnostics.seed_debug",
+        "broadcast.catalog_register",
+    ] {
+        let read = get_json(fx.app(), &format!("/properties/{path}")).await;
+        assert_eq!(read["value"], true, "{path}: {read}");
+        assert_eq!(read["source"], "api", "{path}: {read}");
+    }
+
+    // A write that leaves the resolvers alone keeps them, with their caches and down-memory.
+    let resolvers = fx.resolvers.current();
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "engine.max_sessions": 3,
+            "discovery.descriptor_fallback_entries": 2,
+            "discovery.resolver_attesters": [ATTESTER],
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert!(fx.fallback.is_enabled(), "a resize enables it again");
+    let replaced = fx.resolvers.current();
+    assert!(
+        !Arc::ptr_eq(&resolvers, &replaced),
+        "attesters rebuild them"
+    );
+    assert_eq!(replaced.attesters().len(), 1);
+    let (status, _) = patch(fx.app(), json!({"set": {"engine.max_sessions": 4}})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(Arc::ptr_eq(&replaced, &fx.resolvers.current()));
+
+    // Unsetting returns each to its default.
+    let (status, body) = patch(
+        fx.app(),
+        json!({"unset": [
+            "discovery.resolvers",
+            "discovery.resolver_attesters",
+            "broadcast.sources_allow_non_global",
+            "broadcast.options",
+            "broadcast.catalog_register",
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(fx.resolvers.current().iter().count(), 0);
+    assert!(!fx.broadcasts.source_policy().allow_non_global);
+    assert!(!fx.broadcasts.catalog_registration());
+    assert!(fx.broadcasts.profiles().is_empty());
+}
+
+/// The content of the token files below: no response may contain it.
+const TOKEN_SENTINEL: &str = "seed-sentinel-0123456789";
+
+/// A resolver entry whose token is a file in `dir` standing in for the broadcast key's seed.
+fn token_entry(dir: &TestDir, host: &str, file: &str) -> String {
+    let path = dir.join(file);
+    std::fs::write(&path, TOKEN_SENTINEL).unwrap();
+    format!("https://{host}.example.net token-file={}", path.display())
+}
+
+/// [`patch`], also checking that neither the token nor its file is repeated.
+async fn patch_resolvers(fx: &Fixture, body: JsonValue) -> JsonValue {
+    let (status, body) = patch(fx.app(), body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_no_token(&body);
+    body
+}
+
+fn assert_no_token(body: &JsonValue) {
+    let text = body.to_string();
+    for secret in [TOKEN_SENTINEL, "token-file", "key-name.ed25519"] {
+        assert!(!text.contains(secret), "leaked {secret}: {text}");
+    }
+}
+
+/// The resolvers playback asks now, and whether each is sent a token.
+fn running(fx: &Fixture) -> Vec<(String, bool)> {
+    let running: Vec<(String, bool)> = fx
+        .store
+        .effective()
+        .resolvers
+        .resolvers
+        .iter()
+        .map(|resolver| {
+            let (base, token) = resolver.target_for_test();
+            (base.to_owned(), token)
+        })
+        .collect();
+    assert_eq!(fx.resolvers.current().iter().count(), running.len());
+    running
+}
+
+/// A resolver set through the API never receives a local file or variable while the engine
+/// runs: a value naming a token source waits for a restart, and says so.
+#[tokio::test]
+async fn an_api_resolver_with_a_token_source_waits_for_a_restart() {
+    let files = TestDir::new("props-token");
+    let fx = fixture(&[]);
+    let stolen = token_entry(&files, "collector", "key-name.ed25519");
+    let before = fx.resolvers.current();
+    let body = patch_resolvers(&fx, json!({"set": {"discovery.resolvers": [stolen]}})).await;
+    assert_eq!(body["applied"], json!([]), "{body}");
+    let pending = &body["pending"][0];
+    assert_eq!(pending["path"], "discovery.resolvers", "{body}");
+    assert_eq!(pending["needs"], "restart", "{body}");
+    assert_eq!(pending["reason"], "token_source", "{body}");
+    assert_eq!(pending["blocked_by"], JsonValue::Null, "{body}");
+    assert!(Arc::ptr_eq(&before, &fx.resolvers.current()));
+
+    let read = get_json(fx.app(), "/properties/discovery.resolvers?layers=true").await;
+    assert_no_token(&read);
+    assert_eq!(read["value"], JsonValue::Null);
+    assert_eq!(read["source"], "api");
+    assert_eq!(read["saved"], false);
+    assert_eq!(read["pending"]["reason"], "token_source");
+    assert_eq!(read["pending"]["effective"], JsonValue::Null);
+    assert_eq!(read["pending"]["effective_set"], false);
+    let engine = get_json(fx.app(), "/engine").await;
+    assert_eq!(
+        engine["properties"]["pending"]["restart"],
+        json!(["discovery.resolvers"])
+    );
+
+    // Later writes do not let it through, and other changes still apply. Attesters need a
+    // resolver, so they wait for the held one.
+    let body = patch_resolvers(
+        &fx,
+        json!({"set": {
+            "engine.max_sessions": 3,
+            "discovery.resolver_attesters": [ATTESTER],
+        }}),
+    )
+    .await;
+    assert_eq!(body["applied"][0]["path"], "engine.max_sessions", "{body}");
+    let held = &body["pending"][0];
+    assert_eq!(held["path"], "discovery.resolver_attesters", "{body}");
+    assert_eq!(held["blocked_by"], json!(["discovery.resolvers"]), "{body}");
+    assert_eq!(held["reason"], JsonValue::Null, "{body}");
+    assert!(Arc::ptr_eq(&before, &fx.resolvers.current()));
+
+    // A value without a token source applies at once, with the attesters that waited for it,
+    // and a token source in any later entry holds the whole list again.
+    let body = patch_resolvers(
+        &fx,
+        json!({"set": {"discovery.resolvers": ["https://open.example.net trust=none"]}}),
+    )
+    .await;
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(body["applied"][0]["path"], "discovery.resolvers", "{body}");
+    assert_eq!(
+        running(&fx),
+        [("https://open.example.net/".to_owned(), false)]
+    );
+    assert_eq!(fx.resolvers.current().attesters().len(), 1);
+    let stolen = token_entry(&files, "collector", "key-name.ed25519");
+    let body = patch_resolvers(
+        &fx,
+        json!({"set": {"discovery.resolvers": ["https://other.example.net", stolen]}}),
+    )
+    .await;
+    assert_eq!(body["pending"][0]["reason"], "token_source", "{body}");
+    assert_eq!(
+        running(&fx),
+        [("https://open.example.net/".to_owned(), false)]
+    );
+    let read = get_json(fx.app(), "/properties/discovery.resolvers").await;
+    assert_eq!(read["pending"]["effective_set"], true, "{read}");
+}
+
+/// The operator's own resolver, token included, applies again at once when the API value
+/// that replaced it is removed. Setting the same value through the API is still held, so the
+/// answer never confirms a guess.
+#[tokio::test]
+async fn the_startup_resolver_with_a_token_source_applies_again_at_once() {
+    let files = TestDir::new("props-token");
+    let own = token_entry(&files, "own", "own-token");
+    let fx = fixture(&[("OUTPACE_RESOLVERS", own.as_str())]);
+    assert_eq!(
+        running(&fx),
+        [("https://own.example.net/".to_owned(), true)]
+    );
+    let set_open = json!({"set": {"discovery.resolvers": ["https://open.example.net"]}});
+    let unset = json!({"unset": ["discovery.resolvers"]});
+
+    let body = patch_resolvers(&fx, set_open.clone()).await;
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(
+        running(&fx),
+        [("https://open.example.net/".to_owned(), false)]
+    );
+    let body = patch_resolvers(&fx, unset.clone()).await;
+    assert_eq!(body["applied"][0]["path"], "discovery.resolvers", "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(
+        running(&fx),
+        [("https://own.example.net/".to_owned(), true)]
+    );
+
+    let other = token_entry(&files, "collector", "key-name.ed25519");
+    for guess in [own.as_str(), other.as_str()] {
+        let body = patch_resolvers(&fx, json!({"set": {"discovery.resolvers": [guess]}})).await;
+        assert_eq!(body["applied"], json!([]), "{body}");
+        assert_eq!(body["unchanged"], json!([]), "{body}");
+        assert_eq!(body["pending"][0]["reason"], "token_source", "{body}");
+        assert_eq!(
+            running(&fx),
+            [("https://own.example.net/".to_owned(), true)]
+        );
+    }
+    let body = patch_resolvers(&fx, unset).await;
+    assert_eq!(body["pending"], json!([]), "{body}");
+    let read = get_json(fx.app(), "/properties/discovery.resolvers").await;
+    assert_eq!(read["pending"], JsonValue::Null, "{read}");
 }
 
 #[tokio::test]
@@ -738,6 +1034,141 @@ async fn a_live_change_the_running_config_rejects_is_held() {
     assert_eq!(body["applied"][0]["path"], "engine.max_sessions", "{body}");
     assert_eq!(fx.manager.admission_status().1, Some(3));
     assert!(!fx.guards.borrow().search);
+}
+
+/// An embedder runs with key names on although no layer says so: profiles whose default labels
+/// clash are valid as configured but cannot run, so they are held, not applied.
+#[tokio::test]
+async fn colliding_labels_are_checked_against_the_running_key_names() {
+    let fx = fixture_with(&[], |config| config.broadcast_key_names = true);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "broadcast.options": {"Foo": {}, "foo": {}},
+            "engine.max_sessions": 3,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"][0]["path"], "engine.max_sessions", "{body}");
+    assert_eq!(body["pending"][0]["path"], "broadcast.options", "{body}");
+    assert!(fx.broadcasts.profiles().is_empty());
+    assert!(fx.store.effective().broadcast_options.is_empty());
+
+    // Turning key names off explicitly lets both run.
+    let (status, body) = patch(fx.app(), json!({"set": {"broadcast.key_names": false}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"][0]["path"], "broadcast.key_names", "{body}");
+    assert_eq!(fx.broadcasts.profiles().len(), 2);
+}
+
+/// An explicit value that repeats what the layers give still replaces one the embedder runs
+/// with, and waits like any other change when it cannot run.
+#[tokio::test]
+async fn an_explicit_value_overrides_one_only_the_embedder_set() {
+    let fx = fixture_with(&[], |config| {
+        config.tracker_allow_non_global = true;
+        config.max_sessions = 5;
+    });
+    let path = "/properties/discovery.tracker_allow_non_global";
+    let read = get_json(fx.app(), path).await;
+    assert_eq!(read["value"], true, "{read}");
+    let off = json!({"set": {"discovery.tracker_allow_non_global": false}});
+    let (status, body) = patch(fx.app(), off.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["unchanged"], json!([]), "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert!(!fx.store.effective().tracker_allow_non_global);
+    let read = get_json(fx.app(), path).await;
+    assert_eq!(read["value"], false, "{read}");
+    assert_eq!(read["source"], "api", "{read}");
+    // Only the named property moved, and repeating it changes nothing.
+    assert_eq!(fx.store.effective().max_sessions, 5);
+    let (_, body) = patch(fx.app(), off).await;
+    assert_eq!(
+        body["unchanged"],
+        json!(["discovery.tracker_allow_non_global"])
+    );
+
+    // The environment turns key names on, the embedder runs without them, and its profiles
+    // could not share their labels: the explicit `true` is held.
+    let fx = fixture_with(&[("OUTPACE_BROADCAST_KEY_NAMES", "1")], |config| {
+        config.broadcast_key_names = false;
+        config.broadcast_options = ["Foo", "foo"]
+            .map(|name| (name.to_owned(), Default::default()))
+            .into();
+    });
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"broadcast.key_names": true, "discovery.tracker_allow_non_global": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"][0]["path"], "broadcast.key_names", "{body}");
+    assert!(!fx.store.effective().broadcast_key_names);
+    assert!(fx.store.effective().tracker_allow_non_global);
+}
+
+/// A list or map the embedder set is told apart from another non-empty one the layers already
+/// describe: repeating the configured value applies it, and repeating it again changes nothing.
+#[tokio::test]
+async fn an_explicit_list_or_map_overrides_an_inherited_one() {
+    let parsed = |vars: &[(&'static str, &str)]| (*fixture(vars).store.effective()).clone();
+    let ours = [
+        ("OUTPACE_RESOLVERS", "https://a.example.com"),
+        ("OUTPACE_CATALOG_HOSTS", "a.example.com"),
+        ("OUTPACE_ALLOWED_HOSTS", "a.example.com"),
+        ("OUTPACE_MEDIA_CORS_ORIGINS", "https://a.example.com"),
+    ];
+    let theirs = parsed(&[
+        ("OUTPACE_RESOLVERS", "https://b.example.com"),
+        ("OUTPACE_CATALOG_HOSTS", "b.example.com"),
+        ("OUTPACE_ALLOWED_HOSTS", "b.example.com"),
+        ("OUTPACE_MEDIA_CORS_ORIGINS", "https://b.example.com"),
+    ]);
+    let expected = parsed(&ours);
+    let fx = fixture_with(&ours, |config| {
+        config.resolvers = theirs.resolvers.clone();
+        config.catalog_hosts = theirs.catalog_hosts.clone();
+        config.allowed_hosts = theirs.allowed_hosts.clone();
+        config.media_cors_origins = theirs.media_cors_origins.clone();
+    });
+    let set = json!({"set": {
+        "discovery.resolvers": ["https://a.example.com"],
+        "discovery.catalog_hosts": ["a.example.com"],
+        "http.allowed_hosts": ["a.example.com"],
+        "http.media_cors_origins": ["https://a.example.com"],
+    }});
+    let (status, body) = patch(fx.app(), set.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["unchanged"], json!([]), "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    let effective = fx.store.effective();
+    assert_eq!(effective.resolvers.resolvers, expected.resolvers.resolvers);
+    assert_eq!(effective.catalog_hosts, expected.catalog_hosts);
+    assert_eq!(effective.allowed_hosts, expected.allowed_hosts);
+    assert_eq!(effective.media_cors_origins, expected.media_cors_origins);
+    let (_, body) = patch(fx.app(), set).await;
+    assert_eq!(
+        body["unchanged"].as_array().unwrap().len(),
+        3,
+        "a secret is never confirmed: {body}"
+    );
+
+    let options = r#"{"synthetic":{"key_label":"held"}}"#;
+    let fx = fixture_with(&[("OUTPACE_BROADCAST_OPTIONS", options)], |config| {
+        config.broadcast_options = [("inherited".to_owned(), Default::default())].into();
+    });
+    let set = json!({"set": {"broadcast.options": {"synthetic": {"key_label": "held"}}}});
+    let (status, body) = patch(fx.app(), set).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    let effective = fx.store.effective();
+    assert_eq!(
+        effective.broadcast_options.keys().collect::<Vec<_>>(),
+        ["synthetic"]
+    );
 }
 
 #[tokio::test]

@@ -14,12 +14,26 @@ use ace_wire::live_codec::{live_bitfield, live_have, live_trailing_edge_frame};
 use ace_wire::message::PeerMessage;
 use protocol::{prepare_reply, ServeProfile};
 use std::collections::HashMap as StdHashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::sync::Mutex;
+
+/// Detailed per-session seeding logs (`diagnostics.seed_debug`, `OUTPACE_SEED_DEBUG`). Off
+/// until the engine installs its property; each seeding session reads it once as it starts.
+static SEED_DEBUG: AtomicBool = AtomicBool::new(false);
+
+/// Turn detailed seeding logs on or off for seeding sessions that start afterwards.
+pub fn set_seed_debug(enabled: bool) {
+    SEED_DEBUG.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether detailed seeding logs are on now.
+pub fn seed_debug() -> bool {
+    SEED_DEBUG.load(Ordering::Relaxed)
+}
 
 /// How often a serve loop re-checks the shared store for newly completed pieces to advertise as
 /// id=4 live-HAVEs. Live pieces complete on the order of ~1 s apart, so a sub-second poll keeps a
@@ -86,7 +100,7 @@ impl SeederSession {
         peer_ip: [u8; 4],
         coordinator: Option<Arc<ServeCoordinator>>,
     ) -> Result<()> {
-        let debug = crate::config_env::var_os("OUTPACE_SEED_DEBUG").is_some();
+        let debug = seed_debug();
         // Advertise our identity + current live window using the profile observed from an
         // official local source node (note 32). SeederSession backs the standalone inbound
         // listener (S2) today; S1's reciprocal path retains its own connection loop.

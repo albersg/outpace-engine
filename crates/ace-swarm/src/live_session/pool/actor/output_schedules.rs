@@ -254,7 +254,14 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
                     assert!(!output.bytes.is_empty());
                     output_bytes += output.bytes.len();
                     if !retired {
-                        control_events.send(PeerEvent::Lost { peer_id: 1, addr }).await.unwrap();
+                        control_events
+                            .send(PeerEvent::Lost {
+                                peer_id: 1,
+                                addr,
+                                reason: PeerLossReason::WorkerClosed,
+                            })
+                            .await
+                            .unwrap();
                         retired = true;
                     }
                 }

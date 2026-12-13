@@ -267,6 +267,223 @@ async fn store_is_bounded_by_entry_count_on_disk_and_in_memory() {
     );
 }
 
+/// `discovery.descriptor_fallback_entries` is live (#794): a resize bounds the next write,
+/// `0` disables the store without touching the disk, and a later resize enables it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resize_applies_at_once_and_zero_disables() {
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 0);
+    assert!(!store.is_enabled());
+    store.record(KEY, &info(7));
+    store.settled().await;
+    assert!(!dir.exists(), "a store disabled at start touches no disk");
+
+    store.set_capacity(3);
+    assert!(store.is_enabled());
+    for marker in 1..=3u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    store.settled().await;
+    assert_eq!(store.len_for_test(), 3);
+
+    // A smaller bound prunes at once, in memory and on disk, and holds for the next record.
+    store.set_capacity(2);
+    assert_eq!(store.len_for_test(), 2, "pruned before any record");
+    let mut served = 0;
+    for marker in 1..=3u8 {
+        served += usize::from(store.lookup([marker; 20]).await.is_some());
+    }
+    assert_eq!(served, 2);
+    store.settled().await;
+    let bytes = std::fs::read(dir.join(FILE)).unwrap();
+    assert_eq!(parse(&bytes, unix_now()).unwrap().len(), 2);
+    store.set_capacity(1);
+    store.record([4; 20], &info(4));
+    store.settled().await;
+    assert_eq!(store.len_for_test(), 1);
+    assert_eq!(store.lookup([4; 20]).await.unwrap().0, info(4));
+    let bytes = std::fs::read(dir.join(FILE)).unwrap();
+    assert_eq!(parse(&bytes, unix_now()).unwrap().len(), 1);
+
+    // Disabled: nothing is served or written, and the held entry waits for a resize.
+    store.set_capacity(0);
+    assert!(!store.is_enabled());
+    assert!(store.lookup([4; 20]).await.is_none());
+    store.note_catalog_outage(store.outage_epoch());
+    assert_eq!(store.catalog_outage(), Remembered::No);
+    store.set_capacity(MAX_ENTRIES + 1);
+    assert!(store.is_enabled());
+    assert_eq!(store.lookup([4; 20]).await.unwrap().0, info(4));
+
+    // A fresh result while disabled evicts the held one: it can never be served later.
+    store.set_capacity(0);
+    store.record([4; 20], &info(5));
+    store.set_capacity(1);
+    assert!(store.lookup([4; 20]).await.is_none());
+    store.settled().await;
+}
+
+/// A bound lowered before the first use also covers the rows already on disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lower_bound_prunes_a_file_not_loaded_yet() {
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 3);
+    for marker in 1..=3u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    store.settled().await;
+    drop(store);
+    let saved = || {
+        parse(&std::fs::read(dir.join(FILE)).unwrap(), unix_now())
+            .unwrap()
+            .len()
+    };
+    assert_eq!(saved(), 3);
+
+    let store = DescriptorFallback::new(&dir, 3);
+    store.set_capacity(1);
+    store.settled().await;
+    assert_eq!((store.len_for_test(), saved()), (1, 1));
+}
+
+/// Disabling keeps what the store holds, even with a write still to run, and forgets the
+/// catalog outage; enabling it with a lower bound prunes to that bound.
+#[cfg(unix)]
+#[tokio::test]
+async fn disabling_keeps_the_entries_and_forgets_the_outage() {
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 4);
+    for marker in 1..=3u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    let stale = store.outage_epoch();
+    store.note_catalog_outage(store.outage_epoch());
+    assert_eq!(store.catalog_outage(), Remembered::Outage);
+    store.set_capacity(0);
+    store.settled().await;
+    assert_eq!(store.len_for_test(), 3);
+
+    store.set_capacity(2);
+    assert_eq!(store.len_for_test(), 2);
+    assert_eq!(store.catalog_outage(), Remembered::No);
+    store.note_catalog_outage(stale);
+    assert_eq!(
+        store.catalog_outage(),
+        Remembered::No,
+        "a lookup from before the store was disabled cannot bring the outage back"
+    );
+    store.settled().await;
+    let bytes = std::fs::read(dir.join(FILE)).unwrap();
+    assert_eq!(parse(&bytes, unix_now()).unwrap().len(), 2);
+}
+
+/// An eviction deferred while the store was disabled reaches the disk when it is enabled again,
+/// even at the same size: a restart never brings the evicted row back.
+#[cfg(unix)]
+#[tokio::test]
+async fn enabling_writes_the_evictions_a_disabled_store_deferred() {
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 4);
+    for marker in 1..=2u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    store.settled().await;
+    let saved = || parse(&std::fs::read(dir.join(FILE)).unwrap(), unix_now()).unwrap();
+
+    store.set_capacity(0);
+    store.forget([1; 20]);
+    store.settled().await;
+    assert_eq!(saved().len(), 2, "a disabled store writes nothing");
+    store.set_capacity(4);
+    store.settled().await;
+    assert_eq!(saved().into_keys().collect::<Vec<_>>(), [[2; 20]]);
+
+    // Also one deferred before the file was ever loaded.
+    drop(store);
+    let store = DescriptorFallback::new(&dir, 0);
+    store.forget([2; 20]);
+    store.set_capacity(4);
+    store.settled().await;
+    assert!(saved().is_empty());
+}
+
+/// A store disabled while a lookup loads the file serves nothing to that lookup, and keeps what
+/// the load found for a later resize.
+#[cfg(unix)]
+#[tokio::test]
+async fn disabling_during_the_first_load_serves_nothing() {
+    use futures::FutureExt;
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 4);
+    store.record(KEY, &info(1));
+    store.settled().await;
+    drop(store);
+
+    let store = DescriptorFallback::new(&dir, 4);
+    let mut lookup = Box::pin(store.lookup(KEY));
+    {
+        // The load waits for this lock.
+        let _io = store.0.as_ref().unwrap().io.lock().unwrap();
+        assert!((&mut lookup).now_or_never().is_none());
+        store.set_capacity(0);
+    }
+    assert!(lookup.await.is_none());
+    store.settled().await;
+    assert_eq!(store.len_for_test(), 1);
+    store.set_capacity(4);
+    assert!(store.lookup(KEY).await.is_some());
+}
+
+/// A store disabled while a lookup reopens the file keeps the write it owes until it is enabled
+/// again.
+#[cfg(unix)]
+#[tokio::test]
+async fn disabling_during_a_load_defers_the_write_it_owes() {
+    use futures::FutureExt;
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 4);
+    for marker in 1..=2u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    store.settled().await;
+    drop(store);
+    let saved = || parse(&std::fs::read(dir.join(FILE)).unwrap(), unix_now()).unwrap();
+
+    // The eviction is owed before the file is loaded; nothing writes it while disabled.
+    let store = DescriptorFallback::new(&dir, 0);
+    store.forget([1; 20]);
+    let inner = store.0.as_ref().unwrap();
+    inner.capacity.store(4, Ordering::Relaxed);
+    let mut lookup = Box::pin(store.lookup([2; 20]));
+    {
+        // The load waits for this lock.
+        let _io = inner.io.lock().unwrap();
+        assert!((&mut lookup).now_or_never().is_none());
+        store.set_capacity(0);
+    }
+    assert!(lookup.await.is_none());
+    store.settled().await;
+    assert_eq!(saved().len(), 2, "a disabled store writes nothing");
+    store.set_capacity(4);
+    store.settled().await;
+    assert_eq!(saved().into_keys().collect::<Vec<_>>(), [[2; 20]]);
+}
+
+/// A task handed to a store that was just disabled still runs: a start waits for its answer.
+#[tokio::test]
+async fn a_disabled_store_still_runs_a_task() {
+    let store = DescriptorFallback::new(&temp_dir(), 4);
+    store.set_capacity(0);
+    let (reply, received) = tokio::sync::oneshot::channel();
+    store.spawn_task(Box::pin(async move {
+        let _ = reply.send(());
+    }));
+    received.await.expect("the task ran");
+    store.settled().await;
+}
+
 #[tokio::test]
 async fn unrestorable_descriptors_are_never_stored() {
     let dir = temp_dir();
@@ -800,7 +1017,7 @@ fn record_transport_measurement() {
         for run in 0..RUNS {
             let store = DescriptorFallback(Some(Arc::new(Inner {
                 path: PathBuf::from("/nonexistent/outpace-measure"),
-                capacity: 8,
+                capacity: AtomicUsize::new(8),
                 state: Mutex::default(),
                 io: Mutex::new(Io::Unavailable(Instant::now())),
                 outage: DownMemory::default(),

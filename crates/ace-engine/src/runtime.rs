@@ -59,6 +59,10 @@ pub struct EngineRuntime {
     srt_config: Option<crate::srt::config::PreparedConfig>,
     /// The resolver relay (#614), when `OUTPACE_RESOLVER_BIND` is set.
     relay: Option<Arc<crate::relay::Relay>>,
+    /// The playback provider's resolvers and descriptor fallback store, which
+    /// `PATCH /properties` replaces and resizes. `None` without the `ace` network.
+    playback_resolvers: Option<crate::resolvers::SharedResolvers>,
+    descriptor_fallback: Option<crate::ace_provider::descriptor_fallback::DescriptorFallback>,
 
     background: RuntimeTasks,
 }
@@ -152,6 +156,7 @@ pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
     crate::private_network::validate_private_config(&config, &bootstrap_peers_from_env())?;
     crate::outbound_proxy::validate_proxy_config(&config)?;
     crate::broadcast_options::validate_broadcast_options(&config.broadcast_options)?;
+    crate::broadcast::validate_key_labels(&config)?;
     if config.session_buffer == 0 {
         return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
     }
@@ -170,13 +175,10 @@ pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
 /// resolvers, relay, identity, private mode, catalog hosts) read their own variables.
 fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     // Read later, outside this function, by readers that cannot fail: checked here so a
-    // non-UTF-8 value stops startup instead of reading as unset. The process environment
-    // does not change after startup.
+    // non-UTF-8 value stops startup instead of reading as unset.
     for prop in [
         &props::DISCOVERY_TRACKERS,
         &props::DISCOVERY_BOOTSTRAP_PEERS,
-        &props::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL,
-        &props::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL,
     ] {
         strict_env(prop.env)?;
     }
@@ -185,6 +187,15 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         allow_non_global_broadcast_source: parse_non_global_source_opt_in(
             strict_env(props::BROADCAST_SOURCES_ALLOW_NON_GLOBAL.env)?.as_deref(),
         ),
+        // Exact `1` switches, like the broadcast-source opt-in.
+        tracker_allow_non_global: strict_env(props::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL.env)?
+            .as_deref()
+            == Some("1"),
+        transport_allow_non_global: strict_env(props::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL.env)?
+            .as_deref()
+            == Some("1"),
+        // Set with any value, even empty, means on; `0` does not turn it off.
+        seed_debug: config_env::var_os(props::DIAGNOSTICS_SEED_DEBUG.env).is_some(),
         ..defaults
     };
     config.srt = crate::srt::config::SrtConfig::from_lookup(config_env::var_os)?;
@@ -973,6 +984,53 @@ fn ace_provider_with_resolvers(
         .with_live_recovery(config.live_recovery)
 }
 
+/// Install the process-wide discovery and diagnostics settings `config` changes from the
+/// library defaults, before any lookup: the catalog hosts (never in private mode, which
+/// contacts no catalog), the tracker and transport-fetch opt-ins and detailed seeding logs. A
+/// setting left at its default is not written, so a fresh process starts from the library
+/// defaults and an embedder's own setting is kept. Each field of `config` then holds what the
+/// process uses, inherited settings included, so the property store reports them and moves
+/// from them. `PATCH /properties` replaces them later through [`publish_process_policy`].
+pub(crate) fn install_process_policy(config: &mut Config) {
+    if !config.peer_policy.is_private() {
+        if !config.catalog_hosts.is_built_in() {
+            ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+        }
+        config.catalog_hosts = ace_swarm::catalog_hosts::current();
+    }
+    if config.tracker_allow_non_global {
+        ace_swarm::discover::set_tracker_allow_non_global(true);
+    }
+    config.tracker_allow_non_global =
+        ace_swarm::discover::TrackerPolicy::current().allow_non_global;
+    if config.transport_allow_non_global {
+        ace_swarm::resolve::set_transport_allow_non_global(true);
+    }
+    config.transport_allow_non_global = ace_swarm::resolve::allow_non_global_transport();
+    if config.seed_debug {
+        ace_swarm::seed::set_seed_debug(true);
+    }
+    config.seed_debug = ace_swarm::seed::seed_debug();
+}
+
+/// Move the process-wide settings of [`install_process_policy`] from `previous` to `config`,
+/// writing only those that changed: every later announce, transport fetch and catalog lookup,
+/// and every seeding session that starts afterwards, uses them.
+pub(crate) fn publish_process_policy(previous: &Config, config: &Config) {
+    if previous.catalog_hosts != config.catalog_hosts && !config.peer_policy.is_private() {
+        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+    }
+    if previous.tracker_allow_non_global != config.tracker_allow_non_global {
+        ace_swarm::discover::set_tracker_allow_non_global(config.tracker_allow_non_global);
+    }
+    if previous.transport_allow_non_global != config.transport_allow_non_global {
+        ace_swarm::resolve::set_transport_allow_non_global(config.transport_allow_non_global);
+    }
+    if previous.seed_debug != config.seed_debug {
+        ace_swarm::seed::set_seed_debug(config.seed_debug);
+    }
+}
+
 /// The checks [`build_runtime`] runs on a [`Config`] that read a property `PATCH /properties`
 /// applies to the running engine, against the rest of that `Config`. The property store runs
 /// them on the configuration it would publish, so a change the running `Config` (an
@@ -981,6 +1039,7 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
     config
         .acestream_services
         .validate(config.peer_policy.is_private())?;
+    crate::broadcast::validate_key_labels(config)?;
     Ok(())
 }
 
@@ -1029,9 +1088,7 @@ pub async fn build_runtime(
     crate::engine_identity::apply(&config)?;
     // Before any provider, listener or announcer opens a socket.
     ace_swarm::proxy::install(&config.proxy);
-    if !config.peer_policy.is_private() {
-        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
-    }
+    install_process_policy(&mut config);
 
     // Fail fast on a misconfigured disk cache, and start from a clean slate: wipe the cache root
     // so per-infohash dirs orphaned by a hard crash (no `Drop` ran) don't survive a restart. The
@@ -1098,6 +1155,8 @@ pub async fn build_runtime(
         config.broadcast_options.clone(),
     )?;
     let mut key_lookup = None;
+    let mut playback_resolvers = None;
+    let mut descriptor_fallback = None;
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
             .with_peer_policy(config.peer_policy.clone())
@@ -1117,6 +1176,8 @@ pub async fn build_runtime(
             .with_inbound_announce_port_receiver(announce_port_rx.clone())
             .with_reachability(reachability.clone());
         let provider = Arc::new(provider);
+        playback_resolvers = Some(provider.shared_resolvers());
+        descriptor_fallback = Some(provider.descriptor_fallback_store());
         key_lookup = Some(crate::ace_provider::relay_key_lookup(Arc::clone(&provider)));
         registry.register(provider);
     }
@@ -1255,6 +1316,8 @@ pub async fn build_runtime(
 
         srt_config,
         relay,
+        playback_resolvers,
+        descriptor_fallback,
 
         background,
     })
@@ -1397,6 +1460,8 @@ async fn serve_http_inner(
 
         srt_config,
         relay,
+        playback_resolvers,
+        descriptor_fallback,
 
         background: _,
     } = runtime;
@@ -1457,6 +1522,10 @@ async fn serve_http_inner(
             origin_hls: Some(origin_hls.clone()),
             hls_as_ts: Some(hls_as_ts.clone()),
             ace_sessions: Some(ace_sessions.clone()),
+            broadcasts: Some(broadcasts.registry.clone()),
+            resolvers: playback_resolvers,
+            descriptor_fallback,
+            process: true,
         },
     );
     let state = AppState {

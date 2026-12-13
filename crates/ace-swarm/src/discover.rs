@@ -11,6 +11,7 @@ use ace_tracker::codec::{AnnounceEvent, TransferState};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const DISCOVERY_PEER_TARGET: usize = 8;
@@ -40,9 +41,10 @@ impl Default for DiscoveryOptions {
 /// from an untrusted metadata peer, so by default we refuse to turn them into DNS lookups and
 /// UDP announce traffic aimed at non-globally-routable hosts.
 ///
-/// Set `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1` to opt into the permissive policy in production
-/// (see [`TrackerPolicy::from_env`]) for controlled/self-hosted deployments with a private
-/// tracker; any other value, including unset, keeps the default deny.
+/// The engine opts into the permissive policy for controlled/self-hosted deployments with a
+/// private tracker through `discovery.tracker_allow_non_global`
+/// (`OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1`), which it installs with
+/// [`set_tracker_allow_non_global`]; [`TrackerPolicy::current`] reads it at each announce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TrackerPolicy {
     /// Allow private/loopback/link-local/multicast destinations. Off by default (`false`); opt
@@ -50,21 +52,20 @@ pub struct TrackerPolicy {
     pub allow_non_global: bool,
 }
 
-impl TrackerPolicy {
-    /// Build a policy from the environment: `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1` allows
-    /// non-globally-routable tracker destinations; anything else (including unset) denies.
-    pub fn from_env() -> Self {
-        Self::from_env_value(
-            crate::config_env::var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL")
-                .ok()
-                .as_deref(),
-        )
-    }
+/// The process-wide tracker opt-in. Off until the engine installs its property.
+static TRACKER_ALLOW_NON_GLOBAL: AtomicBool = AtomicBool::new(false);
 
-    /// Pure parse of the `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` value: only `Some("1")` allows.
-    fn from_env_value(value: Option<&str>) -> Self {
+/// Set the process-wide tracker policy (`discovery.tracker_allow_non_global`). Takes effect at
+/// the next announce or lookup that resolves a tracker list.
+pub fn set_tracker_allow_non_global(allow: bool) {
+    TRACKER_ALLOW_NON_GLOBAL.store(allow, Ordering::Relaxed);
+}
+
+impl TrackerPolicy {
+    /// The policy the process uses now: the installed opt-in, else the default deny.
+    pub fn current() -> Self {
         TrackerPolicy {
-            allow_non_global: value == Some("1"),
+            allow_non_global: TRACKER_ALLOW_NON_GLOBAL.load(Ordering::Relaxed),
         }
     }
 }
@@ -191,7 +192,7 @@ async fn discover_tracker_peers(
         port,
         event,
         left,
-        TrackerPolicy::from_env(),
+        TrackerPolicy::current(),
     )
     .await
 }
@@ -332,7 +333,7 @@ pub async fn discover_peers_incremental(
         infohash,
         peer_id,
         port,
-        TrackerPolicy::from_env(),
+        TrackerPolicy::current(),
         |source_tx| dht_source(*infohash, options, source_tx),
         peers,
     )
@@ -361,7 +362,7 @@ pub async fn discover_metadata_peers(
         trackers,
         key,
         peer_id,
-        TrackerPolicy::from_env(),
+        TrackerPolicy::current(),
         |source_tx| dht_source(*key, options, source_tx),
         peers,
     )
@@ -862,47 +863,28 @@ mod tests {
         assert!(got.is_empty());
     }
 
-    #[test]
-    fn tracker_policy_env_value_parses_to_deny_unless_exactly_one() {
-        // Pure parse, no env mutation: only the exact value "1" opts in.
-        assert!(!TrackerPolicy::from_env_value(None).allow_non_global);
-        assert!(!TrackerPolicy::from_env_value(Some("0")).allow_non_global);
-        assert!(!TrackerPolicy::from_env_value(Some("true")).allow_non_global);
-        assert!(!TrackerPolicy::from_env_value(Some("")).allow_non_global);
-        assert!(TrackerPolicy::from_env_value(Some("1")).allow_non_global);
-    }
+    /// Restores the default deny on drop (even on panic).
+    struct PolicyGuard;
 
-    /// Restores the prior `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` value on drop (even on panic).
-    struct EnvGuard(Option<std::ffi::OsString>);
-
-    impl EnvGuard {
-        fn capture() -> Self {
-            EnvGuard(std::env::var_os("OUTPACE_TRACKER_ALLOW_NON_GLOBAL"))
-        }
-    }
-
-    impl Drop for EnvGuard {
+    impl Drop for PolicyGuard {
         fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", value),
-                None => std::env::remove_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL"),
-            }
+            set_tracker_allow_non_global(false);
         }
     }
 
     /// Guards the wiring in `discover_tracker_peers`: it must resolve with
-    /// `TrackerPolicy::from_env()`, not the default policy. Without the env opt-in a loopback
-    /// tracker must never be contacted; with `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1` the announce
-    /// must actually reach the socket. This is the only test that mutates the env var.
+    /// `TrackerPolicy::current()`, not the default policy. Without the opt-in a loopback
+    /// tracker must never be contacted; once it is set the announce must actually reach the
+    /// socket, with no restart. This is the only test that changes the process-wide opt-in.
     #[tokio::test]
-    async fn announce_seeder_contacts_loopback_tracker_only_with_env_opt_in() {
-        let _restore = EnvGuard::capture();
+    async fn announce_seeder_contacts_loopback_tracker_only_with_opt_in() {
+        let _restore = PolicyGuard;
 
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let tracker_url = format!("udp://{}/announce", server.local_addr().unwrap());
 
         // Default deny: the resolve must filter loopback, so no packet reaches the socket.
-        std::env::remove_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL");
+        set_tracker_allow_non_global(false);
         let peers = announce_seeder(
             std::slice::from_ref(&tracker_url),
             &[3u8; 20],
@@ -942,12 +924,12 @@ mod tests {
         });
 
         // Opt-in: the same call must now complete the connect+announce exchange.
-        std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", "1");
+        set_tracker_allow_non_global(true);
         let peers = announce_seeder(&[tracker_url], &[3u8; 20], &[4u8; 20], 6881).await;
         assert!(peers.is_empty(), "fake tracker returned zero peers");
         tokio::time::timeout(Duration::from_secs(5), served)
             .await
-            .expect("tracker was never contacted despite OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1")
+            .expect("tracker was never contacted despite the opt-in")
             .unwrap();
     }
 

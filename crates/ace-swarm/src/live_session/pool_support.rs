@@ -476,7 +476,11 @@ pub(super) fn poll_closed_peer_event(
     // Fully free capacity also excludes reserved, not-yet-published messages.
     let drained = events.capacity() == events.max_capacity();
     if let Some(event) = pending.iter().find_map(|(&peer_id, &(addr, remaining))| {
-        (remaining == 0 || drained).then_some(PeerEvent::Lost { peer_id, addr })
+        (remaining == 0 || drained).then_some(PeerEvent::Lost {
+            peer_id,
+            addr,
+            reason: PeerLossReason::WorkerClosed,
+        })
     }) {
         return Some(event);
     }
@@ -726,8 +730,10 @@ pub(super) async fn retransmit_stalled_requests(
 }
 
 /// Shared terminal path, after the generation's queued reliable events are handled.
+#[allow(clippy::too_many_arguments)] // terminal pool path already threads the shared state
 pub(super) async fn handle_pool_peer_loss(
     peer_id: u64,
+    reason: PeerLossReason,
     peers: &mut BTreeMap<u64, PeerRuntime>,
     continuity: &mut Continuity,
     chunks_per_piece: u16,
@@ -738,8 +744,9 @@ pub(super) async fn handle_pool_peer_loss(
     let lost_producer = peers.get(&peer_id).is_some_and(|peer| peer.produced_output);
     if let Some(lost) = drop_peer_runtime(peer_id, peers, continuity) {
         crate::alog!(
-            "[ace] {lost}: upstream peer lost",
-            lost = candidates.policy().log_endpoint(lost)
+            "[ace] {lost}: upstream peer lost ({reason})",
+            lost = candidates.policy().log_endpoint(lost),
+            reason = reason
         );
         record_pool_losses(candidates, loss_count, [lost]);
         let newly_lost = advance_pool_requests(peers, continuity, chunks_per_piece).await;

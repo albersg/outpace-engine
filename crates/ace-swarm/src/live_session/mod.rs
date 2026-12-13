@@ -247,6 +247,75 @@ pub(super) enum PeerCommand {
     Stop,
 }
 
+/// Classification of the `PeerError` that ended a peer session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerLossCause {
+    Closed,
+    Timeout,
+    Io(std::io::ErrorKind),
+    Wire,
+    Protocol,
+    InfohashMismatch,
+}
+
+impl PeerLossCause {
+    fn of(error: &ace_peer::PeerError) -> Self {
+        match error {
+            ace_peer::PeerError::Closed => Self::Closed,
+            ace_peer::PeerError::Timeout => Self::Timeout,
+            ace_peer::PeerError::Io(error) => Self::Io(error.kind()),
+            ace_peer::PeerError::Wire(_) => Self::Wire,
+            ace_peer::PeerError::Protocol(_) => Self::Protocol,
+            ace_peer::PeerError::InfohashMismatch => Self::InfohashMismatch,
+        }
+    }
+}
+
+impl std::fmt::Display for PeerLossCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("closed"),
+            Self::Timeout => f.write_str("timeout"),
+            Self::Io(kind) => write!(f, "io({kind:?})"),
+            Self::Wire => f.write_str("wire"),
+            Self::Protocol => f.write_str("protocol"),
+            Self::InfohashMismatch => f.write_str("infohash_mismatch"),
+        }
+    }
+}
+
+/// Why a peer session ended: the failing phase plus the error classification, or a
+/// loss synthesized from a worker that exited or was aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerLossReason {
+    Read(PeerLossCause),
+    Write(PeerLossCause),
+    WorkerClosed,
+    /// The pool disconnected a peer itself after a failed source-signature fetch.
+    SignatureRejected,
+}
+
+impl PeerLossReason {
+    pub(super) fn read(error: &ace_peer::PeerError) -> Self {
+        Self::Read(PeerLossCause::of(error))
+    }
+
+    pub(super) fn write(error: &ace_peer::PeerError) -> Self {
+        Self::Write(PeerLossCause::of(error))
+    }
+}
+
+impl std::fmt::Display for PeerLossReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(cause) => write!(f, "read/{cause}"),
+            Self::Write(cause) => write!(f, "write/{cause}"),
+            Self::WorkerClosed => f.write_str("worker_closed"),
+            Self::SignatureRejected => f.write_str("signature_rejected"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum PeerEvent {
     Message {
@@ -257,13 +326,16 @@ pub(super) enum PeerEvent {
     Lost {
         peer_id: u64,
         addr: SocketAddrV4,
+        reason: PeerLossReason,
     },
 }
 
 impl PeerEvent {
     pub(super) fn is_current(&self, peers: &BTreeMap<u64, PeerRuntime>) -> bool {
         let (peer_id, addr) = match self {
-            Self::Message { peer_id, addr, .. } | Self::Lost { peer_id, addr } => (peer_id, addr),
+            Self::Message { peer_id, addr, .. } | Self::Lost { peer_id, addr, .. } => {
+                (peer_id, addr)
+            }
         };
         peers.get(peer_id).is_some_and(|peer| peer.addr == *addr)
     }

@@ -94,13 +94,13 @@ Columns:
 | `store.vod_disk_reserve_bytes` | `OUTPACE_VOD_DISK_RESERVE_BYTES` | `uint (bytes)` | `268435456` | restart | live (new VOD starts) |  | Free space a disk-mode VOD download leaves on the cache filesystem. |
 | `discovery.trackers` | `OUTPACE_TRACKERS` | `list<URL>` | the built-in public tracker | restart | live (new broadcast identities and content-id lookups) |  | Extra trackers to announce to and ask. |
 | `discovery.bootstrap_peers` | `OUTPACE_ACE_PEERS` | `list<IPv4 address>` | `[]` | restart | live (new sessions) |  | Peers every session dials first. |
-| `discovery.tracker_allow_non_global` | `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` | `bool` | `false` | restart | live (now) |  | Allow trackers on non-global addresses (env: exact `1`). |
-| `discovery.transport_allow_non_global` | `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` | `bool` | `false` | restart | live (now) |  | Allow transport-file fetches from non-global addresses (env: exact `1`). |
+| `discovery.tracker_allow_non_global` | `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` | `bool` | `false` | now | live (now) |  | Allow trackers on non-global addresses (env: exact `1`). |
+| `discovery.transport_allow_non_global` | `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` | `bool` | `false` | now | live (now) |  | Allow transport-file fetches from non-global addresses (env: exact `1`). |
 | `discovery.bep9_content_id_fallback` | `OUTPACE_BEP9_CONTENT_ID_FALLBACK` | `bool` | `false` | restart | live (new resolutions) |  | Allow the raw-transport-hash BEP-9 content-id fallback. |
-| `discovery.catalog_hosts` | `OUTPACE_CATALOG_HOSTS` | `list<host[:port]>` | `(built-in)` | restart | live (now) |  | Ordered catalog endpoints for content-id lookups. |
-| `discovery.descriptor_fallback_entries` | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `uint (descriptors)` | `64` | restart | live (now) |  | Last-known-good descriptors kept for catalog outages; 0 disables. |
-| `discovery.resolvers` | `OUTPACE_RESOLVERS` | `list<resolver spec>` | `[]` | restart | live (new lookups) | secret, local-access | Open resolvers asked for names. |
-| `discovery.resolver_attesters` | `OUTPACE_RESOLVER_ATTESTERS` | `list<64-hex ed25519 key>` | `[]` | restart | live (new lookups) |  | Trusted resolver attestation keys. |
+| `discovery.catalog_hosts` | `OUTPACE_CATALOG_HOSTS` | `list<host[:port]>` | `(built-in)` | now | live (now) |  | Ordered catalog endpoints for content-id lookups. |
+| `discovery.descriptor_fallback_entries` | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `uint (descriptors)` | `64` | now | live (now) |  | Last-known-good descriptors kept for catalog outages; 0 disables. |
+| `discovery.resolvers` | `OUTPACE_RESOLVERS` | `list<resolver spec>` | `[]` | now | live (new lookups) | secret, local-access | Open resolvers asked for names. |
+| `discovery.resolver_attesters` | `OUTPACE_RESOLVER_ATTESTERS` | `list<64-hex ed25519 key>` | `[]` | now | live (new lookups) |  | Trusted resolver attestation keys. |
 | `relay.bind` | `OUTPACE_RESOLVER_BIND` | `addr` | `(unset)` | restart | reload (relay) |  | Address the resolver relay listens on; unset turns the relay off. |
 | `relay.tokens` | `OUTPACE_RESOLVER_TOKENS` | `list<string>` | `[]` | restart | reload (relay) | secret | Bearer tokens the relay accepts. |
 | `relay.tokens_file` | `OUTPACE_RESOLVER_TOKENS_FILE` | `path` | `(unset)` | restart | reload (relay) | local-access | File of relay bearer tokens, one per line. |
@@ -113,10 +113,10 @@ Columns:
 | `broadcast.ingest.srt.latency_ms` | `OUTPACE_SRT_LATENCY_MS` | `uint (ms)` | `120` | restart | reload (srt) |  | SRT receive latency. |
 | `broadcast.ingest.srt.max_connections` | `OUTPACE_SRT_MAX_CONNECTIONS` | `uint (connections)` | `4` | restart | reload (srt) |  | Concurrent SRT publishers. |
 | `broadcast.sources` | `OUTPACE_BROADCAST_SOURCES` | `map` | `{}` | restart | reload (broadcast_sources) | secret | Declared pull sources, by broadcast name. |
-| `broadcast.sources_allow_non_global` | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE` | `bool` | `false` | restart | live (new source attachments and reconnects) |  | Allow pull sources on non-global addresses (env: exact `1`). |
-| `broadcast.options` | `OUTPACE_BROADCAST_OPTIONS` | `map` | `{}` | restart | live (new identity admissions) |  | Origination profiles, by broadcast name. |
-| `broadcast.catalog_register` | `OUTPACE_BROADCAST_CATALOG_REGISTER` | `bool` | `false` | restart | live (now) |  | Register public broadcasts with the AceStream catalog. |
-| `broadcast.key_names` | `OUTPACE_BROADCAST_KEY_NAMES` | `bool` | `false` | restart | live (new identity admissions) |  | Give every broadcast a self-certifying `key:` name. |
+| `broadcast.sources_allow_non_global` | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE` | `bool` | `false` | now | live (new source attachments and reconnects) |  | Allow pull sources on non-global addresses (env: exact `1`). |
+| `broadcast.options` | `OUTPACE_BROADCAST_OPTIONS` | `map` | `{}` | now | live (new identity admissions) |  | Origination profiles, by broadcast name. |
+| `broadcast.catalog_register` | `OUTPACE_BROADCAST_CATALOG_REGISTER` | `bool` | `false` | now | live (now) |  | Register public broadcasts with the AceStream catalog. |
+| `broadcast.key_names` | `OUTPACE_BROADCAST_KEY_NAMES` | `bool` | `false` | now | live (new identity admissions) |  | Give every broadcast a self-certifying `key:` name. |
 | `support.sources` | `OUTPACE_SUPPORT_SOURCES` | `map` | `(unset)` | restart | reload (support) | secret | Autonomous support sources. |
 | `cast.enabled` | `OUTPACE_ENABLE_CAST` | `bool` | `false` | now | live (now) |  | Serve the DLNA/UPnP casting routes. |
 | `proxy.url` | `OUTPACE_PROXY` | `string` | `(unset)` | restart | restart | secret | Outbound SOCKS5 proxy URL. |
@@ -124,5 +124,5 @@ Columns:
 | `private.peers` | `OUTPACE_PRIVATE_PEERS` | `list<IPv4 address>` | `(unset)` | restart | restart | secret | Private peer mode: the only peers the engine contacts. |
 | `private.descriptors` | `OUTPACE_PRIVATE_DESCRIPTORS` | `map` | `(unset)` | restart | restart | secret, local-access | Private-mode descriptor files, by alias. |
 | `diagnostics.metrics.enabled` | `OUTPACE_METRICS` | `bool` | `false` | now | live (now) |  | Serve Prometheus metrics at `/metrics`. |
-| `diagnostics.seed_debug` | `OUTPACE_SEED_DEBUG` | `bool` | `false` | restart | live (new seeding sessions) |  | Log seeding sessions in detail (env: set with any value). |
+| `diagnostics.seed_debug` | `OUTPACE_SEED_DEBUG` | `bool` | `false` | now | live (new seeding sessions) |  | Log seeding sessions in detail (env: set with any value). |
 <!-- END GENERATED -->
