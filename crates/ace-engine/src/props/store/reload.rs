@@ -460,25 +460,34 @@ fn read_file(path: &std::path::Path) -> Result<FileLayer, String> {
             .map_err(|error| refused_file(path, &error.to_string()));
     }
     #[cfg(unix)]
-    if let Err(error) = regular_or_absent(path) {
-        let shown = path.display();
-        return Err(refused_file(
-            path,
-            &format!("cannot read config file {shown}: {error}"),
-        ));
-    }
-    crate::props::layers::read_layer(path, "config file", false)
-        .map_err(|error| refused_file(path, &error.0))
+    let layer = match open_regular(path) {
+        Ok(Some(file)) => crate::props::layers::layer_from_file(path, "config file", file),
+        Ok(None) => Ok(crate::props::layers::absent_layer(path)),
+        Err(error) => {
+            let shown = path.display();
+            let error = format!("cannot read config file {shown}: {error}");
+            return Err(refused_file(path, &error));
+        }
+    };
+    #[cfg(not(unix))]
+    let layer = crate::props::layers::read_layer(path, "config file", false);
+    layer.map_err(|error| refused_file(path, &error.0))
 }
 
-/// Refuse a path that became a pipe or a device since startup: reading one can wait forever,
-/// and the reload holds the store meanwhile.
+/// Open the config file, `None` when there is none. A path that became a pipe or a device since
+/// startup is refused: opening or reading one can wait forever, and the reload holds the store
+/// meanwhile. The open itself never waits, and it is the opened file that is checked.
 #[cfg(unix)]
-fn regular_or_absent(path: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(()),
+fn open_regular(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path);
+    match opened {
+        Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
         Ok(_) => Err(std::io::Error::other("not a regular file")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
