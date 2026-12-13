@@ -1041,9 +1041,12 @@ impl PoolActor<'_> {
 
     async fn on_peer_event(&mut self, event: PeerEvent) -> Option<FollowEnd> {
         let (peer_id, addr, msg) = match event {
-            PeerEvent::Lost { peer_id, .. } => {
+            PeerEvent::Lost {
+                peer_id, reason, ..
+            } => {
                 if handle_pool_peer_loss(
                     peer_id,
+                    reason,
                     &mut self.peers,
                     self.continuity,
                     self.chunks_per_piece,
@@ -1473,6 +1476,7 @@ impl PoolActor<'_> {
         // last producer goes; an empty pool ends after this message is handled.
         handle_pool_peer_loss(
             peer_id,
+            PeerLossReason::SignatureRejected,
             &mut self.peers,
             self.continuity,
             self.chunks_per_piece,
