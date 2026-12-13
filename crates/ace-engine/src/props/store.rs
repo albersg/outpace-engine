@@ -165,11 +165,10 @@ pub fn applies(prop: &Prop) -> &'static str {
 }
 
 /// Whether the API layer sets `prop`, which is wired or belongs to a reload unit, while
-/// `effective` runs a value the layers do
-/// not describe (an embedder's [`Config`], or a process-wide setting it installed). The
-/// environment forms can be equal then, `false` and unset for one, so they alone would miss that
-/// the explicit value still has to be applied. A reload secret is never compared
-/// ([`State::unapplied`] marks it).
+/// `effective` runs a value the layers do not describe (an embedder's [`Config`], or a
+/// process-wide setting it installed). The environment forms can be equal then, `false` and
+/// unset for one, so they alone would miss that the explicit value still has to be applied. A
+/// reload secret is never compared ([`State::unapplied`] marks it).
 fn overrides_inherited(
     prop: &Prop,
     held: bool,

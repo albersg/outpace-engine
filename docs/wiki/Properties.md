@@ -595,11 +595,11 @@ Things to know:
 - **The same port on another interface can fail.** On Linux, `127.0.0.1:6878` to `0.0.0.0:6878`
   gives `bind_failed`, because the old address is still open while the new one is tried. Move to
   another port, or save the change and restart.
-- **New contents of a tokens or passphrase file aren't noticed.** The SRT passphrase file is read
-  again whenever the `srt` part is replaced, and `relay.tokens_file` when `relay.tokens` or
-  `relay.tokens_file` changed. If you only edit the file, restart, or point the property at a file
-  with another name and reload. `relay.attestation_key_file` is compared by key, so a reload with
-  `reread_file` does pick up a new one.
+- **New contents of a key, tokens or passphrase file don't count as a change.** A reload replaces
+  a part only when one of its properties changed. If you only edited the file that
+  `relay.tokens_file`, `relay.attestation_key_file` or
+  `broadcast.ingest.srt.passphrase_file` names, restart, or point the property at a file with
+  another name and reload.
 - **A cast that is playing** keeps its old URL. If the TV reconnects after `http.bind` moved, start
   the cast again.
 - **One reload at a time.** While one runs, another reload, `PATCH` and save get
