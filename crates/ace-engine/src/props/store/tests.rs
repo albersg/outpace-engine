@@ -1053,6 +1053,47 @@ async fn a_live_change_the_running_config_rejects_is_held() {
     assert!(!fx.guards.borrow().search);
 }
 
+/// The layers describe a disk cache, small history and no profile, but an embedder runs with a
+/// memory cache, a large per-stream history and a profile with large pieces. Bounds only the
+/// layers' configuration could run with are held; ones the running configuration takes apply.
+#[tokio::test]
+async fn store_bounds_the_running_config_rejects_are_held() {
+    let cache = TestDir::new("props-store-cache");
+    let fx = fixture_with(
+        &[
+            ("OUTPACE_CACHE_TYPE", "disk"),
+            ("OUTPACE_CACHE_DIR", cache.to_str().unwrap()),
+            ("OUTPACE_HISTORY_BYTES", "1048576"),
+        ],
+        |config| {
+            config.cache_type = crate::config::CacheType::Memory;
+            config.hls_history.max_bytes = 128 << 20;
+            config.broadcast_options =
+                serde_json::from_value::<
+                    BTreeMap<String, crate::broadcast_options::BroadcastOptions>,
+                >(json!({"synthetic": {"piece_length": 131_072}}))
+                .unwrap();
+        },
+    );
+    let before = fx.store.effective();
+    for (path, held, taken) in [
+        ("store.seed.max_bytes", 1u64 << 62, 256u64 << 20),
+        ("store.seed.max_bytes", 100_000, 8 << 20),
+        ("stream.hls.history.total_bytes", 64 << 20, 160 << 20),
+    ] {
+        let (status, body) = patch(fx.app(), json!({"set": {path: held}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"], json!([]), "{body}");
+        assert_eq!(body["pending"][0]["path"], path, "{body}");
+        let (status, body) = patch(fx.app(), json!({"set": {path: taken}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"][0]["path"], path, "{body}");
+        assert_eq!(body["pending"], json!([]), "{body}");
+    }
+    assert_eq!(fx.store_policy.seed_bytes(), 8 << 20);
+    assert_eq!(fx.store.effective().cache_type, before.cache_type);
+}
+
 /// An embedder runs with key names on although no layer says so: profiles whose default labels
 /// clash are valid as configured but cannot run, so they are held, not applied.
 #[tokio::test]

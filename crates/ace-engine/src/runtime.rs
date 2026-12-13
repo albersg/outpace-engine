@@ -1048,6 +1048,9 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
         .acestream_services
         .validate(config.peer_policy.is_private())?;
     crate::broadcast::validate_key_labels(config)?;
+    config.hls_history.validate()?;
+    validate_cache_budget(config)?;
+    crate::broadcast::validate_store_fits_profiles(config)?;
     Ok(())
 }
 
@@ -1075,9 +1078,7 @@ pub async fn build_runtime(
     config.startup_buffer.validate()?;
     config.live_recovery.validate()?;
     config.hls.validate()?;
-    config.hls_history.validate()?;
     config.normalization_config().validate()?;
-    validate_cache_budget(&config)?;
     if let Some(relay) = &config.relay {
         relay.validate()?;
     }
