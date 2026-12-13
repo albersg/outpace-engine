@@ -10,7 +10,8 @@
 //!    through the API keep winning;
 //! 2. reloads each unit with pending changes, in [`UNITS`] order. The configuration the engine
 //!    would then run (its effective values with that unit's pending ones) is checked first; a
-//!    unit it does not pass for is held, not tried. The running side ([`Units::reload`]) applies
+//!    unit it does not pass for is held, not tried, or fails when it passed as the change was
+//!    made. The running side ([`Units::reload`]) applies
 //!    it in two phases, so a unit that fails keeps its old listener and its changes stay pending;
 //! 3. commits each reloaded unit on its own, after it runs: a reader that sees the new revision
 //!    also sees the engine using it.
@@ -216,6 +217,15 @@ impl PropertyStore {
                         .map_err(|_| ReloadError::Internal)?
                 };
                 let Some((effective_raw, effective)) = next else {
+                    if !current.blocked.contains_key(PROPS[pending[0]].path) {
+                        // Not held when it was set, so what it names changed since: a file that
+                        // is gone, say. Tell the caller instead of leaving it pending in silence.
+                        crate::alog!(
+                            "[props] reload of {name}: the configuration it would run with no longer passes the startup checks; see outpace config check"
+                        );
+                        tried.insert(name);
+                        failed.push((name, UnitFailure::kept("invalid_config")));
+                    }
                     continue;
                 };
                 tried.insert(name);

@@ -628,6 +628,29 @@ async fn a_unit_the_running_config_refuses_is_held() {
     assert!(running.peer_policy.is_private() && !running.enable_inbound);
 }
 
+/// A file that vanished after the change was accepted is reported, not skipped in silence.
+#[tokio::test]
+async fn a_change_that_no_longer_validates_fails_its_reload() {
+    let fx = fixture("");
+    let tokens = fx.dir.join("relay-tokens");
+    std::fs::write(&tokens, TOKEN).unwrap();
+    fx.patch(json!({"set": {"relay.bind": "127.0.0.1:7003", "relay.tokens_file": tokens}}))
+        .await;
+    std::fs::remove_file(&tokens).unwrap();
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        body["failed"],
+        json!([{"unit": "relay", "code": "invalid_config", "kept": "previous"}])
+    );
+    assert!(!body.to_string().contains("relay-tokens"), "{body}");
+    assert!(fx.units.names().is_empty());
+    std::fs::write(&tokens, TOKEN).unwrap();
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reloaded"], json!(["relay"]));
+}
+
 #[tokio::test]
 async fn the_route_is_guarded_and_its_body_is_checked() {
     let fx = fixture("");

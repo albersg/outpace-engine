@@ -584,9 +584,9 @@ was, its changes stay pending, and the others still apply. The answer is then `5
 }
 ```
 
-`code` is `bind_failed` (the address can't be opened; the log says why), `invalid_config` (the SRT
-settings or passphrase file can't be used), `listen_failed` or `start_failed` (the new listener
-opened but didn't start), or `shutting_down`. `kept` is `previous` when the old listener still
+`code` is `bind_failed` (the address can't be opened; the log says why), `invalid_config` (the
+settings, or a file they name, can't be used any more), `listen_failed` or `start_failed` (the new
+listener opened but didn't start), or `shutting_down`. `kept` is `previous` when the old listener still
 runs, and `none` in the rare case that it is gone: a `listen_failed` after changing SRT settings
 on the same address, or a relay that failed to start. Reload again, or restart.
 

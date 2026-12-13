@@ -20,13 +20,14 @@
 //! `diagnostics.seed_debug`. A change to audio conversion runs the FFmpeg preflight as part of
 //! validation, so a broken `stream.audio.ffmpeg_path` is refused, never half applied.
 //!
-//! A change to a property of a listener unit ([`reload::UNITS`]) is stored and stays pending until
-//! `POST /engine/reload` or `SIGHUP` applies it ([`reload`]); every other change waits for the next
-//! start. Before wired changes are published, the configuration the engine would then run (its effective values with those changes) is
-//! checked too. If that fails, the wired changes are added one at a time, greedily in
-//! [`WIRED`] order, and the ones that cannot run yet are held as pending with `blocked_by`
-//! naming the pending properties they need ([`blockers`]); the others still apply. A reload unit
-//! whose pending values cannot run yet is held the same way, as a whole.
+//! A change to a property of a listener unit ([`reload::UNITS`]) is stored and stays pending
+//! until `POST /engine/reload` or `SIGHUP` applies it ([`reload`]); every other change waits for
+//! the next start. Before wired changes are published, the configuration the engine would then
+//! run (its effective values with those changes) is checked too. If that fails, the wired changes
+//! are added one at a time, greedily in [`WIRED`] order, and the ones that cannot run yet are
+//! held as pending with `blocked_by` naming the pending properties they need ([`blockers`]); the
+//! others still apply. A reload unit whose pending values cannot run yet is held the same way, as
+//! a whole.
 //!
 //! Reads never wait for the writer: they clone the `Arc` of the last committed state.
 
@@ -758,8 +759,8 @@ impl PropertyStore {
     }
 
     /// The configuration `current`'s layers describe, parsed only when `set` repeats a wired
-    /// or reload value they already give: the one case that needs it to tell an unchanged value from an
-    /// inherited one.
+    /// or reload value they already give: the one case that needs it to tell an unchanged value
+    /// from an inherited one.
     async fn described(
         &self,
         current: &State,

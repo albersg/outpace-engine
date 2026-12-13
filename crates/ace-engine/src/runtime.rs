@@ -1079,10 +1079,11 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
 
 /// The checks [`build_runtime`] runs on a whole [`Config`] that read a property a reload
 /// applies, besides [`validate_live_fields`]. The property store runs them on the configuration
-/// a unit would reload to, so one the running `Config` could not start with is held.
+/// a unit would reload to, so one the running `Config` could not start with is held. The SRT
+/// settings are left to their unit, which reads the passphrase file: another unit's reload must
+/// not depend on it.
 pub(crate) fn validate_unit_fields(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     validate_live_fields(config)?;
-    config.srt.prepare(cfg!(feature = "srt"))?;
     config.support_sources.validate(config)?;
     crate::private_network::validate_private_config(config, &[])?;
     crate::outbound_proxy::validate_proxy_config(config)?;
