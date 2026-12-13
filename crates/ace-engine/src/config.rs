@@ -38,6 +38,9 @@ pub enum CacheType {
     Disk,
 }
 
+/// Highest [`Config::session_buffer`], in messages.
+pub const MAX_SESSION_BUFFER: usize = 1 << 20;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LiveRecoveryConfig {
@@ -458,7 +461,7 @@ config_with_root_redaction! {
     /// Pieces behind the live edge to start at, giving an immediate playback cushion.
     pub prefetch_pieces: Option<u64>,
     /// Depth of the per-session fan-out broadcast channel (messages buffered per client).
-    /// Must be >= 1.
+    /// Between 1 and [`MAX_SESSION_BUFFER`].
     pub session_buffer: usize,
     /// Live lag-recovery policy and active upstream bounds.
     pub live_recovery: LiveRecoveryConfig,

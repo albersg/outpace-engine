@@ -1628,6 +1628,27 @@ async fn an_invalid_session_change_publishes_nothing() {
     assert!(Arc::ptr_eq(&before, &fx.session.borrow()));
 }
 
+/// A session allocates its whole fan-out channel when it starts, so a depth it cannot allocate
+/// is refused instead of failing every later start.
+#[tokio::test]
+async fn an_oversized_session_buffer_is_refused() {
+    let fx = fixture(&[]);
+    let max = crate::config::MAX_SESSION_BUFFER as u64;
+    for depth in [0, max + 1, u64::MAX] {
+        let (status, body) =
+            patch(fx.app(), json!({"set": {"stream.session_buffer": depth}})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"]["errors"][0]["path"], "stream.session_buffer",
+            "{body}"
+        );
+    }
+    assert_eq!(fx.session.borrow().session_buffer, 256);
+    let (status, body) = patch(fx.app(), json!({"set": {"stream.session_buffer": max}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fx.session.borrow().session_buffer as u64, max);
+}
+
 /// A session value an embedder set in its `Config` without any layer still takes part in the
 /// scope's cross-field rules: a change the running configuration would reject is held.
 #[tokio::test]

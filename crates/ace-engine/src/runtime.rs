@@ -159,9 +159,7 @@ pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
     crate::outbound_proxy::validate_proxy_config(&config)?;
     crate::broadcast_options::validate_broadcast_options(&config.broadcast_options)?;
     crate::broadcast::validate_key_labels(&config)?;
-    if config.session_buffer == 0 {
-        return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
-    }
+    validate_session_buffer(config.session_buffer)?;
     validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
     if let Some(relay) = &config.relay {
         relay.validate()?;
@@ -282,9 +280,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         &props::STREAM_PREBUFFER_TIMEOUT_MS,
     )?;
     if let Some(n) = parse_env::<usize>(&props::STREAM_SESSION_BUFFER)? {
-        if n == 0 {
-            return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
-        }
+        validate_session_buffer(n)?;
         config.session_buffer = n;
     }
     env_override(
@@ -590,6 +586,18 @@ where
 {
     if let Some(value) = parse_env(prop)? {
         *slot = value;
+    }
+    Ok(())
+}
+
+/// `stream.session_buffer` bounds. A session allocates every slot of its channel when it starts,
+/// and tokio panics on a capacity it cannot hold, so the depth has a ceiling.
+fn validate_session_buffer(depth: usize) -> Result<(), String> {
+    use crate::config::MAX_SESSION_BUFFER;
+    if !(1..=MAX_SESSION_BUFFER).contains(&depth) {
+        return Err(format!(
+            "OUTPACE_SESSION_BUFFER must be >= 1 and <= {MAX_SESSION_BUFFER}"
+        ));
     }
     Ok(())
 }
@@ -1052,9 +1060,7 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
         .validate(config.peer_policy.is_private())?;
     // The session scope's cross-field rules, which a value set without any layer (an
     // embedder's `Config`) takes part in too.
-    if config.session_buffer == 0 {
-        return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
-    }
+    validate_session_buffer(config.session_buffer)?;
     config.startup_buffer.validate()?;
     config.live_recovery.validate()?;
     config.hls.validate()?;
