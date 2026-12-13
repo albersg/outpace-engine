@@ -20,7 +20,7 @@ fn source_state() -> AppState {
         registry: crate::broadcast::BroadcastRegistry::new(),
         seed_registry: ace_swarm::listen::SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: tokio::sync::watch::channel(None).1,
     });
     app
@@ -306,7 +306,7 @@ async fn pull206_source_api_returns_fixed_persistence_and_stopping_errors() {
         registry: registry.clone(),
         seed_registry: ace_swarm::listen::SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: tokio::sync::watch::channel(None).1,
     });
 

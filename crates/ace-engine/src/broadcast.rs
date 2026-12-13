@@ -2566,6 +2566,21 @@ fn key_label_check(
     Ok(())
 }
 
+/// Whether the seed store bound holds one piece of every profile of `config`. A profile that
+/// does not resolve is left to its own validation.
+pub(crate) fn validate_store_fits_profiles(config: &Config) -> Result<(), BroadcastStartupError> {
+    let largest = config
+        .broadcast_options
+        .iter()
+        .filter_map(|(name, options)| options.resolve_fresh(name).ok())
+        .map(|options| options.piece_length)
+        .fold(PIECE_LENGTH, Ord::max);
+    if config.seed_store_bytes < largest {
+        return Err(BroadcastStartupError::StoreTooSmall);
+    }
+    Ok(())
+}
+
 /// Read-only startup policy: never generates keys, creates stores or advances reservations.
 pub(crate) fn preflight_broadcasts(config: &Config) -> Result<(), BroadcastStartupError> {
     let enough = |piece_length| {

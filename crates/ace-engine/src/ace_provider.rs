@@ -288,16 +288,16 @@ impl AceProvider {
     fn store_factory(&self, info: &StreamInfo) -> ace_swarm::live_session::StoreFactory {
         let piece_length = info.piece_length;
         let chunk_length = info.chunk_length;
-        let max_bytes = self.seed_store_bytes;
-        let retention = self.seed_store_retention;
+        // Read when the store is created, not here: a start can spend a while before that.
+        let policy = self.store_policy.clone();
         let cache_type = self.cache_type;
         let cache_dir = self.cache_dir.clone();
         Arc::new(move |infohash| {
             build_piece_store(
                 piece_length,
                 chunk_length,
-                max_bytes,
-                retention,
+                policy.seed_bytes(),
+                policy.seed_retention(),
                 cache_type,
                 &cache_dir,
                 &infohash,
@@ -333,18 +333,15 @@ pub struct AceProvider {
     infohash_failures: std::sync::Mutex<VecDeque<([u8; 20], Instant)>>,
     seed_registry: SeedRegistry,
     broadcast_registry: Option<Arc<crate::broadcast::BroadcastRegistry>>,
-    seed_store_bytes: u64,
-    /// Age bound for live seed stores; `None` disables it (byte-only). Default `SEED_STORE_RETENTION`.
-    seed_store_retention: Option<Duration>,
-    prefetch_pieces: Option<u64>,
-    skip_repeats: bool,
-    startup_buffer: StartupBufferConfig,
-    live_recovery: LiveRecoveryConfig,
+    /// Seed store bounds and the VOD disk reserve, read when a store or a VOD start is
+    /// created, so a change reaches the next one. Defaults `SEED_STORE_BYTES`,
+    /// `SEED_STORE_RETENTION` and [`DEFAULT_VOD_DISK_RESERVE_BYTES`](crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES).
+    store_policy: Arc<crate::store_policy::StorePolicy>,
+    /// Prefetch, startup buffering and live recovery for new sessions: one snapshot per open.
+    session_policy: crate::session_policy::SessionPolicyRx,
     enable_seeding: bool,
     cache_type: CacheType,
     cache_dir: PathBuf,
-    /// Free space a disk-mode VOD start keeps on the cache filesystem (see [`crate::disk_space`]).
-    vod_disk_reserve: u64,
     warm_peers: WarmPeerCache,
     /// Last-known-good catalog descriptors, used only when the catalog is unreachable (#562).
     /// Disabled unless configured, and always in private mode.
@@ -390,15 +387,15 @@ impl AceProvider {
             infohash_failures: std::sync::Mutex::new(VecDeque::new()),
             seed_registry: SeedRegistry::new(),
             broadcast_registry: None,
-            seed_store_bytes: SEED_STORE_BYTES,
-            seed_store_retention: Some(SEED_STORE_RETENTION),
-            prefetch_pieces: None,
-            skip_repeats: true,
-            startup_buffer: StartupBufferConfig::default(),
-            live_recovery: LiveRecoveryConfig::default(),
+            store_policy: crate::store_policy::StorePolicy::new(
+                SEED_STORE_BYTES,
+                SEED_STORE_RETENTION,
+                crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES,
+                Duration::ZERO,
+            ),
+            session_policy: crate::session_policy::SessionPolicy::default().fixed(),
             enable_seeding: true,
             cache_type: CacheType::Memory,
-            vod_disk_reserve: crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES,
             cache_dir: PathBuf::new(),
             warm_peers: WarmPeerCache::memory(),
             descriptor_fallback: DescriptorFallback::default(),
@@ -604,8 +601,8 @@ impl AceProvider {
     /// Override how many bytes of piece data each infohash's shared store retains. First-writer
     /// wins per infohash: `SeedRegistry::get_or_create` only sizes a store when it's first
     /// created, so changing this after a stream has already opened has no effect on it.
-    pub fn with_seed_store_bytes(mut self, bytes: u64) -> Self {
-        self.seed_store_bytes = bytes;
+    pub fn with_seed_store_bytes(self, bytes: u64) -> Self {
+        self.store_policy.set_seed_bytes(bytes);
         self
     }
 
@@ -613,16 +610,24 @@ impl AceProvider {
     /// reseeding instead of filling the byte budget, so RAM tracks bitrate. A zero `window`
     /// disables the age bound (byte-only). Does not affect VOD stores. First-writer wins per
     /// infohash, same as [`with_seed_store_bytes`](Self::with_seed_store_bytes).
-    pub fn with_seed_store_retention(mut self, window: Duration) -> Self {
-        self.seed_store_retention = (!window.is_zero()).then_some(window);
+    pub fn with_seed_store_retention(self, window: Duration) -> Self {
+        self.store_policy.set_seed_retention(window);
         self
     }
 
     /// Free space a disk-mode VOD start leaves on the cache filesystem, on top of the bytes it
     /// still needs (the margin is the larger of this and 5% of them). Defaults to
     /// [`DEFAULT_VOD_DISK_RESERVE_BYTES`](crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES).
-    pub fn with_vod_disk_reserve(mut self, bytes: u64) -> Self {
-        self.vod_disk_reserve = bytes;
+    pub fn with_vod_disk_reserve(self, bytes: u64) -> Self {
+        self.store_policy.set_vod_disk_reserve(bytes);
+        self
+    }
+
+    /// Share `policy` for the seed store bounds and the VOD disk reserve, replacing the values
+    /// set so far. The engine passes the policy its property store updates, so a change applies
+    /// to the stores and VOD starts created afterwards; running ones keep their bounds.
+    pub fn with_store_policy(mut self, policy: Arc<crate::store_policy::StorePolicy>) -> Self {
+        self.store_policy = policy;
         self
     }
 
@@ -653,57 +658,68 @@ impl AceProvider {
         self
     }
 
-    /// Set an exact operator prefetch depth, or preserve `None` for derived policy selection.
-    pub fn with_prefetch_pieces(mut self, pieces: Option<u64>) -> Self {
-        self.prefetch_pieces = pieces;
+    /// Read the session policy from `policy` at each open, so a published change reaches the
+    /// next session. Replaces what the fixed-policy builders below set.
+    pub fn with_session_policy(mut self, policy: crate::session_policy::SessionPolicyRx) -> Self {
+        self.session_policy = policy;
         self
+    }
+
+    /// The policy a new session starts with: one `Arc` clone, never read again by the session.
+    fn session_policy(&self) -> Arc<crate::session_policy::SessionPolicy> {
+        self.session_policy.borrow().clone()
+    }
+
+    /// Change one field of a fixed policy (the builders below).
+    fn with_fixed_policy(
+        mut self,
+        change: impl FnOnce(&mut crate::session_policy::SessionPolicy),
+    ) -> Self {
+        let mut policy = (*self.session_policy()).clone();
+        change(&mut policy);
+        self.session_policy = policy.fixed();
+        self
+    }
+
+    /// Set an exact operator prefetch depth, or preserve `None` for derived policy selection.
+    pub fn with_prefetch_pieces(self, pieces: Option<u64>) -> Self {
+        self.with_fixed_policy(|policy| policy.prefetch_pieces = pieces)
     }
 
     /// Whether live sessions leave out stretches the emitter sent before (#826).
-    pub fn with_skip_repeats(mut self, skip: bool) -> Self {
-        self.skip_repeats = skip;
-        self
+    pub fn with_skip_repeats(self, skip: bool) -> Self {
+        self.with_fixed_policy(|policy| policy.skip_repeats = skip)
     }
 
     /// Store the validated startup buffering policy for installation around the live source.
-    pub fn with_startup_buffer(mut self, startup_buffer: StartupBufferConfig) -> Self {
-        self.startup_buffer = startup_buffer;
-        self
+    pub fn with_startup_buffer(self, startup_buffer: StartupBufferConfig) -> Self {
+        self.with_fixed_policy(|policy| policy.startup_buffer = startup_buffer)
     }
 
     #[cfg(test)]
     pub(crate) fn prefetch_policy(&self) -> Option<u64> {
-        self.prefetch_pieces
+        self.session_policy().prefetch_pieces
     }
 
     #[cfg(test)]
     pub(crate) fn startup_buffer_config(&self) -> StartupBufferConfig {
-        self.startup_buffer
+        self.session_policy().startup_buffer
     }
 
     #[cfg(test)]
     pub(crate) fn live_recovery_config(&self) -> LiveRecoveryConfig {
-        self.live_recovery
+        self.session_policy().live_recovery
     }
 
-    fn prefetch_policy_for(&self, info: &StreamInfo) -> u64 {
-        self.prefetch_pieces
-            .unwrap_or_else(|| {
-                derived_prefetch_pieces(
-                    self.startup_buffer.target_ms,
-                    info.metadata.bitrate,
-                    info.piece_length,
-                    info.sig_len,
-                )
-            })
-            .min(self.live_recovery.max_reasm_pieces_ahead)
+    #[cfg(test)]
+    pub(crate) fn prefetch_policy_for(&self, info: &StreamInfo) -> u64 {
+        prefetch_policy_for(&self.session_policy(), info)
     }
 
     /// Override the live lag-recovery and active upstream policy. Values are validated by
     /// runtime config parsing before this builder is called.
-    pub fn with_live_recovery(mut self, live_recovery: LiveRecoveryConfig) -> Self {
-        self.live_recovery = live_recovery;
-        self
+    pub fn with_live_recovery(self, live_recovery: LiveRecoveryConfig) -> Self {
+        self.with_fixed_policy(|policy| policy.live_recovery = live_recovery)
     }
 
     /// Enable/disable reciprocal serving over outbound (leecher) connections — answering a
@@ -715,6 +731,22 @@ impl AceProvider {
         self.enable_seeding = enabled;
         self
     }
+}
+
+/// The live prefetch depth for `info` under `policy`: the operator's exact depth or the
+/// derived one, capped by the reassembly window.
+fn prefetch_policy_for(policy: &crate::session_policy::SessionPolicy, info: &StreamInfo) -> u64 {
+    policy
+        .prefetch_pieces
+        .unwrap_or_else(|| {
+            derived_prefetch_pieces(
+                policy.startup_buffer.target_ms,
+                info.metadata.bitrate,
+                info.piece_length,
+                info.sig_len,
+            )
+        })
+        .min(policy.live_recovery.max_reasm_pieces_ahead)
 }
 
 /// Resolve the live history depth needed to fill the startup reservoir. Descriptor bytes/s use
@@ -886,7 +918,7 @@ impl StreamProvider for AceProvider {
             let bitrate = info.metadata.bitrate;
             let mut source = StartupBufferedSource::for_live(
                 Box::new(live::BroadcastSource::new(broadcast, info.metadata)),
-                self.startup_buffer,
+                self.session_policy().startup_buffer,
                 bitrate,
                 resolved_at,
             );

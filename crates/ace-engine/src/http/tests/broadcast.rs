@@ -8,7 +8,7 @@ fn broadcast_state() -> AppState {
         seed_registry: ace_swarm::listen::SeedRegistry::new(),
         trackers: vec![],
         // Leave headroom so the next piece does not immediately evict the previous one.
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         // No inbound listener in tests -> self-announce is a no-op (see the field doc);
         // keeps these tests offline/instant instead of hitting the network.
         inbound_peer_port: tokio::sync::watch::channel(None).1,
@@ -33,7 +33,7 @@ async fn local_broadcast_plays_with_empty_discovery_and_inbound_disabled() {
             "synthetic-origin",
             &[],
             &broadcasts.seed_registry,
-            broadcasts.store_bytes,
+            broadcasts.store_bytes(),
             crate::broadcast::ProducerKind::RawPut,
         )
         .await

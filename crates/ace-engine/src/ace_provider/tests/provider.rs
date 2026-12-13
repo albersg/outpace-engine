@@ -654,3 +654,13 @@ async fn warm_peer_hints_never_grant_descriptor_authority() {
     .await
     .unwrap();
 }
+
+#[test]
+fn a_live_store_takes_the_bounds_in_force_when_it_is_created() {
+    let p = AceProvider::new(Arc::new(Identity::generate()), 0);
+    p.store_policy.set_seed_bytes(8 << 20);
+    let factory = p.store_factory(&info());
+    // Changed after the start captured the factory, before its worker creates the store.
+    p.store_policy.set_seed_bytes(4 << 20);
+    assert_eq!(factory([7; 20]).max_bytes(), 4 << 20);
+}

@@ -215,6 +215,12 @@ impl HlsPackager {
         media
     }
 
+    /// Whether this packager's worker converts its audio: it was created strict, and only the
+    /// conversion worker opens generations, which also make it strict.
+    pub(crate) fn audio_converted(&self) -> bool {
+        self.state.lock().unwrap().strict
+    }
+
     /// Make this packager carry exactly the audio elementary stream `pid`, for an audio-language
     /// variant. Call before its worker starts; the choice survives every later table reset. If
     /// current tables stop offering `pid` as a recognized audio track, the packager fails
@@ -1195,6 +1201,10 @@ pub struct VodHlsLayout {
     seg_duration: f32,
 }
 
+/// The VOD segment URL parameter holding the segment size, in TS packets, of the playlist that
+/// listed the segment.
+pub(crate) const SEGMENT_PACKETS_PARAM: &str = "segment_packets";
+
 impl VodHlsLayout {
     pub fn new(total: u64, config: HlsConfig) -> VodHlsLayout {
         VodHlsLayout {
@@ -1224,19 +1234,23 @@ impl VodHlsLayout {
     /// Render the VOD media playlist: a static `#EXT-X-PLAYLIST-TYPE:VOD` list of every segment,
     /// terminated by `#EXT-X-ENDLIST`. Per-segment `#EXTINF` durations are the nominal segment
     /// duration, with the trailing partial segment scaled by its byte fraction. Segment URIs
-    /// (`./seg/{n}.ts`) are relative to `/vod/{network}/{id}/manifest.m3u8`, so they resolve
-    /// under any reverse-proxy path prefix.
+    /// (`./seg/{n}.ts?segment_packets=P`) are relative to `/vod/{network}/{id}/manifest.m3u8`, so
+    /// they resolve under any reverse-proxy path prefix. `P` is this layout's segment size, which
+    /// the segment route cuts by: the playlist stays valid after the VOD's cache entry expires and
+    /// `stream.hls.segment_packets` changes.
     pub fn playlist(&self) -> String {
         self.playlist_for_file(None)
     }
 
-    /// [`Self::playlist`] for an explicitly selected file: every segment URL carries the same
-    /// `?index=N`, so each segment request selects that file again. `None` renders exactly
+    /// [`Self::playlist`] for an explicitly selected file: every segment URL also carries the
+    /// same `index=N`, so each segment request selects that file again. `None` renders exactly
     /// the selector-free playlist.
     pub fn playlist_for_file(&self, index: Option<u32>) -> String {
-        let selector = index
-            .map(|index| format!("?index={index}"))
-            .unwrap_or_default();
+        let packets = self.seg_bytes / TS_PACKET as u64;
+        let query = match index {
+            Some(index) => format!("?index={index}&{SEGMENT_PACKETS_PARAM}={packets}"),
+            None => format!("?{SEGMENT_PACKETS_PARAM}={packets}"),
+        };
         let count = self.segment_count();
         let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n");
         out.push_str(&format!(
@@ -1248,7 +1262,7 @@ impl VodHlsLayout {
             let (start, end) = self.segment_range(i).expect("i < count");
             let dur = self.seg_duration * (end - start + 1) as f32 / self.seg_bytes as f32;
             out.push_str(&format!("#EXTINF:{dur:.3},\n"));
-            out.push_str(&format!("./seg/{i}.ts{selector}\n"));
+            out.push_str(&format!("./seg/{i}.ts{query}\n"));
         }
         out.push_str("#EXT-X-ENDLIST\n");
         out
@@ -3366,7 +3380,10 @@ mod tests {
         use crate::test_url::resolve;
         let layout = VodHlsLayout::new(1500, vod_config());
         let id = "cid:0123456789abcdef0123456789abcdef01234567";
-        for (index, query) in [(None, ""), (Some(3), "?index=3")] {
+        for (index, query, segment_query) in [
+            (None, "", "?segment_packets=3"),
+            (Some(3), "?index=3", "?index=3&segment_packets=3"),
+        ] {
             let pl = layout.playlist_for_file(index);
             let uris: Vec<_> = pl.lines().filter(|l| !l.starts_with('#')).collect();
             assert_eq!(uris.len(), 3);
@@ -3376,7 +3393,7 @@ mod tests {
                     assert!(uri.starts_with("./"), "{uri}");
                     assert_eq!(
                         resolve(&manifest, uri),
-                        format!("http://h{prefix}/vod/ace/{id}/seg/{i}.ts{query}")
+                        format!("http://h{prefix}/vod/ace/{id}/seg/{i}.ts{segment_query}")
                     );
                 }
             }
@@ -3550,8 +3567,8 @@ mod tests {
         assert!(pl.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
         assert!(pl.contains("#EXT-X-TARGETDURATION:2"));
         assert!(pl.contains("#EXT-X-MEDIA-SEQUENCE:0"));
-        assert!(pl.contains("\n./seg/0.ts\n"));
-        assert!(pl.contains("\n./seg/2.ts\n"));
+        assert!(pl.contains("\n./seg/0.ts?segment_packets=3\n"));
+        assert!(pl.contains("\n./seg/2.ts?segment_packets=3\n"));
         assert!(!pl.contains("seg/3.ts"));
         assert!(pl.trim_end().ends_with("#EXT-X-ENDLIST"));
         // Full segments advertise the nominal 2.0s; the trailing partial is scaled by bytes.

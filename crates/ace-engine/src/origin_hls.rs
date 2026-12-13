@@ -356,7 +356,8 @@ pub struct OriginHls {
     resource_clients: http_fetch::ResourceClientPool,
     reaper_started: AtomicBool,
     lifetime: watch::Sender<bool>,
-    history_config: HlsHistoryConfig,
+    /// Retained history for new leases: each lease reads it once when it starts.
+    history_config: crate::session_policy::SessionPolicyRx,
     history_budget: HistoryBudget,
     /// `stream.origin_hls.managed`: whether new resolutions start relay leases. Leases already
     /// admitted keep serving while it is off.
@@ -381,6 +382,19 @@ impl OriginHls {
     pub(crate) fn new_with_history(
         policy: FetchPolicy,
         history_config: HlsHistoryConfig,
+        history_budget: HistoryBudget,
+    ) -> Arc<Self> {
+        let history_config = crate::session_policy::SessionPolicy {
+            hls_history: history_config,
+            ..Default::default()
+        }
+        .fixed();
+        Self::new_with_session_policy(policy, history_config, history_budget)
+    }
+    /// A relay whose new leases read their history policy from `history_config`.
+    pub(crate) fn new_with_session_policy(
+        policy: FetchPolicy,
+        history_config: crate::session_policy::SessionPolicyRx,
         history_budget: HistoryBudget,
     ) -> Arc<Self> {
         let (lifetime, _) = watch::channel(false);
@@ -431,7 +445,10 @@ impl OriginHls {
                 url_bytes: bytes,
                 pending: 0,
                 idle: now + IDLE_TIMEOUT,
-                history: OriginHistory::new(self.history_config, self.history_budget.clone()),
+                history: OriginHistory::new(
+                    self.history_config.borrow().hls_history,
+                    self.history_budget.clone(),
+                ),
             }),
             expires: now + HARD_TIMEOUT,
             cancel,

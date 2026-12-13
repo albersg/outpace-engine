@@ -75,7 +75,7 @@ impl StreamProvider for BlockingProvider {
     }
 
     async fn open(&self, id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
-        if id == "fast" {
+        if id.starts_with("fast") {
             return Ok(Box::new(IdleSource));
         }
         self.started.notify_one();
@@ -854,9 +854,9 @@ fn defaulting_constructors_share_buffer_hls_history_and_admission_defaults() {
     for mgr in defaults {
         assert_eq!(mgr.buffer(), 256);
         assert_eq!(mgr.hls_config(), HlsConfig::default());
-        assert_eq!(mgr.history_context().0, history);
+        assert_eq!(mgr.history_context().0.borrow().hls_history, history);
         assert_eq!(mgr.admission_status(), (0, None));
-        assert!(mgr.normalizer.is_none() && mgr.live_normalizer.is_none());
+        assert!(mgr.session_policy().normalizer().is_none());
         assert_eq!(mgr.grace, Duration::from_secs(30));
     }
 
@@ -877,12 +877,15 @@ fn defaulting_constructors_share_buffer_hls_history_and_admission_defaults() {
         StreamManager::with_history_config(ProviderRegistry::new(), 12, hls, history);
     assert_eq!(with_history.buffer(), 12);
     assert_eq!(with_history.hls_config(), hls);
-    assert_eq!(with_history.history_context().0, history);
+    assert_eq!(
+        with_history.history_context().0.borrow().hls_history,
+        history
+    );
     assert_eq!(with_history.admission_status(), (0, None));
 }
 
 #[test]
-fn live_normalizer_supersedes_hls_only_normalizer_in_audio_constructors() {
+fn audio_constructors_carry_each_normalizer_into_the_session_policy() {
     let prepared = |path: &str| crate::hls_audio::PreparedNormalizer {
         executable: path.into(),
     };
@@ -896,13 +899,17 @@ fn live_normalizer_supersedes_hls_only_normalizer_in_audio_constructors() {
         Some(prepared("/hls-only")),
         2,
     );
+    let policy = hls_only.session_policy();
     assert_eq!(
-        executable(&hls_only.normalizer),
+        executable(&policy.hls_normalizer),
         Some(std::path::PathBuf::from("/hls-only"))
     );
-    assert!(hls_only.live_normalizer.is_none());
+    assert!(policy.live_normalizer.is_none());
     assert_eq!(hls_only.admission_status(), (0, Some(2)));
 
+    // Both are kept: shared TS conversion supersedes HLS-only conversion per session (a
+    // converted session's packagers never convert again), so a session started before the
+    // live conversion was turned on still gets HLS-only conversion.
     let both = StreamManager::with_audio_config(
         ProviderRegistry::new(),
         16,
@@ -911,11 +918,12 @@ fn live_normalizer_supersedes_hls_only_normalizer_in_audio_constructors() {
         Some(prepared("/live")),
         0,
     );
-    assert!(both.normalizer.is_none());
+    let policy = both.session_policy();
     assert_eq!(
-        executable(&both.live_normalizer),
+        executable(&policy.live_normalizer),
         Some(std::path::PathBuf::from("/live"))
     );
+    assert!(policy.hls_normalizer.is_some());
 
     let both_with_history = StreamManager::with_history_and_audio_config(
         ProviderRegistry::new(),
@@ -926,12 +934,76 @@ fn live_normalizer_supersedes_hls_only_normalizer_in_audio_constructors() {
         Some(prepared("/live")),
         5,
     );
-    assert!(both_with_history.normalizer.is_none());
     assert_eq!(
-        executable(&both_with_history.live_normalizer),
+        executable(&both_with_history.session_policy().live_normalizer),
         Some(std::path::PathBuf::from("/live"))
     );
     assert_eq!(both_with_history.admission_status(), (0, Some(5)));
+}
+
+/// A published session policy reaches the next session and packager; running ones keep the
+/// snapshot they started with (`PATCH /properties` on `stream.*`, #792).
+#[tokio::test]
+async fn published_session_policy_reaches_only_new_sessions_and_packagers() {
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(BlockingProvider {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    }));
+    let before = HlsConfig {
+        startup_timeout_ms: 45_000,
+        ..HlsConfig::default()
+    };
+    let (tx, rx) = tokio::sync::watch::channel(Arc::new(crate::session_policy::SessionPolicy {
+        session_buffer: 8,
+        hls: before,
+        ..Default::default()
+    }));
+    let manager = StreamManager::with_session_policy(registry, rx, 0);
+    let old = manager.get_or_start_hls("blocking", "fast").await.unwrap();
+    let (old_session, _old_sub) = manager.get_or_subscribe("blocking", "fast").await.unwrap();
+    assert!(old_session.playback_state().is_none());
+    assert_eq!(old.startup_timeout(), Duration::from_millis(45_000));
+
+    let after = HlsConfig {
+        startup_timeout_ms: 30_000,
+        ..HlsConfig::default()
+    };
+    tx.send_replace(Arc::new(crate::session_policy::SessionPolicy {
+        session_buffer: 16,
+        hls: after,
+        live_normalizer: Some(crate::hls_audio::PreparedNormalizer {
+            executable: "/missing-unused-normalizer".into(),
+        }),
+        ..Default::default()
+    }));
+    assert_eq!(manager.buffer(), 16);
+    assert_eq!(manager.hls_startup_timeout(), Duration::from_millis(30_000));
+
+    // The running session and its packager are untouched.
+    let (same, _same_sub) = manager.get_or_subscribe("blocking", "fast").await.unwrap();
+    assert!(Arc::ptr_eq(&same, &old_session));
+    assert!(same.playback_state().is_none());
+    let same_media = manager.get_or_start_hls("blocking", "fast").await.unwrap();
+    assert!(Arc::ptr_eq(&same_media, &old));
+    assert_eq!(same_media.startup_timeout(), Duration::from_millis(45_000));
+
+    // A new session converts its audio, and its packager uses the new geometry.
+    let (new_session, _new_sub) = manager
+        .get_or_subscribe("blocking", "fast-2")
+        .await
+        .unwrap();
+    assert!(new_session.playback_state().is_some());
+    let new_media = manager
+        .get_or_start_hls("blocking", "fast-2")
+        .await
+        .unwrap();
+    assert_eq!(new_media.startup_timeout(), Duration::from_millis(30_000));
+    assert!(
+        !new_media.audio_converted(),
+        "a converted session is not converted again"
+    );
+    manager.shutdown().await;
 }
 
 #[tokio::test]

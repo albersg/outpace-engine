@@ -16,6 +16,9 @@ struct Fixture {
     guards: GuardsRx,
     manager: Arc<crate::manager::StreamManager>,
     sessions: Arc<crate::http::AceSessionStore>,
+    session: crate::session_policy::SessionPolicyRx,
+    seeds: ace_swarm::listen::SeedRegistry,
+    store_policy: Arc<crate::store_policy::StorePolicy>,
     broadcasts: Arc<crate::broadcast::BroadcastRegistry>,
     resolvers: crate::resolvers::SharedResolvers,
     fallback: crate::ace_provider::descriptor_fallback::DescriptorFallback,
@@ -52,6 +55,10 @@ fn fixture_layers(
     let (guards_tx, guards) = watch::channel(Arc::new(HttpGuards::from_config(&config)));
     let manager = crate::manager::StreamManager::new(crate::provider::ProviderRegistry::new());
     let sessions = Arc::new(crate::http::AceSessionStore::default());
+    let (session_tx, session) = watch::channel(Arc::new(SessionPolicy::from_config(&config, None)));
+    let seeds = ace_swarm::listen::SeedRegistry::new();
+    seeds.set_inbound_policy(crate::runtime::inbound_policy_from_config(&config));
+    let store_policy = crate::store_policy::StorePolicy::from_config(&config);
     let broadcasts =
         crate::broadcast::BroadcastRegistry::new_with_options(config.broadcast_options.clone())
             .expect("valid test profiles");
@@ -70,6 +77,9 @@ fn fixture_layers(
             guards: Some(guards_tx),
             manager: Some(manager.clone()),
             ace_sessions: Some(sessions.clone()),
+            session: Some(session_tx),
+            seeds: Some(seeds.clone()),
+            store: Some(store_policy.clone()),
             broadcasts: Some(broadcasts.clone()),
             resolvers: Some(resolvers.clone()),
             descriptor_fallback: Some(fallback.clone()),
@@ -81,6 +91,9 @@ fn fixture_layers(
         guards,
         manager,
         sessions,
+        session,
+        seeds,
+        store_policy,
         broadcasts,
         resolvers,
         fallback,
@@ -202,6 +215,43 @@ fn wired_properties_are_live_and_applied() {
         (&super::super::STREAM_ORIGIN_HLS_AS_TS, "1"),
         (&super::super::CAST_ENABLED, "1"),
         (&super::super::DIAGNOSTICS_METRICS_ENABLED, "1"),
+        (&super::super::STREAM_SESSION_BUFFER, "512"),
+        (&super::super::STREAM_PREFETCH_PIECES, "17"),
+        (&super::super::STREAM_SKIP_REPEATS, "0"),
+        (&super::super::STREAM_PREBUFFER_DURATION_MS, "10000"),
+        (&super::super::STREAM_PREBUFFER_MAX_BYTES, "1000000"),
+        (&super::super::STREAM_PREBUFFER_TIMEOUT_MS, "5000"),
+        (&super::super::STREAM_RECOVERY_REQUEST_TIMEOUT_MS, "2000"),
+        (
+            &super::super::STREAM_RECOVERY_STALE_UPSTREAM_TIMEOUT_MS,
+            "15000",
+        ),
+        (
+            &super::super::STREAM_RECOVERY_REQUEST_CHECK_INTERVAL_MS,
+            "500",
+        ),
+        (&super::super::STREAM_RECOVERY_MAX_ACTIVE_UPSTREAMS, "5"),
+        (&super::super::STREAM_RECOVERY_MAX_PARALLEL_CONNECT, "20"),
+        (&super::super::STREAM_RECOVERY_MAX_PIECE_ADVANCE, "300"),
+        (&super::super::STREAM_RECOVERY_MAX_REASM_PIECES_AHEAD, "600"),
+        (&super::super::STREAM_HLS_SEGMENT_PACKETS, "32768"),
+        (&super::super::STREAM_HLS_WINDOW_SEGMENTS, "10"),
+        (&super::super::STREAM_HLS_SEGMENT_DURATION_MS, "4000"),
+        (&super::super::STREAM_HLS_STARTUP_SEGMENTS, "3"),
+        (&super::super::STREAM_HLS_STARTUP_TIMEOUT_MS, "50000"),
+        (&super::super::STREAM_HLS_HISTORY_MAX_SECONDS, "60"),
+        (&super::super::STREAM_HLS_HISTORY_MAX_BYTES, "67108864"),
+        (&super::super::STREAM_AUDIO_HLS_NORMALIZE, "1"),
+        (&super::super::STREAM_AUDIO_LIVE_NORMALIZE, "1"),
+        (&super::super::STREAM_AUDIO_FFMPEG_PATH, "/synthetic/ffmpeg"),
+        (&super::super::STREAM_HLS_HISTORY_TOTAL_BYTES, "536870912"),
+        (&super::super::PEER_INBOUND_MAX_CONNECTIONS, "10"),
+        (&super::super::PEER_INBOUND_MAX_PER_STREAM, "4"),
+        (&super::super::PEER_INBOUND_MAX_UNCHOKED, "3"),
+        (&super::super::STORE_SEED_MAX_BYTES, "67108864"),
+        (&super::super::STORE_SEED_RETENTION_SECS, "30"),
+        (&super::super::STORE_SEED_TTL_SECS, "600"),
+        (&super::super::STORE_VOD_DISK_RESERVE_BYTES, "1048576"),
         (&super::super::DIAGNOSTICS_SEED_DEBUG, ""),
         (&super::super::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL, "1"),
         (&super::super::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL, "1"),
@@ -641,19 +691,19 @@ async fn dry_run_reports_without_committing() {
     let fx = fixture(&[]);
     let (status, body) = patch(
         fx.app(),
-        json!({"set": {"engine.max_sessions": 2, "stream.hls.window_segments": 12}, "dry_run": true}),
+        json!({"set": {"engine.max_sessions": 2, "peer.inbound.adopt": true}, "dry_run": true}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["dry_run"], true);
     assert_eq!(body["revision"], 0);
     assert_eq!(body["applied"][0]["path"], "engine.max_sessions");
-    assert_eq!(body["pending"][0]["path"], "stream.hls.window_segments");
+    assert_eq!(body["pending"][0]["path"], "peer.inbound.adopt");
     assert_eq!(fx.store.revision(), 0);
     assert_eq!(fx.manager.admission_status().1, None);
     let read = get_json(
         fx.app(),
-        "/properties?prefix=engine.max_sessions,stream.hls.window_segments",
+        "/properties?prefix=engine.max_sessions,peer.inbound.adopt",
     )
     .await;
     assert_eq!(
@@ -820,10 +870,10 @@ async fn media_cors_and_route_gates_follow_writes() {
 
 #[tokio::test]
 async fn other_changes_are_accepted_and_reported_pending() {
-    let fx = fixture(&[("OUTPACE_HLS_WINDOW_SEGMENTS", "10")]);
+    let fx = fixture(&[("OUTPACE_ADOPT_INBOUND", "1")]);
     let (status, body) = patch(
         fx.app(),
-        json!({"set": {"stream.hls.window_segments": 12, "http.bind": "0.0.0.0:6878"}}),
+        json!({"set": {"peer.inbound.adopt": false, "http.bind": "0.0.0.0:6878"}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -833,44 +883,40 @@ async fn other_changes_are_accepted_and_reported_pending() {
         body["pending"],
         json!([
             {"path": "http.bind", "needs": "restart", "apply": "reload", "unit": "http"},
-            {"path": "stream.hls.window_segments", "needs": "restart", "apply": "live", "effect": "new_hls_packagers"},
+            {"path": "peer.inbound.adopt", "needs": "restart", "apply": "live", "effect": "new_inbound_connections"},
         ])
     );
-    let read = get_json(
-        fx.app(),
-        "/properties?prefix=stream.hls.window_segments,http.bind",
-    )
-    .await;
+    let read = get_json(fx.app(), "/properties?prefix=peer.inbound.adopt,http.bind").await;
     assert_eq!(read["revision"], 1);
     assert_eq!(
         read["pending"],
-        json!({"reload": [], "restart": ["http.bind", "stream.hls.window_segments"]})
+        json!({"reload": [], "restart": ["http.bind", "peer.inbound.adopt"]})
     );
-    let window = &read["properties"]["stream.hls.window_segments"];
-    assert_eq!(window["value"], 12);
-    assert_eq!(window["source"], "api");
+    let adopt = &read["properties"]["peer.inbound.adopt"];
+    assert_eq!(adopt["value"], false);
+    assert_eq!(adopt["source"], "api");
     assert_eq!(
-        window["pending"],
-        json!({"needs": "restart", "apply": "live", "effect": "new_hls_packagers", "effective": 10})
+        adopt["pending"],
+        json!({"needs": "restart", "apply": "live", "effect": "new_inbound_connections", "effective": true})
     );
     assert_eq!(
         crate::props::api::engine_json(Some(&fx.store.current().snapshot)),
-        json!({"revision": 1, "pending": {"reload": [], "restart": ["http.bind", "stream.hls.window_segments"]}})
+        json!({"revision": 1, "pending": {"reload": [], "restart": ["http.bind", "peer.inbound.adopt"]}})
     );
     // Unsetting restores the running value: nothing is pending any more.
     let (status, body) = patch(
         fx.app(),
-        json!({"unset": ["stream.hls.window_segments", "http.bind"]}),
+        json!({"unset": ["peer.inbound.adopt", "http.bind"]}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["pending"], json!([]));
     assert_eq!(body["applied"].as_array().unwrap().len(), 2);
-    let read = get_json(fx.app(), "/properties?prefix=stream.hls.window_segments").await;
+    let read = get_json(fx.app(), "/properties?prefix=peer.inbound.adopt").await;
     assert_eq!(read["pending"]["restart"], json!([]));
     assert_eq!(
-        read["properties"]["stream.hls.window_segments"]["source"],
-        "env:OUTPACE_HLS_WINDOW_SEGMENTS"
+        read["properties"]["peer.inbound.adopt"]["source"],
+        "env:OUTPACE_ADOPT_INBOUND"
     );
 }
 
@@ -958,15 +1004,14 @@ async fn live_changes_wait_for_the_pending_values_they_need() {
         .api
         .insert(super::super::COMPAT_SEARCH_ENABLED.path, search);
     // A pending change search does not need is not listed in `blocked_by`.
-    let window =
-        super::super::layers::api_setting(&super::super::STREAM_HLS_WINDOW_SEGMENTS, &json!(12))
-            .unwrap();
+    let adopt =
+        super::super::layers::api_setting(&super::super::PEER_INBOUND_ADOPT, &json!(true)).unwrap();
     layers
         .api
-        .insert(super::super::STREAM_HLS_WINDOW_SEGMENTS.path, window);
+        .insert(super::super::PEER_INBOUND_ADOPT.path, adopt);
     let mut next = evaluate(layers, &current, &fx.store.env, &[]).expect("valid as configured");
     assert!(!next.effective.acestream_services.enabled);
-    assert!(next.pending(index_of(&super::super::STREAM_HLS_WINDOW_SEGMENTS)));
+    assert!(next.pending(index_of(&super::super::PEER_INBOUND_ADOPT)));
     assert_eq!(
         next.blocked,
         BTreeMap::from([("compat.search.enabled", vec!["private.peers"])])
@@ -1034,6 +1079,47 @@ async fn a_live_change_the_running_config_rejects_is_held() {
     assert_eq!(body["applied"][0]["path"], "engine.max_sessions", "{body}");
     assert_eq!(fx.manager.admission_status().1, Some(3));
     assert!(!fx.guards.borrow().search);
+}
+
+/// The layers describe a disk cache, small history and no profile, but an embedder runs with a
+/// memory cache, a large per-stream history and a profile with large pieces. Bounds only the
+/// layers' configuration could run with are held; ones the running configuration takes apply.
+#[tokio::test]
+async fn store_bounds_the_running_config_rejects_are_held() {
+    let cache = TestDir::new("props-store-cache");
+    let fx = fixture_with(
+        &[
+            ("OUTPACE_CACHE_TYPE", "disk"),
+            ("OUTPACE_CACHE_DIR", cache.to_str().unwrap()),
+            ("OUTPACE_HISTORY_BYTES", "1048576"),
+        ],
+        |config| {
+            config.cache_type = crate::config::CacheType::Memory;
+            config.hls_history.max_bytes = 128 << 20;
+            config.broadcast_options =
+                serde_json::from_value::<
+                    BTreeMap<String, crate::broadcast_options::BroadcastOptions>,
+                >(json!({"synthetic": {"piece_length": 131_072}}))
+                .unwrap();
+        },
+    );
+    let before = fx.store.effective();
+    for (path, held, taken) in [
+        ("store.seed.max_bytes", 1u64 << 62, 256u64 << 20),
+        ("store.seed.max_bytes", 100_000, 8 << 20),
+        ("stream.hls.history.total_bytes", 64 << 20, 160 << 20),
+    ] {
+        let (status, body) = patch(fx.app(), json!({"set": {path: held}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"], json!([]), "{body}");
+        assert_eq!(body["pending"][0]["path"], path, "{body}");
+        let (status, body) = patch(fx.app(), json!({"set": {path: taken}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["applied"][0]["path"], path, "{body}");
+        assert_eq!(body["pending"], json!([]), "{body}");
+    }
+    assert_eq!(fx.store_policy.seed_bytes(), 8 << 20);
+    assert_eq!(fx.store.effective().cache_type, before.cache_type);
 }
 
 /// An embedder runs with key names on although no layer says so: profiles whose default labels
@@ -1476,4 +1562,301 @@ async fn repeated_unset_paths_are_reported_once_in_order() {
     assert_eq!(errors.len(), 20_000);
     assert_eq!(errors[0]["path"], "no.such.path0");
     assert_eq!(errors[1]["path"], "no.such.path1");
+}
+
+/// The `stream.*` session properties apply to the next session (#792): a write publishes a new
+/// session policy, and the manager's next session reads it.
+#[tokio::test]
+async fn session_properties_publish_a_new_session_policy() {
+    let fx = fixture(&[]);
+    let before = fx.session.borrow().clone();
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "stream.session_buffer": 64,
+            "stream.prefetch_pieces": 9,
+            "stream.skip_repeats": false,
+            "stream.prebuffer.duration_ms": 0,
+            "stream.recovery.max_active_upstreams": 6,
+            "stream.hls.window_segments": 10,
+            "stream.hls.startup_timeout_ms": 60000,
+            "stream.hls.history.max_seconds": 30,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 8, "{body}");
+    assert!(body["pending"].as_array().unwrap().is_empty(), "{body}");
+    let policy = fx.session.borrow().clone();
+    assert!(!Arc::ptr_eq(&before, &policy));
+    assert_eq!(policy.session_buffer, 64);
+    assert_eq!(policy.prefetch_pieces, Some(9));
+    assert!(before.skip_repeats && !policy.skip_repeats);
+    assert_eq!(policy.startup_buffer.target_ms, 0);
+    assert_eq!(policy.live_recovery.max_active_upstreams, 6);
+    assert_eq!(policy.hls.window_segments, 10);
+    assert_eq!(policy.hls.startup_timeout_ms, 60_000);
+    assert_eq!(policy.hls_history.max_seconds, 30);
+    // The history total was not part of the write.
+    assert_eq!(
+        policy.hls_history.global_max_bytes,
+        before.hls_history.global_max_bytes
+    );
+    let read = get_json(fx.app(), "/properties/stream.hls.window_segments").await;
+    assert_eq!(read["value"], 10, "{read}");
+    assert!(read["pending"].is_null(), "{read}");
+
+    // Unset restores the startup value for the next session.
+    let (status, body) = patch(fx.app(), json!({"unset": ["stream.session_buffer"]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fx.session.borrow().session_buffer, 256);
+}
+
+/// A cross-field rule inside the session scope refuses the whole write, and nothing is
+/// published.
+#[tokio::test]
+async fn an_invalid_session_change_publishes_nothing() {
+    let fx = fixture(&[]);
+    let before = fx.session.borrow().clone();
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "stream.recovery.max_piece_advance": 1000,
+            "stream.recovery.max_reasm_pieces_ahead": 500,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(fx.store.revision(), 0);
+    assert!(Arc::ptr_eq(&before, &fx.session.borrow()));
+}
+
+/// A session allocates its whole fan-out channel when it starts, so a depth it cannot allocate
+/// is refused instead of failing every later start.
+#[tokio::test]
+async fn an_oversized_session_buffer_is_refused() {
+    let fx = fixture(&[]);
+    let max = crate::config::MAX_SESSION_BUFFER as u64;
+    for depth in [0, max + 1, u64::MAX] {
+        let (status, body) =
+            patch(fx.app(), json!({"set": {"stream.session_buffer": depth}})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"]["errors"][0]["path"], "stream.session_buffer",
+            "{body}"
+        );
+    }
+    assert_eq!(fx.session.borrow().session_buffer, 256);
+    let (status, body) = patch(fx.app(), json!({"set": {"stream.session_buffer": max}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fx.session.borrow().session_buffer as u64, max);
+}
+
+/// A session value an embedder set in its `Config` without any layer still takes part in the
+/// scope's cross-field rules: a change the running configuration would reject is held.
+#[tokio::test]
+async fn a_session_change_the_running_config_rejects_is_held() {
+    let fx = fixture_with(&[], |config| {
+        config.hls.window_segments = 4;
+        config.hls.startup_segments = 2;
+    });
+    let (status, body) = patch(fx.app(), json!({"set": {"stream.hls.startup_segments": 6}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["pending"][0]["path"], "stream.hls.startup_segments",
+        "{body}"
+    );
+    assert_eq!(fx.store.effective().hls.startup_segments, 2);
+    assert_eq!(fx.session.borrow().hls.startup_segments, 2);
+}
+
+/// The FFmpeg preflight runs in validation: a broken `stream.audio.ffmpeg_path` is refused
+/// before anything applies, a dry run included, and no session ever sees it.
+#[tokio::test]
+async fn a_broken_ffmpeg_is_refused_before_it_applies() {
+    let fx = fixture(&[]);
+    let dir = TestDir::new("props-ffmpeg");
+    let missing = dir.join("no-such-ffmpeg");
+    for dry_run in [true, false] {
+        let (status, body) = patch(
+            fx.app(),
+            json!({
+                "set": {
+                    "stream.audio.hls_normalize": true,
+                    "stream.audio.ffmpeg_path": missing.to_str().unwrap(),
+                },
+                "dry_run": dry_run,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "validation_failed", "{body}");
+        assert_eq!(
+            body["error"]["errors"][0]["path"], "stream.audio.ffmpeg_path",
+            "{body}"
+        );
+        assert!(
+            !body.to_string().contains("no-such-ffmpeg"),
+            "the message never repeats the path: {body}"
+        );
+        assert_eq!(fx.store.revision(), 0);
+        assert!(fx.session.borrow().normalizer().is_none());
+        assert!(!fx.store.effective().hls_audio.normalize);
+    }
+    // Changing only the path while conversion is off runs no FFmpeg and applies.
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"stream.audio.ffmpeg_path": missing.to_str().unwrap()}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fx.store.revision(), 1);
+}
+
+/// Turning conversion on prepares FFmpeg once and publishes it; switching between HLS-only and
+/// shared conversion with the same executable reuses it.
+#[tokio::test]
+#[ignore = "requires OUTPACE_TEST_NORMALIZER_FFMPEG_PATH, a direct FFmpeg binary"]
+async fn turning_audio_conversion_on_publishes_the_prepared_ffmpeg() {
+    let ffmpeg = std::env::var("OUTPACE_TEST_NORMALIZER_FFMPEG_PATH")
+        .expect("set OUTPACE_TEST_NORMALIZER_FFMPEG_PATH to a direct FFmpeg binary");
+    let fx = fixture(&[]);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "stream.audio.hls_normalize": true,
+            "stream.audio.ffmpeg_path": ffmpeg,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let policy = fx.session.borrow().clone();
+    assert!(policy.hls_normalizer.is_some() && policy.live_normalizer.is_none());
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"stream.audio.hls_normalize": false, "stream.audio.live_normalize": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let next = fx.session.borrow().clone();
+    assert!(next.hls_normalizer.is_none());
+    assert_eq!(
+        next.live_normalizer.as_ref().map(|n| &n.executable),
+        policy.hls_normalizer.as_ref().map(|n| &n.executable)
+    );
+}
+
+/// An embedder's running `Config` names its own FFmpeg, so the configured one differs from it
+/// for good. A write to another property does not run the configured one, before or after the
+/// first revision; a write that changes the configured conversion still does.
+#[tokio::test]
+async fn an_unrelated_write_does_not_probe_unchanged_configured_audio() {
+    let dir = TestDir::new("props-ffmpeg-embedder");
+    let configured = dir.join("configured-ffmpeg");
+    let embedded = dir.join("embedded-ffmpeg");
+    let extra = [
+        ("OUTPACE_HLS_AUDIO_NORMALIZE", "1"),
+        ("OUTPACE_FFMPEG_PATH", configured.to_str().unwrap()),
+    ];
+    let embed = |config: &mut Config| config.hls_audio.ffmpeg_path = embedded.clone();
+
+    let fx = fixture_with(&extra, embed);
+    for (revision, max) in [(1, 3), (2, 4)] {
+        let (status, body) = patch(fx.app(), json!({"set": {"engine.max_sessions": max}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fx.store.revision(), revision);
+        assert_eq!(fx.store.effective().hls_audio.ffmpeg_path, embedded);
+    }
+    // The audio the engine would run next is still probed.
+    let other = dir.join("other-ffmpeg");
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"stream.audio.ffmpeg_path": other.to_str().unwrap()}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(fx.store.revision(), 2);
+
+    // So is a changed configured conversion when the one that would run stays the same.
+    let fx = fixture_with(&extra, embed);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"stream.audio.live_normalize": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"]["errors"][0]["path"], "stream.audio.ffmpeg_path",
+        "{body}"
+    );
+    assert_eq!(fx.store.revision(), 0);
+}
+
+#[tokio::test]
+async fn peer_and_store_policy_apply_live() {
+    let fx = fixture(&[]);
+    let mut ttl = fx.store_policy.seed_ttl();
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "peer.inbound.max_connections": 10,
+            "peer.inbound.max_per_stream": 0,
+            "peer.inbound.max_unchoked": 2,
+            "store.seed.max_bytes": 67108864,
+            "store.seed.retention_secs": 0,
+            "store.seed.ttl_secs": 0,
+            "store.vod_disk_reserve_bytes": 1048576,
+            "stream.hls.history.total_bytes": 536870912,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 8, "{body}");
+    assert_eq!(
+        fx.seeds.inbound_policy(),
+        ace_swarm::listen::InboundPolicy {
+            max_inbound: 10,
+            max_per_stream: 0,
+            max_unchoked: 2,
+        }
+    );
+    assert_eq!(fx.store_policy.seed_bytes(), 67108864);
+    assert_eq!(fx.store_policy.seed_retention(), None);
+    assert_eq!(fx.store_policy.vod_disk_reserve(), 1048576);
+    assert!(
+        ttl.has_changed().unwrap(),
+        "the reaper must see the TTL change"
+    );
+    assert_eq!(*ttl.borrow_and_update(), Duration::ZERO);
+    let read = get_json(fx.app(), "/properties/peer.inbound.max_unchoked?meta=true").await;
+    assert_eq!(read["value"], 2, "{read}");
+    assert_eq!(read["meta"]["applies"], "now", "{read}");
+
+    // Unsetting restores the startup values in the running engine.
+    let (status, body) = patch(
+        fx.app(),
+        json!({"unset": [
+            "peer.inbound.max_connections",
+            "peer.inbound.max_per_stream",
+            "peer.inbound.max_unchoked",
+            "store.seed.max_bytes",
+            "store.seed.retention_secs",
+            "store.seed.ttl_secs",
+            "store.vod_disk_reserve_bytes",
+            "stream.hls.history.total_bytes",
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        fx.seeds.inbound_policy(),
+        ace_swarm::listen::InboundPolicy::default()
+    );
+    assert_eq!(fx.store_policy.seed_bytes(), 134_217_728);
+    assert_eq!(
+        fx.store_policy.seed_retention(),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(*ttl.borrow_and_update(), Duration::from_secs(300));
 }
