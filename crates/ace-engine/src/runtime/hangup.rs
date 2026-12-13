@@ -3,30 +3,39 @@
 //! A terminal that closes sends `SIGHUP` too, and there the engine must end at once as it always
 //! did, not linger without one. The two are told apart by the terminal itself: when the engine
 //! was started on one and it is gone, the signal means that it closed, and takes its default
-//! action. Draining first would not do: every log line would fail on the dead terminal.
+//! action. Draining first would not do: every log line would fail on the dead terminal. An engine
+//! whose three standard streams are all redirected needs no terminal and reloads instead: from a
+//! terminal that closes, that signal looks the same as an operator's `kill -HUP`.
 
 use crate::props::store::reload::ReloadError;
 use crate::props::store::PropertyStore;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
+use tokio::sync::Notify;
 
 /// The process's hang-up signals. Never any on Windows, and none where nothing installed them.
+///
+/// A task of its own receives them from [`Self::install`] on, so that losing the terminal ends
+/// the process during startup too; requests for a reload wait until [`Reloads`] serves them.
 pub(super) struct Hangup {
-    #[cfg(unix)]
-    installed: Option<Installed>,
+    /// Holds one request at most: those before it is taken are one reload.
+    requested: Arc<Notify>,
+    receiver: Option<tokio::task::JoinHandle<()>>,
 }
 
-#[cfg(unix)]
-struct Installed {
-    signal: tokio::signal::unix::Signal,
-    terminal: Option<std::os::fd::RawFd>,
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        if let Some(receiver) = &self.receiver {
+            receiver.abort();
+        }
+    }
 }
 
 impl Hangup {
     #[cfg(any(test, not(unix)))]
     pub(super) fn none() -> Self {
         Self {
-            #[cfg(unix)]
-            installed: None,
+            requested: Arc::default(),
+            receiver: None,
         }
     }
 
@@ -34,17 +43,34 @@ impl Hangup {
     #[cfg(unix)]
     pub(super) fn install() -> Self {
         use tokio::signal::unix::{signal, SignalKind};
-        let installed = match signal(SignalKind::hangup()) {
-            Ok(signal) => Some(Installed {
-                signal,
-                terminal: (0..=2).find(|&fd| is_terminal(fd)),
-            }),
+        let requested = Arc::<Notify>::default();
+        let receiver = match signal(SignalKind::hangup()) {
+            Ok(mut signal) => {
+                let terminal = (0..=2).find(|&fd| is_terminal(fd));
+                let requested = requested.clone();
+                Some(tokio::spawn(async move {
+                    while signal.recv().await.is_some() {
+                        if terminal.is_some_and(|fd| !is_terminal(fd)) {
+                            // SAFETY: both calls only take integers; the default action ends
+                            // the process.
+                            unsafe {
+                                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                                libc::raise(libc::SIGHUP);
+                            }
+                        }
+                        requested.notify_one();
+                    }
+                }))
+            }
             Err(error) => {
                 crate::alog!("[props] cannot handle SIGHUP: {error}");
                 None
             }
         };
-        Self { installed }
+        Self {
+            requested,
+            receiver,
+        }
     }
 
     #[cfg(not(unix))]
@@ -53,21 +79,8 @@ impl Hangup {
     }
 
     /// Wait for the next signal that asks for a reload.
-    async fn recv(&mut self) {
-        #[cfg(unix)]
-        if let Some(installed) = &mut self.installed {
-            if installed.signal.recv().await.is_some() {
-                if installed.terminal.is_some_and(|fd| !is_terminal(fd)) {
-                    // SAFETY: both calls only take integers; the default action ends the process.
-                    unsafe {
-                        libc::signal(libc::SIGHUP, libc::SIG_DFL);
-                        libc::raise(libc::SIGHUP);
-                    }
-                }
-                return;
-            }
-        }
-        std::future::pending().await
+    async fn recv(&self) {
+        self.requested.notified().await;
     }
 }
 
@@ -93,7 +106,7 @@ impl Reloads {
     /// Serve signals forever. Those that arrive while a reload runs are one more reload after
     /// it, since it may have read the file before the edit they announce. Dropping this leaves a
     /// started reload to finish.
-    pub(super) async fn run(mut self) {
+    pub(super) async fn run(self) {
         let mut running = None::<tokio::task::JoinHandle<()>>;
         let mut wanted = false;
         loop {

@@ -548,7 +548,7 @@ struct State {
     startup_resolvers: Option<OsString>,
     /// Whether [`token_held`] holds the configured `discovery.resolvers` value.
     token_held: bool,
-    /// Secrets of reload units set through the API since their unit last reloaded. They are
+    /// Secrets of reload units set or unset through the API since their unit last reloaded. They are
     /// pending whatever their value, so the pending lists never tell whether a guess matched the
     /// running secret.
     unapplied: BTreeSet<&'static str>,
@@ -582,8 +582,10 @@ impl State {
             )
             || (prop.flags.secret()
                 && !applies_now(prop, self.token_held)
-                && self.layers.api.contains_key(prop.path)
-                && (reload::unit_of(prop).is_none() || self.unapplied.contains(prop.path)))
+                && match reload::unit_of(prop) {
+                    Some(_) => self.unapplied.contains(prop.path),
+                    None => self.layers.api.contains_key(prop.path),
+                })
     }
 
     /// The pending fields of `prop` ([`pending_fields`]), with `"reason": "token_source"` for a
@@ -841,13 +843,9 @@ impl PropertyStore {
 
         let mut unapplied = current.unapplied.clone();
         for prop in &changed {
-            if prop.flags.secret()
-                && reload::unit_of(prop).is_some()
-                && layers.api.contains_key(prop.path)
-            {
+            // An unset one too: whether the value it uncovers is the running one is as telling.
+            if prop.flags.secret() && reload::unit_of(prop).is_some() {
                 unapplied.insert(prop.path);
-            } else {
-                unapplied.remove(prop.path);
             }
         }
         let env = self.env.clone();

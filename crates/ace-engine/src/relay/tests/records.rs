@@ -505,3 +505,25 @@ async fn a_fresh_record_is_not_served_once_a_newer_pointer_was_accepted() {
     assert_ne!(reply.body["chain"][0]["seq"], 5, "{}", reply.body);
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
 }
+
+/// Without a cache directory a reload has only the old relay's memory to take a record from.
+#[tokio::test]
+async fn a_published_record_survives_a_reload_without_a_file() {
+    let old = put_relay(settings());
+    let record = signed(5, NOW + 3600, &vector_payload());
+    let reply = put(&old, &path(), body(&record, true)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let resolve = format!("/v1/resolve/{}", key_name());
+
+    let next = put_relay(settings());
+    assert_eq!(get(&next, &resolve).await.status, StatusCode::NOT_FOUND);
+    next.adopt_cache(&old);
+    assert_eq!(get(&next, &resolve).await.status, StatusCode::OK);
+
+    // Turning the cache off still drops it.
+    let mut off = settings();
+    off.cache_entries = 0;
+    let off = put_relay(off);
+    off.adopt_cache(&next);
+    assert_ne!(get(&off, &resolve).await.status, StatusCode::OK);
+}

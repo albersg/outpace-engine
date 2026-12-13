@@ -1253,6 +1253,7 @@ pub async fn build_runtime(
             resolvers,
             relay_sources.key_lookup.as_ref().map(|lookup| lookup()),
             &relay_sources.cache_dir,
+            None,
         )
     });
     let networks: Vec<String> = registry.networks().iter().map(|s| s.to_string()).collect();
@@ -1345,7 +1346,8 @@ pub async fn build_runtime(
 }
 
 pub async fn serve_http(runtime: EngineRuntime) -> Result<(), Box<dyn std::error::Error>> {
-    // Registered first: until then a SIGHUP ends the process, as it does by default.
+    // Registered first: until then a SIGHUP ends the process, as it does by default. One during
+    // startup is a reload once the engine serves.
     let hangup = hangup::Hangup::install();
     serve_http_until_ready(runtime, shutdown_signal(), None, hangup).await
 }
@@ -1463,10 +1465,18 @@ async fn supervised_srt_shutdown(
                 let _ = completed.wait_for(|completed| *completed).await;
             };
             tokio::select! { biased;
-                changed = current.changed() => if changed.is_err() {
-                    return std::future::pending::<()>().await;
-                },
-                () = ended => return,
+                changed = current.changed() => {
+                    if changed.is_err() {
+                        return std::future::pending::<()>().await;
+                    }
+                    continue;
+                }
+                () = ended => {}
+            }
+            // A reload retires the listener in `current` before it stops it, so an end that came
+            // after that is expected, also when it was seen first.
+            if !current.has_changed().unwrap_or(true) {
+                return;
             }
         }
     };

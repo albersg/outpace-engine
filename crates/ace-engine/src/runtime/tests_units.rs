@@ -333,7 +333,6 @@ async fn rtmp_moves_while_publishers_stay_connected() {
         |config, _| config.rtmp_bind = first,
         |engine| async move {
             until(|| std::net::TcpStream::connect(first).is_ok()).await;
-            // C0 and C1 answered: the old listener accepted this publisher.
             let mut publisher = TcpStream::connect(first).await.unwrap();
             let mut hello = vec![0u8; 1537];
             hello[0] = 3;
@@ -343,6 +342,26 @@ async fn rtmp_moves_while_publishers_stay_connected() {
                 .await
                 .unwrap()
                 .unwrap();
+            publisher.write_all(&answer[1..1537]).await.unwrap();
+            let app = [amf("app"), vec![2], amf("live"), vec![0, 0, 9]].concat();
+            let connect = [command("connect", 1.0), vec![3], app].concat();
+            let create = [command("createStream", 2.0), vec![5]].concat();
+            let name = [vec![2], amf("demo"), vec![2], amf("live")].concat();
+            let publish = [command("publish", 3.0), vec![5], name].concat();
+            for (stream, message) in [(0, connect), (0, create), (1, publish)] {
+                publisher
+                    .write_all(&rtmp_command(stream, &message))
+                    .await
+                    .unwrap();
+            }
+            let publishing = || {
+                let broadcasts = engine.broadcasts.clone();
+                async move {
+                    let kind = crate::broadcast::ProducerKind::Rtmp;
+                    broadcasts.acquire_producer("demo", kind).await.is_err()
+                }
+            };
+            wait_until(async || publishing().await).await;
 
             let occupied = TcpListener::bind(ANY).await.unwrap();
             let taken = occupied.local_addr().unwrap().to_string();
@@ -367,13 +386,46 @@ async fn rtmp_moves_while_publishers_stay_connected() {
             assert_eq!(listen, second.to_string());
             // Stopping the old listener must not use up the grace the engine stops with.
             assert!(!engine.broadcasts.registry.grace_started());
-            // The reload closed the old listener, not its connection.
-            let mut byte = [0];
-            assert!(futures::poll!(Box::pin(publisher.read(&mut byte))).is_pending());
+            // The reload closed the old listener, not its connection: the publisher still holds
+            // its broadcast, and the engine still reads what it sends.
+            assert!(publishing().await);
+            let stop = [command("deleteStream", 4.0), vec![5, 0]].concat();
+            let stop = [stop, 1f64.to_be_bytes().to_vec()].concat();
+            publisher.write_all(&rtmp_command(0, &stop)).await.unwrap();
+            wait_until(async || !publishing().await).await;
             engine
         },
     )
     .await;
+}
+
+/// [`until`] for a condition that is asked for asynchronously.
+async fn wait_until(mut done: impl AsyncFnMut() -> bool) {
+    timeout(LIMIT, async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the condition must hold in the end");
+}
+
+/// An AMF0 string without its type marker, as object keys are.
+fn amf(text: &str) -> Vec<u8> {
+    [&(text.len() as u16).to_be_bytes()[..], text.as_bytes()].concat()
+}
+
+/// The start of an AMF0 command: its name and transaction number.
+fn command(name: &str, transaction: f64) -> Vec<u8> {
+    let number = transaction.to_be_bytes();
+    [&[2][..], &amf(name), &[0], &number].concat()
+}
+
+/// `message` as one RTMP command chunk on `stream`; it must fit the default chunk size.
+fn rtmp_command(stream: u32, message: &[u8]) -> Vec<u8> {
+    assert!(message.len() <= 128);
+    let head = [3, 0, 0, 0, 0, 0, message.len() as u8, 20];
+    [&head[..], &stream.to_le_bytes(), message].concat()
 }
 
 /// The relay's answer to an empty batch lookup: 400, or 401 when it wants a token. Nothing is
@@ -471,11 +523,12 @@ async fn the_peer_listener_moves_with_everything_that_names_it() {
             assert_eq!(bound(&engine.engine().await), second);
             assert!(refused(first).await && !refused(second).await);
             assert_eq!(*engine.announced.borrow(), Some(second.port()));
+            // Sessions keep reporting to the one monitor; its verdict is about the new address.
             let moved = engine.reachability.borrow().clone().unwrap();
-            assert!(
-                !Arc::ptr_eq(&monitor, &moved),
-                "a new address, a new verdict"
-            );
+            assert!(Arc::ptr_eq(&monitor, &moved));
+            until(|| monitor.inbound_peers() > 0).await;
+            let peers = engine.engine().await["network"]["inbound"].clone();
+            assert!(peers["accepted_total"].as_u64() > Some(0), "{peers}");
 
             engine
                 .apply(json!({"peer.inbound.enabled": false}), json!(["peer"]))
@@ -687,6 +740,65 @@ async fn srt_starts_changes_in_place_moves_and_stops() {
                 "{body}"
             );
             assert!(!taken(second));
+            engine
+        },
+    )
+    .await;
+}
+
+/// A broadcast that started while inbound was off had no port to announce.
+#[tokio::test]
+async fn turning_inbound_on_announces_the_running_broadcasts() {
+    with_engine(
+        |_, _| {},
+        |engine| async move {
+            let registry = engine.broadcasts.registry.clone();
+            let announced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = announced.clone();
+            registry.set_test_announcer(Arc::new(move |_, _| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(std::future::pending::<()>())
+            }));
+            let kind = crate::broadcast::ProducerKind::Rtmp;
+            let producer = engine.broadcasts.acquire_producer("demo", kind).await;
+            let _producer = producer.unwrap_or_else(|error| panic!("{}", error.code()));
+            let calls = || announced.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(calls(), 0, "no port, nothing to announce");
+            engine
+                .apply(json!({"peer.inbound.enabled": true}), json!(["peer"]))
+                .await;
+            // The infohash and the content id.
+            assert_eq!(calls(), 2);
+            let next = free().await.to_string();
+            engine
+                .apply(json!({ "peer.listen": next }), json!(["peer"]))
+                .await;
+            assert_eq!(calls(), 2, "a running announcer follows the port itself");
+            engine
+        },
+    )
+    .await;
+}
+
+/// `outpace healthcheck` must be able to follow the API, so a move it could not see is refused.
+#[tokio::test]
+async fn http_stays_when_its_new_address_cannot_be_recorded() {
+    with_engine(
+        |_, _| {},
+        |mut engine| async move {
+            let old = engine.http;
+            let obstacle = engine.dir.join(".http-addr.tmp");
+            std::fs::create_dir(&obstacle).unwrap();
+            let next = free().await;
+            let set = json!({"http.bind": next.to_string()});
+            engine.refuse(set, "http", "record_failed").await;
+            assert!(refused(next).await);
+            assert_eq!(recorded_address(&engine.dir), Some(old));
+            std::fs::remove_dir(&obstacle).unwrap();
+            let (status, body) = engine.reload().await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(recorded_address(&engine.dir), Some(next));
+            engine.http = next;
             engine
         },
     )

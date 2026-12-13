@@ -495,8 +495,8 @@ async fn a_broken_file_changes_nothing_not_even_pending_units() {
         ),
         (
             format!(
-                "[relay]\nbind = \"127.0.0.1:7003\"\nattestation_key_file = \"{}\"\n",
-                missing.display()
+                "[relay]\nbind = \"127.0.0.1:7003\"\nattestation_key_file = {}\n",
+                json!(missing)
             ),
             "validation_failed",
         ),
@@ -568,7 +568,7 @@ async fn a_resolver_with_a_token_source_stays_held_through_a_reload() {
     assert_eq!(read["pending"]["needs"], "restart");
     // The same entry arriving through the file is held as well.
     fx.patch(json!({"unset": ["discovery.resolvers"]})).await;
-    fx.write(&format!("[discovery]\nresolvers = [\"{entry}\"]\n"));
+    fx.write(&format!("[discovery]\nresolvers = [{}]\n", json!(entry)));
     let (status, body) = fx.reread().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["pending"]["restart"], json!(["discovery.resolvers"]));
@@ -717,4 +717,99 @@ async fn a_stopped_unit_is_started_again_with_its_old_settings() {
     // It runs again, so a reload leaves it alone.
     let (_, body) = fx.reload(None).await;
     assert_eq!(body["reloaded"], json!([]));
+}
+
+/// Uncovering the value the file sets must not tell whether it is the one that runs.
+#[tokio::test]
+async fn an_unset_relay_token_does_not_confirm_the_value_it_uncovers() {
+    let fx = fixture(&format!(
+        "[relay]\nbind = \"127.0.0.1:7003\"\ntokens = [\"{TOKEN}\"]\n"
+    ));
+    for guess in [TOKEN, "another-relay-token-0002"] {
+        fx.patch(json!({"set": {"relay.tokens": [guess]}})).await;
+        assert_eq!(fx.reload(None).await.0, StatusCode::OK);
+        let body = fx.patch(json!({"unset": ["relay.tokens"]})).await;
+        assert_eq!(body["pending"][0]["path"], "relay.tokens", "{body}");
+        let (_, body) = fx.reload(None).await;
+        assert_eq!(body["reloaded"], json!(["relay"]), "{body}");
+        assert_eq!(body["pending"], none_pending(), "{body}");
+    }
+}
+
+/// `GET /properties?layers=true` shows the file's value even where another layer wins.
+#[tokio::test]
+async fn a_shadowed_change_of_the_file_is_a_new_revision() {
+    let fx = fixture("[engine]\nmax_sessions = 2\n");
+    fx.patch(json!({"set": {"engine.max_sessions": 5}})).await;
+    let before = fx.store.revision();
+    fx.reread().await;
+    assert_eq!(fx.store.revision(), before, "the same file");
+    fx.write("[engine]\nmax_sessions = 9\n");
+    let (status, body) = fx.reread().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"], json!([]));
+    assert_eq!(fx.store.revision(), before + 1);
+}
+
+/// Opening a pipe nobody writes to waits forever, with the store busy.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_config_path_that_became_a_pipe_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let fx = fixture("[engine]\nmax_sessions = 2\n");
+    std::fs::remove_file(&fx.path).unwrap();
+    let path = std::ffi::CString::new(fx.path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let limit = std::time::Duration::from_secs(10);
+    let (status, body) = tokio::time::timeout(limit, fx.reread()).await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "config_file_invalid", "{body}");
+    assert_eq!(fx.store.effective().max_sessions, 2);
+}
+
+/// The running relay keeps the tokens it read, so another unit does not need their file.
+#[tokio::test]
+async fn a_missing_file_of_one_unit_does_not_stop_another() {
+    let fx = fixture("");
+    let tokens = fx.dir.join("relay-tokens");
+    std::fs::write(&tokens, TOKEN).unwrap();
+    fx.patch(json!({"set": {
+        "relay.bind": "127.0.0.1:7003",
+        "relay.tokens_file": tokens,
+    }}))
+    .await;
+    assert_eq!(fx.reload(None).await.0, StatusCode::OK);
+    fx.patch(json!({"set": {"http.bind": "127.0.0.1:7000"}}))
+        .await;
+    std::fs::remove_file(&tokens).unwrap();
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reloaded"], json!(["http"]));
+    assert!(fx.units.last().relay.is_some());
+}
+
+/// An earlier unit that reloaded does not hide that this one's file is gone.
+#[cfg(feature = "srt")]
+#[tokio::test]
+async fn a_missing_file_is_reported_after_another_unit_reloaded() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("");
+    let key = fx.dir.join("key");
+    std::fs::write(&key, b"synthetic-runtime-passphrase").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fx.patch(json!({"set": {
+        "relay.bind": "127.0.0.1:7003",
+        "broadcast.ingest.srt.bind": "127.0.0.1:7004",
+        "broadcast.ingest.srt.passphrase_file": key,
+    }}))
+    .await;
+    std::fs::remove_file(&key).unwrap();
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["reloaded"], json!(["relay"]));
+    assert_eq!(
+        body["failed"],
+        json!([{"unit": "srt", "code": "invalid_config", "kept": "previous"}])
+    );
 }

@@ -22,7 +22,7 @@ Columns:
   once, but only for what the parentheses name: a stream, HLS packager or request that is already
   running keeps the values it started with (see
   [What takes effect at once](Properties#what-takes-effect-at-once)). `reload` means the change is
-  pending until the next [reload](Properties#reloading), which replaces the listener it belongs to.
+  pending until a [reload](Properties#reloading) succeeds in replacing the listener it belongs to.
   `restart` means the change is kept as
   pending until the next start. A value set over HTTP is not kept across a restart: the
   restarted engine builds its values from the built-in and image defaults, the config file,

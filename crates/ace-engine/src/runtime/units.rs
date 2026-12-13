@@ -64,18 +64,23 @@ impl RelaySources {
         }
     }
 
-    /// The relay `settings` asks for. Reads the cache file.
+    /// The relay `settings` asks for, holding what `previous` had cached, else what the cache
+    /// file restores.
     pub(super) fn build(
         settings: &crate::relay::RelaySettings,
         resolvers: Arc<Resolvers>,
         key_lookup: Option<KeyLookup>,
         cache_dir: &std::path::Path,
+        previous: Option<&Relay>,
     ) -> Arc<Relay> {
         let catalog = Some(crate::relay::signed_catalog());
         let relay = match key_lookup {
             Some(lookup) => Relay::with_dht(settings, resolvers, catalog, lookup, Some(cache_dir)),
             None => Relay::new(settings, resolvers, catalog, Some(cache_dir)),
         };
+        if let Some(previous) = previous {
+            relay.adopt_cache(previous);
+        }
         relay.log_configuration();
         Arc::new(relay)
     }
@@ -87,7 +92,7 @@ pub(super) struct Shared {
     pub seed_registry: SeedRegistry,
     pub identity: Arc<ace_wire::identity::Identity>,
     pub announce_port: watch::Sender<Option<u16>>,
-    /// The monitor of the current inbound listener, `None` while inbound is off.
+    /// The reachability monitor, `None` while inbound is off.
     pub reachability: watch::Sender<Option<Arc<ReachabilityMonitor>>>,
     pub relay_sources: RelaySources,
     pub network: NetworkCell,
@@ -112,6 +117,9 @@ struct Running {
     srt_completion: watch::Sender<Option<watch::Receiver<bool>>>,
     rtmp: Option<OwnedRtmpListener>,
     inbound: Option<Inbound>,
+    /// One monitor for every inbound listener in turn: playback sessions keep reporting to it
+    /// across a reload. `None` until inbound is first on.
+    monitor: Option<Arc<ReachabilityMonitor>>,
     mapping: Mapping,
     http: Option<HttpListener>,
     /// Replaced HTTP listeners that still serve connections they accepted.
@@ -161,6 +169,7 @@ impl ListenerUnits {
                 srt_completion: watch::channel(None).0,
                 rtmp: None,
                 inbound: None,
+                monitor: None,
                 mapping: Mapping::default(),
                 http: None,
                 draining: Vec::new(),
@@ -183,6 +192,7 @@ impl ListenerUnits {
             .borrow()
             .clone()
             .unwrap_or_default();
+        running.monitor = Some(monitor.clone());
         eprintln!(
             "outpace: inbound seeding ENABLED on {} (max {} peers)",
             config.peer_listen, config.max_inbound_peers
@@ -196,7 +206,7 @@ impl ListenerUnits {
         }
         let inbound = running.start_inbound(listener, config, monitor)?;
         running.inbound = Some(inbound);
-        running.start_mapping(config);
+        running.start_mapping(config).await;
         Ok(())
     }
 
@@ -239,6 +249,13 @@ impl ListenerUnits {
     pub(super) async fn start_http(&self, listener: TcpListener, app: GuardedApp) {
         let mut running = self.running.lock().await;
         running.app = Some(watch::channel(app).0);
+        if let Ok(bound) = listener.local_addr() {
+            let data_dir = running.shared.data_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::healthcheck::record_startup_address(&data_dir, bound)
+            })
+            .await;
+        }
         running.serve_http(listener).await;
     }
 
@@ -344,7 +361,7 @@ async fn bind(unit: &str, address: SocketAddr) -> Result<TcpListener, UnitFailur
 impl Running {
     async fn reload_relay(&mut self, config: &Config) -> Result<(), UnitFailure> {
         let Some(settings) = config.relay.clone() else {
-            if let Some(mut old) = self.relay.take() {
+            if let Some(old) = self.relay.take() {
                 old.stop().await;
             }
             crate::alog!("[relay] stopped");
@@ -356,16 +373,18 @@ impl Running {
         };
         // Connections to the new address wait in its backlog until the old relay has finished
         // and released the cache directory, which only one relay may hold.
-        if let Some(mut old) = self.relay.take() {
-            old.stop().await;
-        }
+        let previous = match self.relay.take() {
+            Some(old) => Some(old.stop().await),
+            None => None,
+        };
         let sources = &mut self.shared.relay_sources;
         let resolvers = sources.resolvers(config);
         let key_lookup = sources.key_lookup.as_ref().map(|lookup| lookup());
         let cache_dir = sources.cache_dir.clone();
         let bound = listener.local_addr().unwrap_or(settings.bind);
         let built = tokio::task::spawn_blocking(move || {
-            RelaySources::build(&settings, resolvers, key_lookup, &cache_dir)
+            let previous = previous.as_deref();
+            RelaySources::build(&settings, resolvers, key_lookup, &cache_dir, previous)
         })
         .await;
         let Ok(relay) = built else {
@@ -385,7 +404,10 @@ impl Running {
             UnitFailure::kept("invalid_config")
         })?;
         let Some(mut prepared) = prepared else {
-            self.stop_srt().await;
+            self.stop_srt().await.map_err(|_| UnitFailure {
+                code: "cleanup_failed",
+                kept: "none",
+            })?;
             crate::alog!("[srt] ingest stopped");
             return Ok(());
         };
@@ -409,7 +431,8 @@ impl Running {
                 let mut service = SrtService::open(prepared, broadcasts, false)
                     .await
                     .map_err(failed)?;
-                self.stop_srt().await;
+                // A listener that did not go away fails the next step.
+                let _ = self.stop_srt().await;
                 if let Err(error) = service.listen().await {
                     crate::alog!("[props] reload of srt: {error}");
                     let _ = service.shutdown().await;
@@ -424,7 +447,8 @@ impl Running {
                 let service = SrtService::open(prepared, broadcasts, true)
                     .await
                     .map_err(failed)?;
-                self.stop_srt().await;
+                // The new address serves either way.
+                let _ = self.stop_srt().await;
                 service
             }
         };
@@ -442,15 +466,18 @@ impl Running {
         self.srt = Some(unit);
     }
 
-    /// Close the SRT listener and its connections. Broadcasts keep their identity.
-    async fn stop_srt(&mut self) {
+    /// Close the SRT listener and its connections. Broadcasts keep their identity. An error
+    /// means that the native cleanup was not confirmed.
+    async fn stop_srt(&mut self) -> io::Result<()> {
         // First, so the supervisor does not take this for an unexpected exit.
         self.srt_completion.send_replace(None);
         if let Some(mut old) = self.srt.take() {
             if let Err(error) = old.service.shutdown().await {
                 crate::alog!("[srt] replaced listener: {error}");
+                return Err(error);
             }
         }
+        Ok(())
     }
 
     async fn reload_rtmp(&mut self, config: &Config) -> Result<(), UnitFailure> {
@@ -480,8 +507,7 @@ impl Running {
                 .is_some_and(|inbound| inbound.requested == config.peer_listen);
         let replacement = if config.enable_inbound && !keep {
             let listener = bind("peer", config.peer_listen).await?;
-            // A new address: what the old one's peers reported does not describe it.
-            let monitor = Arc::new(ReachabilityMonitor::new());
+            let monitor = self.monitor.get_or_insert_default().clone();
             Some(
                 self.start_inbound(listener, config, monitor)
                     .map_err(|_| BIND_FAILED)?,
@@ -496,6 +522,10 @@ impl Running {
             if let Some(mut old) = std::mem::replace(&mut self.inbound, replacement) {
                 old.tasks.shutdown().await;
             }
+            // That peers reached the old address says nothing about the new one.
+            if let Some(monitor) = &self.monitor {
+                monitor.listener_moved();
+            }
         }
         match &self.inbound {
             Some(inbound) => crate::alog!("[inbound] listening on {}", inbound.bound),
@@ -505,7 +535,7 @@ impl Running {
                 crate::alog!("[inbound] stopped");
             }
         }
-        self.start_mapping(config);
+        self.start_mapping(config).await;
         Ok(())
     }
 
@@ -531,6 +561,8 @@ impl Running {
                 accepting: accepting.clone(),
             }));
             network.set_reachability(Some(monitor.clone()));
+            // A mapping that still runs leads to the listener before this one.
+            network.set_port_mapping(config.port_map_backend, None);
         });
         let mut tasks = RuntimeTasks::default();
         let rechoke = registry.clone();
@@ -572,7 +604,7 @@ impl Running {
     /// Announce the inbound port, map it on the gateway when asked to, and report
     /// reachability. Best effort: gateway discovery runs in the background and a failure is
     /// only logged.
-    fn start_mapping(&mut self, config: &Config) {
+    async fn start_mapping(&mut self, config: &Config) {
         let Some(inbound) = &self.inbound else {
             self.announce(None);
             self.shared.network.update(|network| {
@@ -584,6 +616,7 @@ impl Running {
         };
         let port = inbound.bound.port();
         self.announce(Some(port));
+        self.shared.broadcasts.announce_waiting().await;
         let handle = config.enable_port_mapping.then(|| {
             ace_swarm::portmap::spawn_port_mapping(ace_swarm::portmap::PortMapConfig {
                 backend: config.port_map_backend,
@@ -628,12 +661,28 @@ impl Running {
 
     async fn reload_http(&mut self, config: &Config) -> Result<(), UnitFailure> {
         let listener = bind("http", config.bind).await?;
+        // Before anything changes: a move that `outpace healthcheck` cannot follow would make a
+        // container look dead.
+        if let Ok(bound) = listener.local_addr() {
+            let data_dir = self.shared.data_dir.clone();
+            let recorded = tokio::task::spawn_blocking(move || {
+                crate::healthcheck::record_address(&data_dir, bound)
+            })
+            .await
+            .map_err(io::Error::other)
+            .flatten();
+            if let Err(error) = recorded {
+                crate::alog!(
+                    "[props] reload of http: cannot record the new address in the data directory: {error}"
+                );
+                return Err(UnitFailure::kept("record_failed"));
+            }
+        }
         self.serve_http(listener).await;
         Ok(())
     }
 
-    /// Serve the API on `listener`, record its address for `outpace healthcheck` and casting,
-    /// and stop accepting on the listener before it. Connections that one accepted run to
+    /// Serve the API on `listener`, tell casting its address, and stop accepting on the listener before it. Connections that one accepted run to
     /// completion, the reload request itself among them, so they are not waited for here.
     async fn serve_http(&mut self, listener: TcpListener) {
         let Some(app) = &self.app else { return };
@@ -642,13 +691,6 @@ impl Running {
             self.shared.cast.set_http_bind(bound);
         }
         let started = HttpListener::start(listener, app.subscribe());
-        if let Some(bound) = bound {
-            let data_dir = self.shared.data_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::healthcheck::record_address(&data_dir, bound)
-            })
-            .await;
-        }
         let Some(mut old) = self.http.replace(started) else {
             return;
         };
@@ -677,10 +719,20 @@ impl RelayUnit {
     }
 
     /// Let open requests finish (bounded), write the cache file and release its directory.
-    async fn stop(&mut self) {
-        self.tasks.shutdown().await;
-        let relay = self.relay.clone();
-        let _ = tokio::task::spawn_blocking(move || relay.close_cache()).await;
+    /// Returns the relay for what it still holds in memory.
+    async fn stop(self) -> Arc<Relay> {
+        let Self {
+            relay,
+            listener,
+            mut tasks,
+        } = self;
+        // Unless the next relay takes the socket over, the accept loop's reference is now the
+        // last one, so the address closes before the open requests are waited for.
+        drop(listener);
+        tasks.shutdown().await;
+        let closing = relay.clone();
+        let _ = tokio::task::spawn_blocking(move || closing.close_cache()).await;
+        relay
     }
 }
 

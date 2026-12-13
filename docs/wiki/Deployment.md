@@ -13,8 +13,8 @@ The HTTP API has **no authentication**, and some of its routes change state:
 - starting and stopping support sources;
 - (edge) changing settings with `PATCH /properties`: anyone who can reach the API can, for
   example, turn off the `Host` check, lift the session cap or switch routes on and off, and
-  probe whether local files exist. With `POST /engine/reload` they can also move the API, RTMP or
-  peer listener to other interfaces and turn on port mapping or the resolver relay. Other changes
+  probe whether local files exist. With `POST /engine/reload` they can also move the API, RTMP,
+  SRT or peer listener to other interfaces and turn on port mapping or the resolver relay. Other changes
   are stored but not applied until they are saved to the config file with `POST /properties/save` and the engine restarts, which can then
   run a local binary of the caller's choosing. See the warning on
   [Properties](Properties#changing-properties-over-http).

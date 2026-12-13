@@ -585,8 +585,10 @@ was, its changes stay pending, and the others still apply. The answer is then `5
 ```
 
 `code` is `bind_failed` (the address can't be opened; the log says why), `invalid_config` (the
-settings, or a file they name, can't be used any more), `listen_failed` or `start_failed` (the new
-listener opened but didn't start), or `shutting_down`. `kept` is `previous` when the old listener still
+settings, or a file they name, can't be used any more), `record_failed` (the new API address can't
+be written to the data directory, where `outpace healthcheck` looks for it), `listen_failed` or
+`start_failed` (the new listener opened but didn't start), `cleanup_failed` (SRT was turned off but
+didn't confirm that it closed), or `shutting_down`. `kept` is `previous` when the old listener still
 runs, and `none` in the rare case that it is gone: a `listen_failed` after changing SRT settings
 on the same address, or a relay that failed to start. Fix the settings or put the old ones back, then reload again; a
 reload always tries a stopped part again.
@@ -615,7 +617,8 @@ kill -HUP "$(pidof outpace)"            # or: docker kill --signal=HUP outpace
 ```
 
 The result is in the log, on lines that start with `[props]`. When the daemon runs in a terminal
-and the terminal closes, that still ends it. Windows has no such signal; use the HTTP API.
+and the terminal closes, that still ends it, unless its input, output and errors are all
+redirected: then it reloads and goes on. Windows has no such signal; use the HTTP API.
 
 ### Reload errors
 

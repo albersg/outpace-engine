@@ -329,6 +329,14 @@ impl BroadcastState {
             .await
     }
 
+    /// Announce the broadcasts that started while inbound serving was off. Private peer mode
+    /// never leaves one waiting.
+    pub(crate) async fn announce_waiting(&self) {
+        self.registry
+            .announce_waiting(&self.inbound_peer_port)
+            .await;
+    }
+
     /// Save the sticky catalog registration intent of an existing broadcast and, with
     /// `start`, begin registering it. Private peer mode never registers.
     pub(crate) async fn request_registration(

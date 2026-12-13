@@ -199,6 +199,8 @@ impl PropertyStore {
         let mut reloaded = Vec::new();
         let mut failed = Vec::new();
         let mut tried: BTreeSet<&'static str> = BTreeSet::new();
+        // Known not to run yet before this reload, and reported as such.
+        let held: BTreeSet<&'static str> = self.state().blocked.keys().copied().collect();
         // A unit held by another unit's pending value can run once that one reloaded, so go
         // round again until nothing more does. Each unit is tried at most once.
         loop {
@@ -220,24 +222,6 @@ impl PropertyStore {
                         .map_err(|_| ReloadError::Internal)?
                 };
                 let Some((effective_raw, effective)) = next else {
-                    let held = pending
-                        .first()
-                        .is_some_and(|&index| current.blocked.contains_key(PROPS[index].path));
-                    if !held {
-                        // Not held when it was set, so what it names changed since: a file that
-                        // is gone, say. Tell the caller instead of leaving it pending in silence.
-                        crate::alog!(
-                            "[props] reload of {name}: the configuration it would run with no longer passes the startup checks; see outpace config check"
-                        );
-                        tried.insert(name);
-                        failed.push((
-                            name,
-                            UnitFailure {
-                                code: "invalid_config",
-                                kept: if stopped { "none" } else { "previous" },
-                            },
-                        ));
-                    }
                     continue;
                 };
                 tried.insert(name);
@@ -263,6 +247,26 @@ impl PropertyStore {
             if tried.len() == before {
                 break;
             }
+        }
+        for unit in UNITS {
+            let name = unit_name(unit);
+            let pending = pending_of(&self.state(), unit);
+            let stopped = self.stopped_units().contains(name);
+            let skip = match pending.first() {
+                Some(&index) => held.contains(PROPS[index].path),
+                None => !stopped,
+            };
+            if skip || tried.contains(name) {
+                continue;
+            }
+            // Not held when it was set, so what it names changed since: a file that is gone,
+            // say. Tell the caller instead of leaving it pending in silence.
+            crate::alog!(
+                "[props] reload of {name}: the configuration it would run with no longer passes the startup checks; see outpace config check"
+            );
+            let kept = if stopped { "none" } else { "previous" };
+            let code = "invalid_config";
+            failed.push((name, UnitFailure { code, kept }));
         }
         if !reloaded.is_empty() && !self.state().blocked.is_empty() {
             applied.extend(self.release_held().await?);
@@ -422,7 +426,9 @@ impl PropertyStore {
             // A secret reads `saved` only for a value this process wrote to the file.
             next.saved.clear();
         }
-        if next.configured_raw != current.configured_raw
+        // A new file counts even when no winning value changed: the reads show its layer.
+        if new_file
+            || next.configured_raw != current.configured_raw
             || next.effective_raw != current.effective_raw
             || !applied.is_empty()
         {
@@ -453,8 +459,28 @@ fn read_file(path: &std::path::Path) -> Result<FileLayer, String> {
         return crate::win_service::reread_config_file()
             .map_err(|error| refused_file(path, &error.to_string()));
     }
+    #[cfg(unix)]
+    if let Err(error) = regular_or_absent(path) {
+        let shown = path.display();
+        return Err(refused_file(
+            path,
+            &format!("cannot read config file {shown}: {error}"),
+        ));
+    }
     crate::props::layers::read_layer(path, "config file", false)
         .map_err(|error| refused_file(path, &error.0))
+}
+
+/// Refuse a path that became a pipe or a device since startup: reading one can wait forever,
+/// and the reload holds the store meanwhile.
+#[cfg(unix)]
+fn regular_or_absent(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(std::io::Error::other("not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Log why the file was refused, and return the reason without its path.
@@ -478,6 +504,28 @@ fn pending_of(state: &State, unit: Unit) -> Vec<usize> {
         .collect()
 }
 
+/// [`check`] for a reload of the units whose `pending` properties these are. The settings of
+/// the other units that read files are left out: those units keep running what they read, so a
+/// file of theirs that is gone must not stop this reload. How they combine with the rest is
+/// checked on the resulting configuration ([`crate::runtime::validate_unit_fields`]).
+fn check_units(raw: &[Option<OsString>], pending: &[usize]) -> Option<Config> {
+    let mut raw = raw.to_vec();
+    for unit in [Unit::Relay, Unit::Srt] {
+        if pending
+            .iter()
+            .any(|&index| unit_of(PROPS[index]) == Some(unit))
+        {
+            continue;
+        }
+        for (value, prop) in raw.iter_mut().zip(PROPS) {
+            if unit_of(prop) == Some(unit) {
+                *value = None;
+            }
+        }
+    }
+    check(&raw).ok()
+}
+
 /// The values and configuration the engine would run after reloading a unit whose `pending`
 /// properties these are. `None` when the startup checks refuse either (design section 4.3,
 /// step 4). The configuration is checked too because an embedder's can differ from the values.
@@ -486,7 +534,7 @@ fn candidate(state: &State, pending: &[usize]) -> Option<(Vec<Option<OsString>>,
     for &index in pending {
         raw[index] = state.configured_raw[index].clone();
     }
-    let next = check(&raw).ok()?;
+    let next = check_units(&raw, pending)?;
     let mut effective = (*state.effective).clone();
     for &index in pending {
         apply_reload(&mut effective, &next, PROPS[index]);
@@ -571,7 +619,7 @@ pub(super) fn held_units(state: &State) -> BTreeMap<&'static str, Vec<&'static s
             for &index in pending {
                 raw[index] = state.configured_raw[index].clone();
             }
-            check(&raw).is_ok()
+            check_units(&raw, pending).is_some()
         };
         // Otherwise the values are fine and the rest of the running configuration is not.
         let values_clash = !values_run(&own);

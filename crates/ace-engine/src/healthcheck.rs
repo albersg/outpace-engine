@@ -25,15 +25,24 @@ pub const ADDRESS_FILE: &str = "http-addr";
 const MAX_ADDRESS_FILE: u64 = 128;
 
 /// Record that the daemon serves HTTP on `bound`, replacing the file in one step so a reader
-/// never sees a part of it. A failure is logged and the old file removed, since it would name a
-/// wrong address: the healthcheck then falls back to the configured bind.
-pub fn record_address(data_dir: &Path, bound: SocketAddr) {
+/// never sees a part of it. A failure leaves the old file as it was.
+pub fn record_address(data_dir: &Path, bound: SocketAddr) -> std::io::Result<()> {
     let path = data_dir.join(ADDRESS_FILE);
     let temporary = data_dir.join(format!(".{ADDRESS_FILE}.tmp"));
     let written = std::fs::write(&temporary, format!("{bound}\n"))
         .and_then(|()| std::fs::rename(&temporary, &path));
-    if let Err(error) = written {
+    if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// [`record_address`] at startup, which a failure does not stop: it is logged and a file of an
+/// earlier run removed, since that names a wrong address. The healthcheck then falls back to the
+/// configured bind, which is the one in use.
+pub fn record_startup_address(data_dir: &Path, bound: SocketAddr) {
+    if let Err(error) = record_address(data_dir, bound) {
+        let path = data_dir.join(ADDRESS_FILE);
         let _ = std::fs::remove_file(&path);
         crate::alog!(
             "[http] cannot record the listen address in {}: {error}; outpace healthcheck uses http.bind",
@@ -163,7 +172,7 @@ mod tests {
         assert_eq!(recorded_address(&dir), None, "no file");
         for address in ["127.0.0.1:1234", "[::]:6878", "0.0.0.0:80"] {
             let address: SocketAddr = address.parse().unwrap();
-            record_address(&dir, address);
+            record_address(&dir, address).unwrap();
             assert_eq!(recorded_address(&dir), Some(address));
         }
         assert_eq!(
@@ -180,7 +189,8 @@ mod tests {
         // A directory in the way of the file: the write fails and must not panic.
         std::fs::remove_file(dir.join(ADDRESS_FILE)).unwrap();
         std::fs::create_dir(dir.join(ADDRESS_FILE)).unwrap();
-        record_address(&dir, default_bind());
+        assert!(record_address(&dir, default_bind()).is_err());
+        record_startup_address(&dir, default_bind());
         assert_eq!(recorded_address(&dir), None);
     }
 

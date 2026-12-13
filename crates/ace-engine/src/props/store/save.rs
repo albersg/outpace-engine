@@ -244,7 +244,6 @@ impl PropertyStore {
             &next.configured_raw,
             &current.startup_resolvers,
         );
-        let blocked = blockers(held, &next.configured_raw, &current.effective_raw);
         let mut state = State {
             revision: current.revision + 1,
             layers: Arc::new(next.layers),
@@ -253,13 +252,20 @@ impl PropertyStore {
             configured: Arc::new(next.configured),
             effective: current.effective.clone(),
             snapshot: current.snapshot.clone(),
-            blocked,
+            blocked: BTreeMap::new(),
             saved: markers,
             startup_resolvers: current.startup_resolvers.clone(),
             token_held: held,
             unapplied: current.unapplied.clone(),
         };
-        state.blocked.extend(super::reload::held_units(&state));
+        // These checks can read files.
+        let mut state = tokio::task::spawn_blocking(move || {
+            state.blocked = blockers(held, &state.configured_raw, &state.effective_raw);
+            state.blocked.extend(super::reload::held_units(&state));
+            state
+        })
+        .await
+        .map_err(|_| SaveError::Internal)?;
         state.build_snapshot(&self.env);
         saved.outcome.revision = state.revision;
         *self

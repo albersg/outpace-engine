@@ -52,9 +52,11 @@ fn write_config(dir: &Path, http: SocketAddr, extra: &str) {
     std::fs::write(dir.join("outpace.toml"), text).unwrap();
 }
 
-fn free() -> SocketAddr {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    probe.local_addr().unwrap()
+/// Two different free addresses: both are taken before either is given back.
+fn free() -> (SocketAddr, SocketAddr) {
+    let probe = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (first, second) = (probe(), probe());
+    (first.local_addr().unwrap(), second.local_addr().unwrap())
 }
 
 impl Daemon {
@@ -110,7 +112,7 @@ impl Daemon {
 
 #[test]
 fn sighup_reloads_the_config_file_and_the_healthcheck_follows() {
-    let (first, second) = (free(), free());
+    let (first, second) = free();
     let mut daemon = Daemon::start(first);
     daemon.wait_for("cast:");
     // The address is recorded just after the banner.
