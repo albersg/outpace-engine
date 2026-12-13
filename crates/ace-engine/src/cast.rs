@@ -242,7 +242,7 @@ impl CastService {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(addr);
     }
 
-    fn http_bind(&self) -> Option<SocketAddr> {
+    pub(crate) fn http_bind(&self) -> Option<SocketAddr> {
         *self
             .http_bind
             .read()

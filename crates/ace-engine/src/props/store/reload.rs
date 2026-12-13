@@ -517,8 +517,9 @@ fn apply_relay(effective: &mut Config, next: &Config, prop: &Prop) {
 }
 
 /// Each pending property of a unit whose pending values cannot run with the rest of the running
-/// configuration, and the other pending properties it waits for, as [`super::blockers`] finds
-/// them for live properties.
+/// configuration, and the other pending properties it waits for: those that alone would let it
+/// run, else all the reload properties if they do together, else the ones that need a restart.
+/// None at all when only what an embedder configured stands in the way.
 pub(super) fn held_units(state: &State) -> BTreeMap<&'static str, Vec<&'static str>> {
     let mut held = BTreeMap::new();
     let mut budget = MAX_BLOCKER_TRIALS;
@@ -527,25 +528,41 @@ pub(super) fn held_units(state: &State) -> BTreeMap<&'static str, Vec<&'static s
         if own.is_empty() || candidate(state, &own).is_some() {
             continue;
         }
-        let others: Vec<usize> = (0..PROPS.len())
-            .filter(|index| !own.contains(index) && state.pending(*index))
-            .collect();
-        let mut needed = Vec::new();
-        if others.len() <= budget {
-            budget -= others.len();
-            for &other in &others {
-                let mut trial = state.effective_raw.clone();
-                for &index in own.iter().chain([&other]) {
-                    trial[index] = state.configured_raw[index].clone();
-                }
-                if check(&trial).is_ok() {
-                    needed.push(other);
-                }
+        let with = |others: &[usize]| -> Vec<usize> { own.iter().chain(others).copied().collect() };
+        let values_run = |pending: &[usize]| {
+            let mut raw = state.effective_raw.clone();
+            for &index in pending {
+                raw[index] = state.configured_raw[index].clone();
             }
+            check(&raw).is_ok()
+        };
+        // Otherwise the values are fine and the rest of the running configuration is not.
+        let values_clash = !values_run(&own);
+        let (reloads, restarts): (Vec<usize>, Vec<usize>) = (0..PROPS.len())
+            .filter(|index| !own.contains(index) && state.pending(*index))
+            .partition(|&index| unit_of(PROPS[index]).is_some());
+        let mut needed = Vec::new();
+        let trials = reloads.len() + restarts.len();
+        if trials <= budget {
+            budget -= trials;
+            needed.extend(
+                reloads
+                    .iter()
+                    .filter(|other| candidate(state, &with(&[**other])).is_some()),
+            );
+            needed.extend(
+                restarts
+                    .iter()
+                    .filter(|other| values_clash && values_run(&with(&[**other]))),
+            );
         }
         if needed.is_empty() {
-            needed = others;
+            needed = match candidate(state, &with(&reloads)) {
+                Some(_) => reloads,
+                None => restarts,
+            };
         }
+        needed.sort_unstable();
         let needed: Vec<&'static str> = needed.into_iter().map(|index| PROPS[index].path).collect();
         held.extend(own.iter().map(|&index| (PROPS[index].path, needed.clone())));
     }

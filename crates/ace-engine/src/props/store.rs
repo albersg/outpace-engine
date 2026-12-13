@@ -1017,6 +1017,10 @@ fn log_commit(
         crate::alog!("[props] set {} from api (local-access)", prop.path);
     }
     for (held, blocked_by) in blocked {
+        if blocked_by.is_empty() {
+            crate::alog!("[props] change to {held} held: the running configuration refuses it");
+            continue;
+        }
         crate::alog!(
             "[props] change to {held} held: it needs {}",
             blocked_by.join(", ")
