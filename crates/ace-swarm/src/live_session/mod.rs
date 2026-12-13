@@ -763,6 +763,9 @@ pub(super) struct Continuity {
     /// Leaves out what the emitter sends again (#826); `None` passes it on.
     pub(super) repeats: Option<ace_media::repeat::RepeatFilter>,
     output_gate: ace_media::mpegts::KeyframeGate,
+    /// The open gate, and its unreported discontinuity, from before a piece skip. It comes
+    /// back if an emitter's repeat leads to where the output stopped.
+    interrupted_gate: Option<(ace_media::mpegts::KeyframeGate, bool)>,
     pub(super) transport_recovery: Option<TransportRecovery>,
     discontinuity_pending: bool,
     pub(super) scheduler: Scheduler,

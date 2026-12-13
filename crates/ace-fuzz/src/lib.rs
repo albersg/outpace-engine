@@ -200,11 +200,17 @@ fn gate(data: &[u8], chunk_size: usize) -> Vec<u8> {
 
 /// Whatever the packets say, the filter only removes whole runs of them: what it keeps is in
 /// order, accounted for, and nothing disappears unless it reports a repeat.
-fn repeats(data: &[u8], chunk_size: usize) {
+fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
     let (mut parser, mut filter) = (TsResync::new(), RepeatFilter::new());
     let now = std::time::Instant::now();
     let mut pending = Vec::new();
-    for chunk in data.chunks(chunk_size) {
+    for (index, chunk) in data.chunks(chunk_size).enumerate() {
+        if jump == Some(index) {
+            // A piece skip: alignment starts again and held data is gone.
+            parser = TsResync::new();
+            filter.reset();
+            pending.clear();
+        }
         let report = parser.push_report(chunk);
         pending.extend_from_slice(&report.bytes);
         let was_skipping = filter.skipping();
@@ -218,6 +224,10 @@ fn repeats(data: &[u8], chunk_size: usize) {
             last = range.end;
         }
         assert_eq!(kept, output.bytes);
+        if let Some(at) = output.rejoined {
+            assert!(jump.is_some_and(|jump| index >= jump));
+            assert!(at <= kept.len() && at.is_multiple_of(TS_PACKET_LEN));
+        }
         let mut last = 0;
         for boundary in &output.boundaries {
             assert!(boundary.output_offset >= last && boundary.output_offset <= kept.len());
@@ -239,9 +249,14 @@ pub fn media_resync(data: &[u8]) {
     let chunk_size = 1 + usize::from(data.first().copied().unwrap_or(0));
     assert_eq!(whole, resync(data, chunk_size));
     assert_eq!(whole, resync(data, TS_PACKET_LEN));
-    repeats(data, MAX_INPUT);
-    repeats(data, chunk_size);
-    repeats(data, TS_PACKET_LEN);
+    repeats(data, MAX_INPUT, None);
+    repeats(data, chunk_size, None);
+    repeats(data, TS_PACKET_LEN, None);
+    repeats(
+        data,
+        TS_PACKET_LEN,
+        Some(usize::from(data.last().copied().unwrap_or(0))),
+    );
     let mut clock = SelectedPcrClock::new();
     let mut selection = LiveAudioSelection::default();
     for packet in data.as_chunks::<TS_PACKET_LEN>().0 {

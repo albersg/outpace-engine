@@ -67,6 +67,9 @@ pub struct RepeatOutput {
     pub boundaries: Vec<TsResyncBoundary>,
     /// Repeats that ended in this push.
     pub skipped: Vec<SkippedRepeat>,
+    /// Where `bytes` goes on exactly from what was forwarded before the last
+    /// [`reset`](RepeatFilter::reset), because the copy led back there.
+    pub rejoined: Option<usize>,
 }
 
 impl RepeatOutput {
@@ -95,8 +98,12 @@ impl RepeatOutput {
         self.consumed = self.consumed.max(end);
     }
 
+    fn len(&self) -> usize {
+        self.selected.iter().map(Range::len).sum()
+    }
+
     fn mark(&mut self, discarded_bytes: usize) {
-        let output_offset = self.selected.iter().map(Range::len).sum();
+        let output_offset = self.len();
         match self.boundaries.last_mut() {
             Some(last) if last.output_offset == output_offset => {
                 last.discarded_bytes += discarded_bytes;
@@ -220,6 +227,8 @@ pub struct RepeatFilter {
     /// When the first repeat since the last new frame was found.
     repeating_since: Option<Instant>,
     sent: Sent,
+    /// No frame was forwarded since the last [`reset`](Self::reset).
+    interrupted: bool,
     /// End of the last elementary-stream packet, in the undecided data.
     stream_end: usize,
     video_pid: Option<u16>,
@@ -245,17 +254,41 @@ impl RepeatFilter {
             .map_or(MAX_HOLD, |timeout| MAX_HOLD.min(timeout / 2))
     }
 
-    /// Forget held data after a jump in the input. What was sent stays known.
+    /// Forget held data after a jump in the input. What was sent stays known, also where it
+    /// stopped: the jump may land in a copy that leads back there.
     pub fn reset(&mut self) {
+        let held = std::mem::take(&mut self.holding);
         self.held.clear();
-        self.holding = false;
         self.losses.clear();
-        self.loss_cut = None;
-        self.current = None;
-        self.behind = None;
-        self.repeating_since = None;
-        self.sent = Sent::default();
         self.stream_end = 0;
+        let loss_cut = self.loss_cut.take();
+        let current = self.current.take();
+        if let Some(frame) = current.filter(|frame| frame.expect == Expect::New) {
+            self.remember(frame.dts, None);
+        }
+        self.interrupted = true;
+        if let Some(behind) = &mut self.behind {
+            if behind.skipping.is_some() || !behind.forwarded {
+                behind.damaged = true;
+                behind.reached = None;
+                behind.in_cut = false;
+                return;
+            }
+            self.behind = None;
+        }
+        self.repeating_since = None;
+        if held {
+            // The held packets were never forwarded.
+            self.sent = loss_cut.map_or_else(Sent::default, |cut| Sent {
+                hashes: cut.sent,
+                next: 0,
+            });
+        }
+    }
+
+    /// Whether no frame was forwarded since the last [`reset`](Self::reset).
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
     }
 
     /// Filter what [`TsResync`](crate::mpegts::TsResync) aligned.
@@ -393,7 +426,7 @@ impl RepeatFilter {
                 Reached::Other => before,
             };
             out.drop_to(end, &mut self.losses);
-            self.end_skip(false, out);
+            self.end_skip(true, false, out);
             if let Some(current) = &mut self.current {
                 current.expect = Expect::New;
             }
@@ -439,20 +472,25 @@ impl RepeatFilter {
         (behind.reached? + 1 == sent.len()).then_some(Reached::End)
     }
 
-    /// Stop dropping: the data from here on is forwarded.
-    fn end_skip(&mut self, gap: bool, out: &mut RepeatOutput) {
+    /// Stop dropping: the data from here on is forwarded. `exact` if it was seen to follow
+    /// what was sent before the cut.
+    fn end_skip(&mut self, exact: bool, gap: bool, out: &mut RepeatOutput) {
         self.holding = false;
+        let interrupted = std::mem::take(&mut self.interrupted);
         let Some(behind) = self.behind.take() else {
             return;
         };
         if gap || behind.forwarded {
             out.mark(0);
+        } else if exact && interrupted {
+            out.rejoined = Some(out.len());
         }
         out.skipped.extend(behind.skipping);
     }
 
     /// Forward what is held because it is not a copy.
     fn forward_held(&mut self, at: usize, out: &mut RepeatOutput) {
+        self.interrupted = false;
         if let Some(behind) = &mut self.behind {
             if let Some(skipped) = behind.skipping.take() {
                 out.mark(0);
@@ -471,7 +509,8 @@ impl RepeatFilter {
         let previous = self.last_dts.replace(dts);
         let went_back = previous.is_some_and(|previous| clock_delta(previous, dts) < 0);
         let loss_cut = self.loss_cut.take();
-        if went_back && !self.skipping() {
+        let undecided = self.behind.as_ref().is_some_and(|b| !b.forwarded);
+        if went_back && !self.skipping() && !undecided {
             // Everything up to here was shown, so this is where a repeat would go back from.
             let looping = self.behind.as_ref().is_some_and(|b| b.looping);
             self.behind = previous.map(|previous| Behind {
@@ -494,6 +533,7 @@ impl RepeatFilter {
         let expect = self.classify(dts, at, now, out);
         self.holding = expect != Expect::New;
         self.held_since = self.holding.then_some(now);
+        self.interrupted &= self.holding;
         self.current = Some(Current {
             dts,
             hash: 0,
@@ -516,6 +556,10 @@ impl RepeatFilter {
             }
             Expect::Cut if hash.is_none() || self.behind.as_ref().is_some_and(|b| b.in_cut) => {
                 out.drop_to(self.stream_end, &mut self.losses);
+                if let Some(behind) = self.behind.as_mut().filter(|_| hash.is_none()) {
+                    behind.damaged = true;
+                    behind.in_cut = false;
+                }
                 return;
             }
             // Nothing in it was sent before the cut: another frame with the same timestamp.
@@ -543,13 +587,14 @@ impl RepeatFilter {
                 }
             }
         }
+        self.remember(current.dts, hash);
+    }
+
+    fn remember(&mut self, dts: u64, hash: Option<u64>) {
         if self.frames.len() == MAX_FRAMES {
             self.frames.pop_front();
         }
-        self.frames.push_back(Frame {
-            dts: current.dts,
-            hash,
-        });
+        self.frames.push_back(Frame { dts, hash });
     }
 
     /// Place the frame starting at `at` relative to what was sent.
@@ -563,12 +608,12 @@ impl RepeatFilter {
         };
         let ahead = clock_delta(behind.cut.dts, dts);
         let skipping = behind.skipping.is_some();
-        let damaged = behind.damaged;
+        let (damaged, in_cut) = (behind.damaged, behind.in_cut);
         if !(-MAX_BACK..=0).contains(&ahead) {
             if skipping {
                 out.drop_to(self.stream_end, &mut self.losses);
-                let follows = (0..=MAX_STEP).contains(&ahead) && !damaged;
-                self.end_skip(!follows, out);
+                let near = (0..=MAX_STEP).contains(&ahead);
+                self.end_skip(near && in_cut, !near || (damaged && !in_cut), out);
             } else {
                 self.forward_held(at, out);
                 self.behind = None;

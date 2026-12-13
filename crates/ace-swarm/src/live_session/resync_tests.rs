@@ -409,6 +409,62 @@ pub(in crate::live_session) mod repeats {
         assert_eq!(video[40..48], (12 * 25u64).to_be_bytes());
     }
 
+    /// After a stall the copy arrives in a burst, and the engine skips ahead into it.
+    #[test]
+    fn a_piece_skip_into_the_copy_goes_on_where_the_output_stopped() {
+        let (before, after, whole) = repeated();
+        let want = output_bytes(filtering().resync_output(&whole));
+        let group = whole.len() / 20;
+        for stopped in [
+            before.len(),
+            before.len() - 7 * TS_PACKET_LEN - 9,
+            group * 11,
+        ] {
+            for landed in [group, group * 4 + 33 * TS_PACKET_LEN + 70, group * 7] {
+                let mut c = filtering();
+                let mut out = c.resync_output(&before[..stopped]);
+                c.arm_output_gate();
+                out.extend(c.resync_output(&after[landed..]));
+                let label = format!("stopped {stopped} landed {landed}");
+                assert!(out.iter().all(|chunk| !chunk.discontinuity), "{label}");
+                assert!(output_bytes(out) == want, "{label}");
+                assert!(!c.output_gate_armed());
+            }
+        }
+    }
+
+    #[test]
+    fn piece_skips_within_the_copy_go_on_where_the_output_stopped() {
+        let (before, after, whole) = repeated();
+        let want = output_bytes(filtering().resync_output(&whole));
+        let group = whole.len() / 20;
+        let mut c = filtering();
+        let mut out = c.resync_output(&before);
+        out.extend(c.resync_output(&after[..group * 2 + 500]));
+        c.arm_output_gate();
+        out.extend(c.resync_output(&after[group * 4 + 70..group * 5]));
+        c.arm_output_gate();
+        out.extend(c.resync_output(&after[group * 6 + 900..]));
+        assert!(out.iter().all(|chunk| !chunk.discontinuity));
+        assert!(output_bytes(out) == want);
+    }
+
+    #[test]
+    fn new_video_withheld_after_a_piece_skip_is_not_taken_for_shown() {
+        let (before, _, whole) = repeated();
+        let group = whole.len() / 20;
+        let mut c = filtering();
+        c.resync_output(&before);
+        c.arm_output_gate();
+        // New video without a keyframe, so the gate withholds it, and then a copy of it all.
+        let landed = group * 14 + 20 * TS_PACKET_LEN;
+        let cut = group * 14 + 60 * TS_PACKET_LEN;
+        let withheld = c.resync_output(&whole[landed..cut]);
+        assert!(withheld.is_empty());
+        let out = c.resync_output(&whole[group * 5..]);
+        assert!(out[0].discontinuity, "the skip is still reported");
+    }
+
     #[test]
     fn credit_follows_the_bytes_that_play() {
         let (before, after, _) = repeated();

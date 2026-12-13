@@ -201,6 +201,7 @@ impl Continuity {
                 resync: ace_media::mpegts::TsResync::new(),
                 repeats: None,
                 output_gate: ace_media::mpegts::KeyframeGate::new_passthrough(),
+                interrupted_gate: None,
                 transport_recovery: None,
                 discontinuity_pending: false,
                 scheduler: Scheduler::new(live_recovery.max_piece_advance as usize),
@@ -576,7 +577,19 @@ impl Continuity {
                 recovery.loss_events
             );
         }
-        self.output_gate = ace_media::mpegts::KeyframeGate::new();
+        let gate = std::mem::replace(
+            &mut self.output_gate,
+            ace_media::mpegts::KeyframeGate::new(),
+        );
+        if gate.is_locked() {
+            self.interrupted_gate = self
+                .repeats
+                .is_some()
+                .then_some((gate, self.discontinuity_pending));
+        } else if !self.repeats.as_ref().is_some_and(|r| r.interrupted()) {
+            // Video that never got out has passed the filter since.
+            self.interrupted_gate = None;
+        }
         self.reset_alignment();
         self.discontinuity_pending = true;
     }
@@ -607,6 +620,7 @@ impl Continuity {
             recovery.withheld_bytes += output.withheld_bytes;
         }
         if let Some(reason) = output.resumed {
+            self.interrupted_gate = None;
             if let Some(recovery) = self.transport_recovery.take() {
                 crate::alog!(
                     "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={}",
@@ -655,7 +669,8 @@ impl Continuity {
         self.resync_credit.add(bytes.len(), credit);
         let report = self.resync.push_report(bytes);
         let spans = self.resync_credit.settle(&report.selected, report.consumed);
-        let (bytes, boundaries, spans) = match &mut self.repeats {
+        let mut start = 0;
+        let (bytes, mut boundaries, spans) = match &mut self.repeats {
             None => (report.bytes, report.boundaries, spans),
             Some(repeats) => {
                 self.repeat_credit.add_spans(report.bytes.len(), spans);
@@ -668,11 +683,18 @@ impl Continuity {
                     );
                 }
                 let spans = self.repeat_credit.settle(&output.selected, output.consumed);
+                let gate = output.rejoined.and_then(|_| self.interrupted_gate.take());
+                if let Some((at, gate)) = output.rejoined.zip(gate) {
+                    // What came between the piece skip and the copy belongs to the copy.
+                    (self.output_gate, self.discontinuity_pending) = gate;
+                    self.transport_recovery = None;
+                    start = at;
+                }
                 (output.bytes, output.boundaries, spans)
             }
         };
+        boundaries.retain(|boundary| start == 0 || boundary.output_offset > start);
         let mut chunks = Vec::new();
-        let mut start = 0;
         let mut emitted = self.emitted;
         for boundary in boundaries {
             if let Some(prefix) = self.filter_output_after_discontinuity(

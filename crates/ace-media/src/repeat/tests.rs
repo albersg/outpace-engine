@@ -562,3 +562,51 @@ fn random_cuts_copies_and_read_sizes_leave_the_original_stream() {
         assert!((0..=most).contains(&extra), "{label}: {extra} packets");
     }
 }
+
+/// The input jumps ahead into the copy, at any byte, sometimes twice.
+#[test]
+fn random_jumps_into_the_copy_rejoin_where_the_output_stopped() {
+    let rounds = std::env::var("REPEAT_ROUNDS").map_or(60, |n| n.parse().unwrap());
+    let s = Source::new(1).frames(0..600, 0);
+    let want = media(&s[..s.len() - 2 * PKT]);
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x as usize % below
+    };
+    let now = Instant::now();
+    for round in 0..rounds {
+        let stopped = key(300) + random(key(400) - key(300));
+        let (mut resync, mut filter) = (TsResync::new(), RepeatFilter::new());
+        let mut got = filter.push(resync.push_report(&s[..stopped]), now).bytes;
+        let mut landed = key(100) + random(key(250) - key(100));
+        if round % 3 == 0 {
+            filter.reset();
+            let until = landed + random(key(25));
+            let out = filter.push(TsResync::new().push_report(&s[landed..until]), now);
+            assert!(out.rejoined.is_none());
+            landed = until + random(key(25));
+        }
+        filter.reset();
+        resync = TsResync::new();
+        let chunk = [1 << 20, 100_000, 1 + random(50_000)][random(3)];
+        let mut rejoined = 0;
+        for part in s[landed..].chunks(chunk) {
+            let out = filter.push(resync.push_report(part), now);
+            match out.rejoined {
+                Some(at) => {
+                    rejoined += 1;
+                    assert!(out.boundaries.is_empty());
+                    got.extend(&out.bytes[at..]);
+                }
+                None if rejoined > 0 => got.extend(out.bytes),
+                None => assert!(out.bytes.len() < key(25), "only a partial frame"),
+            }
+        }
+        let label = format!("round {round}: stopped {stopped} landed {landed} chunk {chunk}");
+        assert_eq!(rejoined, 1, "{label}");
+        assert!(media(&got).starts_with(&want), "{label}");
+    }
+}
