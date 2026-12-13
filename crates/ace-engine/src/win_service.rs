@@ -363,6 +363,35 @@ fn process_var(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+/// Read `path` once its owner and access list show that only trusted accounts can change it.
+fn read_trusted(
+    path: &Path,
+    what: &str,
+    required: bool,
+    owner: crate::win_acl::OwnerRule,
+) -> Result<crate::props::layers::FileLayer, BoxError> {
+    use crate::props::layers::{absent_layer, layer_from_file};
+    match crate::win_acl::open_trusted_file(path, SERVICE_ACCOUNT, owner)? {
+        Some(file) => Ok(layer_from_file(path, what, file)?),
+        None if required => Err(format!("cannot read {what} {}: not found", path.display()).into()),
+        None => Ok(absent_layer(path)),
+    }
+}
+
+/// Read the service's config file again for a reload, with the checks [`service_layers`] makes.
+/// The fallback's directory is still pinned by [`serve`].
+pub(crate) fn reread_config_file() -> Result<crate::props::layers::FileLayer, BoxError> {
+    use crate::win_acl::OwnerRule;
+    let sources = service_sources(process_var, std::env::var_os("ProgramData").as_deref());
+    match &sources.config {
+        ServiceConfig::Named(path) => read_trusted(path, "config file", true, OwnerRule::Trusted),
+        ServiceConfig::Fallback { file, .. } => {
+            read_trusted(file, "config file", false, OwnerRule::Any)
+        }
+        ServiceConfig::None => Err("the service has no config file".into()),
+    }
+}
+
 /// The service's startup layers, and the pinned private directory of its fallback config file.
 ///
 /// Its config file is `OUTPACE_CONFIG` when set, else `%ProgramData%\outpace\outpace.toml`.
@@ -382,18 +411,9 @@ fn service_layers(
     ),
     BoxError,
 > {
-    use crate::props::layers::{absent_layer, layer_from_file, Layers};
+    use crate::props::layers::Layers;
     let sources = service_sources(process_var, program_data);
     use crate::win_acl::OwnerRule;
-    let read_trusted = |path: &Path, what: &str, required: bool, owner: OwnerRule| {
-        match crate::win_acl::open_trusted_file(path, SERVICE_ACCOUNT, owner)? {
-            Some(file) => Ok(layer_from_file(path, what, file)?),
-            None if required => {
-                Err(format!("cannot read {what} {}: not found", path.display()).into())
-            }
-            None => Ok::<_, BoxError>(absent_layer(path)),
-        }
-    };
     let mut layers = Layers::default();
     if let Some(path) = &sources.defaults {
         layers.image = Some(read_trusted(
