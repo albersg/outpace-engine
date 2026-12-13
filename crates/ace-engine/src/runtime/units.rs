@@ -562,6 +562,8 @@ impl Running {
                 accepting: accepting.clone(),
             }));
             network.set_reachability(Some(monitor.clone()));
+            // The mapping before this one led to another listener; `start_mapping` follows.
+            network.set_port_mapping(config.port_map_backend, None);
         });
         let mut tasks = RuntimeTasks::default();
         let rechoke = registry.clone();
