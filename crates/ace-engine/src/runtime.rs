@@ -1061,6 +1061,8 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
     config.hls_history.validate()?;
     config.normalization_config().validate()?;
     crate::broadcast::validate_key_labels(config)?;
+    validate_cache_budget(config)?;
+    crate::broadcast::validate_store_fits_profiles(config)?;
     Ok(())
 }
 
@@ -1082,7 +1084,6 @@ pub async fn build_runtime(
     let source_configs = validate_source_map(&config.broadcast_sources, source_policy)?;
     validate_broadcast_options(&config.broadcast_options)?;
     validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
-    validate_cache_budget(&config)?;
     if let Some(relay) = &config.relay {
         relay.validate()?;
     }
