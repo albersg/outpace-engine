@@ -398,6 +398,7 @@ mod tests {
             let library = NativeLibrary::acquire().unwrap();
             let mut listener = library.receiver(120, b"synthetic-test-passphrase").unwrap();
             let address = listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            listener.listen(4).unwrap();
             for (secret, key_bytes, should_connect) in [
                 (None, 16, false),
                 (Some("synthetic-wrong-passphrase"), 16, false),
@@ -475,6 +476,7 @@ mod tests {
             let library = NativeLibrary::acquire().unwrap();
             let mut listener = library.receiver(120, b"synthetic-test-passphrase").unwrap();
             listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            listener.listen(4).unwrap();
             for _ in 0..32 {
                 assert!(listener.accept().unwrap().is_none());
             }
