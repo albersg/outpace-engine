@@ -8,7 +8,7 @@ use crate::store::PieceStore;
 use ace_peer::session::PeerSession;
 use ace_wire::identity::Identity;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -47,26 +47,129 @@ pub struct InboundPolicy {
     pub max_unchoked: usize,
 }
 
-impl InboundPolicy {
-    /// Create one domain for a listener. Clones share global and canonical capacity.
-    pub fn admission(self) -> InboundAdmission {
-        InboundAdmission {
-            policy: self,
-            global: Arc::new(tokio::sync::Semaphore::new(self.max_inbound.max(1))),
-            accounting: Arc::new(StdMutex::new(AdmissionState::default())),
+impl Default for InboundPolicy {
+    /// The engine's defaults: 64 connections, 16 per stream, 8 unchoked peers.
+    fn default() -> Self {
+        InboundPolicy {
+            max_inbound: 64,
+            max_per_stream: 16,
+            max_unchoked: 8,
         }
+    }
+}
+
+impl InboundPolicy {
+    /// Create one domain for a listener with its own limits. Clones share global and canonical
+    /// capacity. [`SeedRegistry::admission`] builds a domain whose limits the registry can change.
+    pub fn admission(self) -> InboundAdmission {
+        InboundAdmission::with_limits(Arc::new(InboundLimits::new(self)))
+    }
+}
+
+/// The inbound limits as atomics, so a change applies to the next accept, admission and
+/// rechoke without a restart. Read with `Relaxed` loads once per accepted connection, per
+/// admission and per coordinator recompute; never on the piece-serving path.
+#[derive(Debug)]
+pub struct InboundLimits {
+    max_inbound: AtomicUsize,
+    max_per_stream: AtomicUsize,
+    /// Shared with every [`ServeCoordinator`] created under these limits.
+    max_unchoked: Arc<AtomicUsize>,
+}
+
+impl Default for InboundLimits {
+    fn default() -> Self {
+        Self::new(InboundPolicy::default())
+    }
+}
+
+impl InboundLimits {
+    pub fn new(policy: InboundPolicy) -> Self {
+        InboundLimits {
+            max_inbound: AtomicUsize::new(policy.max_inbound),
+            max_per_stream: AtomicUsize::new(policy.max_per_stream),
+            max_unchoked: Arc::new(AtomicUsize::new(policy.max_unchoked)),
+        }
+    }
+
+    /// Replace the limits. Connections already accepted are never dropped: a lower global or
+    /// per-stream cap refuses the next connections until occupancy falls below it, and a new
+    /// unchoke count applies at each coordinator's next recompute (at most one rechoke tick).
+    pub fn set(&self, policy: InboundPolicy) {
+        self.max_inbound
+            .store(policy.max_inbound, Ordering::Relaxed);
+        self.max_per_stream
+            .store(policy.max_per_stream, Ordering::Relaxed);
+        self.max_unchoked
+            .store(policy.max_unchoked, Ordering::Relaxed);
+    }
+
+    /// The current limits.
+    pub fn policy(&self) -> InboundPolicy {
+        InboundPolicy {
+            max_inbound: self.max_inbound.load(Ordering::Relaxed),
+            max_per_stream: self.max_per_stream.load(Ordering::Relaxed),
+            max_unchoked: self.max_unchoked.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The global cap, where `0` acts as `1` (a fully closed listener would look like a hang).
+    fn global_cap(&self) -> usize {
+        self.max_inbound.load(Ordering::Relaxed).max(1)
     }
 }
 
 /// Shared admission domain for accepted transports, independent of registry generations.
 #[derive(Clone)]
 pub struct InboundAdmission {
-    policy: InboundPolicy,
-    global: Arc<tokio::sync::Semaphore>,
+    limits: Arc<InboundLimits>,
+    /// Connections holding a global reservation, bounded by [`InboundLimits`]' global cap.
+    active: Arc<AtomicUsize>,
     accounting: Arc<StdMutex<AdmissionState>>,
 }
 
+/// One global reservation, owning the connection's handle on its domain; released when the
+/// connection future (or its unpolled shell) drops.
+struct GlobalPermit(InboundAdmission);
+
+impl Drop for GlobalPermit {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl InboundAdmission {
+    fn with_limits(limits: Arc<InboundLimits>) -> Self {
+        InboundAdmission {
+            limits,
+            active: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::new(StdMutex::new(AdmissionState::default())),
+        }
+    }
+
+    /// The limits this domain reads at each accept and admission.
+    pub fn limits(&self) -> &Arc<InboundLimits> {
+        &self.limits
+    }
+
+    fn reserve_global(&self) -> Option<GlobalPermit> {
+        let cap = self.limits.global_cap();
+        self.active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < cap).then_some(active + 1)
+            })
+            .ok()?;
+        Some(GlobalPermit(self.clone()))
+    }
+
+    /// Global reservations still free under the current cap.
+    #[cfg(test)]
+    fn available_permits(&self) -> usize {
+        self.limits
+            .global_cap()
+            .saturating_sub(self.active.load(Ordering::Acquire))
+    }
+
     /// Reserve global capacity without waiting, returning an owning connection future.
     /// At capacity the transport closes immediately. Dropping an unpolled future also releases
     /// its reservation; once polled, it retains both reservations through every serving await.
@@ -82,10 +185,8 @@ impl InboundAdmission {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let permit = self.global.clone().try_acquire_owned().ok()?;
-        let admission = self.clone();
+        let permit = self.reserve_global()?;
         Some(async move {
-            let _global_permit = permit;
             handle_inbound(
                 stream,
                 registry,
@@ -93,7 +194,7 @@ impl InboundAdmission {
                 piece_header,
                 &identity,
                 peer_ip,
-                &admission,
+                &permit.0,
             )
             .await
         })
@@ -220,6 +321,12 @@ pub struct SeedRegistry {
     creating: CreatingStores,
     /// Live pools that take inbound peers as upstreams (#589); inert unless enabled.
     inbound_ports: Arc<crate::live_session::inbound::InboundPorts>,
+    /// The inbound limits of every admission domain built by [`Self::admission`].
+    inbound_limits: Arc<InboundLimits>,
+    /// Every coordinator created here that is still alive. Inbound sessions can outlive the
+    /// entry they were admitted under (its last producer stopped), and they still need the
+    /// periodic rechoke. Dead ones are dropped on each rechoke and each registration.
+    coordinators: Arc<StdMutex<Vec<std::sync::Weak<ServeCoordinator>>>>,
 }
 
 impl SeedRegistry {
@@ -236,6 +343,27 @@ impl SeedRegistry {
 
     pub(crate) fn inbound_ports(&self) -> &Arc<crate::live_session::inbound::InboundPorts> {
         &self.inbound_ports
+    }
+
+    /// An admission domain for a listener serving this registry, using `policy`. Its limits are
+    /// the registry's, so [`Self::set_inbound_policy`] changes them while it runs. Setting
+    /// `policy` replaces the limits of every domain already built from this registry, and each
+    /// domain counts its own connections against the global cap, so build one per registry.
+    pub fn admission(&self, policy: InboundPolicy) -> InboundAdmission {
+        self.inbound_limits.set(policy);
+        InboundAdmission::with_limits(self.inbound_limits.clone())
+    }
+
+    /// Change the inbound limits of the domains built by [`Self::admission`]: the next accept
+    /// and admission read the new caps, and the next rechoke the new unchoke count. Connections
+    /// already accepted are never dropped.
+    pub fn set_inbound_policy(&self, policy: InboundPolicy) {
+        self.inbound_limits.set(policy);
+    }
+
+    /// The inbound limits the registry's admission domains use now.
+    pub fn inbound_policy(&self) -> InboundPolicy {
+        self.inbound_limits.policy()
     }
 
     /// Register (or replace) the store for `infohash`.
@@ -537,14 +665,19 @@ impl SeedRegistry {
             return None;
         }
         let count = state.counts.get(&canonical).copied().unwrap_or(0);
-        if admission.policy.max_per_stream != 0 && count >= admission.policy.max_per_stream {
+        let max_per_stream = admission.limits.max_per_stream.load(Ordering::Relaxed);
+        if max_per_stream != 0 && count >= max_per_stream {
             return None;
         }
         let next = count.checked_add(1)?;
         let entry = map.get_mut(key)?;
         let coordinator = entry
             .coordinator
-            .get_or_insert_with(|| ServeCoordinator::new(admission.policy.max_unchoked))
+            .get_or_insert_with(|| {
+                self.track(ServeCoordinator::with_max_unchoked(
+                    admission.limits.max_unchoked.clone(),
+                ))
+            })
             .clone();
         entry.last_active = now_millis();
         let store = entry.store.clone();
@@ -589,7 +722,7 @@ impl SeedRegistry {
         Some(
             entry
                 .coordinator
-                .get_or_insert_with(|| ServeCoordinator::new(max_unchoked))
+                .get_or_insert_with(|| self.track(ServeCoordinator::new(max_unchoked)))
                 .clone(),
         )
     }
@@ -652,12 +785,22 @@ impl SeedRegistry {
             .sum()
     }
 
-    /// Advance every live coordinator's optimistic-unchoke rotation. Called by the listener's
-    /// periodic rechoke ticker.
+    /// Remember a new coordinator for [`Self::rechoke_all`].
+    fn track(&self, coordinator: Arc<ServeCoordinator>) -> Arc<ServeCoordinator> {
+        let mut tracked = self.coordinators.lock().unwrap();
+        tracked.retain(|known| known.strong_count() != 0);
+        tracked.push(Arc::downgrade(&coordinator));
+        coordinator
+    }
+
+    /// Advance every live coordinator's optimistic-unchoke rotation, those whose entry is gone
+    /// but whose sessions are still connected included. Called by the listener's periodic
+    /// rechoke ticker.
     pub fn rechoke_all(&self) {
         let coords: Vec<_> = {
-            let map = self.stores.lock().unwrap();
-            map.values().filter_map(|e| e.coordinator.clone()).collect()
+            let mut tracked = self.coordinators.lock().unwrap();
+            tracked.retain(|known| known.strong_count() != 0);
+            tracked.iter().filter_map(|known| known.upgrade()).collect()
         };
         for c in coords {
             c.rechoke();
@@ -1356,6 +1499,9 @@ mod tests {
 mod inbound_policy_tests;
 
 #[cfg(test)]
+mod admission_bench;
+
+#[cfg(test)]
 mod owned_listener_tests {
     use super::*;
     use tokio::io::AsyncReadExt;
@@ -1421,7 +1567,7 @@ mod owned_listener_tests {
         ));
         let mut peer = TcpStream::connect(address).await.unwrap();
         timeout(Duration::from_secs(2), async {
-            while admission.global.available_permits() != 0 {
+            while admission.available_permits() != 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -1432,7 +1578,7 @@ mod owned_listener_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(admission.global.available_permits(), 1);
+        assert_eq!(admission.available_permits(), 1);
         let mut byte = [0];
         assert_eq!(
             timeout(Duration::from_secs(2), peer.read(&mut byte))

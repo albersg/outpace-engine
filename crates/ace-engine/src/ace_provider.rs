@@ -288,16 +288,16 @@ impl AceProvider {
     fn store_factory(&self, info: &StreamInfo) -> ace_swarm::live_session::StoreFactory {
         let piece_length = info.piece_length;
         let chunk_length = info.chunk_length;
-        let max_bytes = self.seed_store_bytes;
-        let retention = self.seed_store_retention;
+        // Read when the store is created, not here: a start can spend a while before that.
+        let policy = self.store_policy.clone();
         let cache_type = self.cache_type;
         let cache_dir = self.cache_dir.clone();
         Arc::new(move |infohash| {
             build_piece_store(
                 piece_length,
                 chunk_length,
-                max_bytes,
-                retention,
+                policy.seed_bytes(),
+                policy.seed_retention(),
                 cache_type,
                 &cache_dir,
                 &infohash,
@@ -333,23 +333,23 @@ pub struct AceProvider {
     infohash_failures: std::sync::Mutex<VecDeque<([u8; 20], Instant)>>,
     seed_registry: SeedRegistry,
     broadcast_registry: Option<Arc<crate::broadcast::BroadcastRegistry>>,
-    seed_store_bytes: u64,
-    /// Age bound for live seed stores; `None` disables it (byte-only). Default `SEED_STORE_RETENTION`.
-    seed_store_retention: Option<Duration>,
+    /// Seed store bounds and the VOD disk reserve, read when a store or a VOD start is
+    /// created, so a change reaches the next one. Defaults `SEED_STORE_BYTES`,
+    /// `SEED_STORE_RETENTION` and [`DEFAULT_VOD_DISK_RESERVE_BYTES`](crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES).
+    store_policy: Arc<crate::store_policy::StorePolicy>,
     /// Prefetch, startup buffering and live recovery for new sessions: one snapshot per open.
     session_policy: crate::session_policy::SessionPolicyRx,
     enable_seeding: bool,
     cache_type: CacheType,
     cache_dir: PathBuf,
-    /// Free space a disk-mode VOD start keeps on the cache filesystem (see [`crate::disk_space`]).
-    vod_disk_reserve: u64,
     warm_peers: WarmPeerCache,
     /// Last-known-good catalog descriptors, used only when the catalog is unreachable (#562).
     /// Disabled unless configured, and always in private mode.
     descriptor_fallback: DescriptorFallback,
     /// The user's open resolvers (`OUTPACE_RESOLVERS`, #613). Empty unless configured; their
-    /// answers never enter the catalog-only stores above.
-    resolvers: Arc<crate::resolvers::Resolvers>,
+    /// answers never enter the catalog-only stores above. Replaceable while running: each
+    /// lookup takes the current ones once.
+    resolvers: crate::resolvers::SharedResolvers,
     /// `key:` name lookups (#616): where DHT lookups start, content by hash, and the last
     /// accepted pointer per name.
     key_names: Arc<crate::key_names::KeyNames>,
@@ -387,16 +387,19 @@ impl AceProvider {
             infohash_failures: std::sync::Mutex::new(VecDeque::new()),
             seed_registry: SeedRegistry::new(),
             broadcast_registry: None,
-            seed_store_bytes: SEED_STORE_BYTES,
-            seed_store_retention: Some(SEED_STORE_RETENTION),
+            store_policy: crate::store_policy::StorePolicy::new(
+                SEED_STORE_BYTES,
+                SEED_STORE_RETENTION,
+                crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES,
+                Duration::ZERO,
+            ),
             session_policy: crate::session_policy::SessionPolicy::default().fixed(),
             enable_seeding: true,
             cache_type: CacheType::Memory,
-            vod_disk_reserve: crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES,
             cache_dir: PathBuf::new(),
             warm_peers: WarmPeerCache::memory(),
             descriptor_fallback: DescriptorFallback::default(),
-            resolvers: Arc::default(),
+            resolvers: Default::default(),
             key_names: Arc::default(),
             reachability: None,
             #[cfg(test)]
@@ -481,8 +484,18 @@ impl AceProvider {
     /// Ask these open resolvers for content ids and infohashes (#613). Private mode never
     /// uses them: startup refuses that combination.
     pub fn with_resolvers(mut self, resolvers: Arc<crate::resolvers::Resolvers>) -> Self {
-        self.resolvers = resolvers;
+        self.resolvers = crate::resolvers::SharedResolvers::new(resolvers);
         self
+    }
+
+    /// The cell that holds this provider's resolvers, for replacing them while it runs.
+    pub(crate) fn shared_resolvers(&self) -> crate::resolvers::SharedResolvers {
+        self.resolvers.clone()
+    }
+
+    /// This provider's descriptor fallback store, for resizing it while it runs.
+    pub(crate) fn descriptor_fallback_store(&self) -> DescriptorFallback {
+        self.descriptor_fallback.clone()
     }
 
     /// Opt into resolving content ids as raw wrapped-transport hashes over BEP-9.
@@ -588,8 +601,8 @@ impl AceProvider {
     /// Override how many bytes of piece data each infohash's shared store retains. First-writer
     /// wins per infohash: `SeedRegistry::get_or_create` only sizes a store when it's first
     /// created, so changing this after a stream has already opened has no effect on it.
-    pub fn with_seed_store_bytes(mut self, bytes: u64) -> Self {
-        self.seed_store_bytes = bytes;
+    pub fn with_seed_store_bytes(self, bytes: u64) -> Self {
+        self.store_policy.set_seed_bytes(bytes);
         self
     }
 
@@ -597,16 +610,24 @@ impl AceProvider {
     /// reseeding instead of filling the byte budget, so RAM tracks bitrate. A zero `window`
     /// disables the age bound (byte-only). Does not affect VOD stores. First-writer wins per
     /// infohash, same as [`with_seed_store_bytes`](Self::with_seed_store_bytes).
-    pub fn with_seed_store_retention(mut self, window: Duration) -> Self {
-        self.seed_store_retention = (!window.is_zero()).then_some(window);
+    pub fn with_seed_store_retention(self, window: Duration) -> Self {
+        self.store_policy.set_seed_retention(window);
         self
     }
 
     /// Free space a disk-mode VOD start leaves on the cache filesystem, on top of the bytes it
     /// still needs (the margin is the larger of this and 5% of them). Defaults to
     /// [`DEFAULT_VOD_DISK_RESERVE_BYTES`](crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES).
-    pub fn with_vod_disk_reserve(mut self, bytes: u64) -> Self {
-        self.vod_disk_reserve = bytes;
+    pub fn with_vod_disk_reserve(self, bytes: u64) -> Self {
+        self.store_policy.set_vod_disk_reserve(bytes);
+        self
+    }
+
+    /// Share `policy` for the seed store bounds and the VOD disk reserve, replacing the values
+    /// set so far. The engine passes the policy its property store updates, so a change applies
+    /// to the stores and VOD starts created afterwards; running ones keep their bounds.
+    pub fn with_store_policy(mut self, policy: Arc<crate::store_policy::StorePolicy>) -> Self {
+        self.store_policy = policy;
         self
     }
 

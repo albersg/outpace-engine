@@ -74,7 +74,7 @@ fn test_broadcast_state(
         registry,
         seed_registry: SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     }
 }
@@ -738,7 +738,7 @@ async fn pull206_actual_persistence_failure_is_terminal_and_keeps_failed_claim()
                     "persist-failure",
                     &[],
                     &state.seed_registry,
-                    state.store_bytes,
+                    state.store_bytes(),
                     kind
                 )
                 .await
@@ -862,7 +862,7 @@ async fn pull206_detach_timeout_keeps_claim_and_io_fence_until_real_disk_gate_re
                     "disk-gated-detach",
                     &[],
                     &state.seed_registry,
-                    state.store_bytes,
+                    state.store_bytes(),
                     kind
                 )
                 .await
@@ -893,7 +893,7 @@ async fn pull206_detach_timeout_keeps_claim_and_io_fence_until_real_disk_gate_re
             "disk-gated-detach",
             &[],
             &state.seed_registry,
-            state.store_bytes,
+            state.store_bytes(),
             ProducerKind::RawPut,
         )
         .await

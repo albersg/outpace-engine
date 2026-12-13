@@ -73,6 +73,7 @@ pub mod srt;
 pub mod start_failure;
 pub mod start_status;
 pub mod startup_buffer;
+pub mod store_policy;
 mod stream_log;
 pub mod support;
 pub mod support_config;

@@ -21,7 +21,7 @@ fn fixture_registry(keys: &[[u8; 20]]) -> SeedRegistry {
 }
 
 fn admission(config: &Config) -> InboundAdmission {
-    inbound_admission_from_config(config)
+    inbound_policy_from_config(config).admission()
 }
 
 async fn connect(

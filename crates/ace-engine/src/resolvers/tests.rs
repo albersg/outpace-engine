@@ -734,3 +734,37 @@ fn secret_files_are_regular_bounded_and_never_block() {
         assert!(read_secret_file(&fifo, TOKEN_FILE_LIMIT).is_none());
     }
 }
+
+#[test]
+fn replaced_resolvers_keep_the_sequence_memory() {
+    let key_demo = |text: &str| RecordSet::decode(text.trim_end().as_bytes()).unwrap();
+    let seq7 = key_demo(include_str!(
+        "../../../../tests/vectors/open-resolver/key-demo.json"
+    ));
+    let seq6 = key_demo(include_str!(
+        "../../../../tests/vectors/open-resolver/key-demo-seq6.json"
+    ));
+    let first = Resolvers::new(&ResolverSettings::default()).with_clock(|| NOW);
+    let accept = |resolvers: &Resolvers, set: &RecordSet| {
+        resolvers.checker().accept(
+            &set.name,
+            set,
+            &TransportRules,
+            resolvers.now(),
+            &SourceTrust::default(),
+        )
+    };
+    accept(&first, &seq7).unwrap();
+    let settings = ResolverSettings::parse(None, Some(RESOLVER_KEY), &|_| None, &|_| None).unwrap();
+    let second = Resolvers::replacing(&settings, &first);
+    assert_eq!(second.attesters(), settings.attesters.as_slice());
+    assert_eq!(second.now(), NOW, "the clock carries over");
+    assert_eq!(second.checker().sequence(&seq7.name), Some(7));
+    assert_eq!(accept(&second, &seq6), Err(Refused::Replay));
+    // The startup resolvers (the relay's) see what the replacement accepted.
+    let seq8 = key_demo(include_str!(
+        "../../../../tests/vectors/open-resolver/key-demo-seq8.json"
+    ));
+    accept(&second, &seq8).unwrap();
+    assert_eq!(first.checker().sequence(&seq7.name), Some(8));
+}

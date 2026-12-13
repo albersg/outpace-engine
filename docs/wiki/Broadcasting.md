@@ -332,7 +332,11 @@ off by default.
   label (one starting with `_`, say) needs an explicit `key_label`. An empty label (`null` or
   `""`, or `--key-label ""`) gives the bare `key:<public key>`. Two broadcasts never share a
   label: a label is taken when its broadcast is created and freed when it is deleted. An explicit
-  `key_label` always wins over a default one, whichever broadcast came first. Creating a
+  `key_label` always wins over a default one, whichever broadcast came first. (edge) Changing
+  a broadcast's profile with `PATCH /properties` doesn't change its label while it exists: it
+  goes on publishing the one it was created with. One created with an explicit `key_label` keeps
+  it even if its profile drops the label and another profile names it. Delete and recreate the
+  broadcast, or restart the daemon, to apply the new profile's label. Creating a
   broadcast whose label is taken fails with `409 key_label_in_use`; two configured profiles
   whose default labels clash (`Foo` and `foo`) stop startup. A saved broadcast whose label is
   taken still resumes, without a key name.

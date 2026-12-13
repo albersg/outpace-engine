@@ -215,7 +215,7 @@ async fn generated_srt_reaches_signed_peer_http_body_and_decoded_video_audio() {
         registry: registry.clone(),
         seed_registry: seed.clone(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     };
     let prepared = SrtConfig {
@@ -445,7 +445,7 @@ async fn generated_srt_reconnect_and_restart_preserve_identity_and_monotone_inde
         registry: registry.clone(),
         seed_registry: SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     };
     let prepared = SrtConfig {
@@ -539,7 +539,7 @@ async fn generated_srt_reconnect_and_restart_preserve_identity_and_monotone_inde
         registry: reloaded.clone(),
         seed_registry: seed,
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     };
     let prepared = SrtConfig {

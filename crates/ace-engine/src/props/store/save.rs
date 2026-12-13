@@ -23,7 +23,9 @@
 //! configured values and `saved` markers change, and nothing is installed into the process
 //! overlay.
 
-use super::{blockers, check, error_json, raws, scrub_values, Env, PropertyStore, State};
+use super::{
+    blockers, check, error_json, raws, scrub_values, token_held, Env, PropertyStore, State,
+};
 use crate::props::layers::{env_toml, parse_toml, FileLayer, FileStamp, Layers, Source};
 use crate::props::report::matches_prefix;
 use crate::props::{Prop, Type, PROPS};
@@ -235,7 +237,12 @@ impl PropertyStore {
             markers.remove(prop);
         }
         markers.extend(next.saved);
-        let blocked = blockers(&next.configured_raw, &current.effective_raw);
+        let held = token_held(
+            &next.layers,
+            &next.configured_raw,
+            &current.startup_resolvers,
+        );
+        let blocked = blockers(held, &next.configured_raw, &current.effective_raw);
         let mut state = State {
             revision: current.revision + 1,
             layers: Arc::new(next.layers),
@@ -246,6 +253,8 @@ impl PropertyStore {
             snapshot: current.snapshot.clone(),
             blocked,
             saved: markers,
+            startup_resolvers: current.startup_resolvers.clone(),
+            token_held: held,
         };
         state.build_snapshot(&self.env);
         saved.outcome.revision = state.revision;

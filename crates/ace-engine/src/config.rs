@@ -556,6 +556,16 @@ config_with_root_redaction! {
     pub broadcast_sources: BTreeMap<String, BroadcastSourceConfig>,
     /// Independent operator-only SSRF opt-in, enabled by exact env string `1`.
     pub allow_non_global_broadcast_source: bool,
+    /// Allow trackers on non-global addresses (`OUTPACE_TRACKER_ALLOW_NON_GLOBAL`, exact `1`).
+    /// Installed process-wide; read at each announce.
+    pub tracker_allow_non_global: bool,
+    /// Allow transport-file fetches from non-global addresses
+    /// (`OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT`, exact `1`). Installed process-wide; read at each
+    /// fetch.
+    pub transport_allow_non_global: bool,
+    /// Log seeding sessions in detail (`OUTPACE_SEED_DEBUG`, set with any value). Installed
+    /// process-wide; read as each seeding session starts.
+    pub seed_debug: bool,
     /// Opt-in AceStream engine identity. Off by default, so Outpace keeps its own labels.
     #[serde(skip)]
     pub acestream_identity: AcestreamIdentitySettings,
@@ -661,6 +671,9 @@ impl Default for Config {
             broadcast_options: BTreeMap::new(),
             broadcast_sources: BTreeMap::new(),
             allow_non_global_broadcast_source: false,
+            tracker_allow_non_global: false,
+            transport_allow_non_global: false,
+            seed_debug: false,
             acestream_identity: AcestreamIdentitySettings::default(),
             proxy: Default::default(),
             catalog_hosts: Default::default(),

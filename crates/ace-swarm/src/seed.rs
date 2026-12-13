@@ -14,12 +14,26 @@ use ace_wire::live_codec::{live_bitfield, live_have, live_trailing_edge_frame};
 use ace_wire::message::PeerMessage;
 use protocol::{prepare_reply, ServeProfile};
 use std::collections::HashMap as StdHashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::sync::Mutex;
+
+/// Detailed per-session seeding logs (`diagnostics.seed_debug`, `OUTPACE_SEED_DEBUG`). Off
+/// until the engine installs its property; each seeding session reads it once as it starts.
+static SEED_DEBUG: AtomicBool = AtomicBool::new(false);
+
+/// Turn detailed seeding logs on or off for seeding sessions that start afterwards.
+pub fn set_seed_debug(enabled: bool) {
+    SEED_DEBUG.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether detailed seeding logs are on now.
+pub fn seed_debug() -> bool {
+    SEED_DEBUG.load(Ordering::Relaxed)
+}
 
 /// How often a serve loop re-checks the shared store for newly completed pieces to advertise as
 /// id=4 live-HAVEs. Live pieces complete on the order of ~1 s apart, so a sub-second poll keeps a
@@ -86,7 +100,7 @@ impl SeederSession {
         peer_ip: [u8; 4],
         coordinator: Option<Arc<ServeCoordinator>>,
     ) -> Result<()> {
-        let debug = crate::config_env::var_os("OUTPACE_SEED_DEBUG").is_some();
+        let debug = seed_debug();
         // Advertise our identity + current live window using the profile observed from an
         // official local source node (note 32). SeederSession backs the standalone inbound
         // listener (S2) today; S1's reciprocal path retains its own connection loop.
@@ -511,18 +525,25 @@ fn hex_preview(bytes: &[u8]) -> String {
 /// S2: invoked by the multi-peer [`ServeCoordinator`] on every recompute. The S1 reciprocal path
 /// serves a single peer and unchokes it inline, so it does not use this policy.
 pub struct Choker {
-    max_unchoked: usize,
+    /// Read with a `Relaxed` load at each choice, so a shared limit applies at the next one.
+    max_unchoked: Arc<AtomicUsize>,
 }
 
 impl Choker {
     pub fn new(max_unchoked: usize) -> Self {
+        Self::shared(Arc::new(AtomicUsize::new(max_unchoked)))
+    }
+
+    /// A choker reading a limit that its owner can change (see `listen::InboundLimits`).
+    pub fn shared(max_unchoked: Arc<AtomicUsize>) -> Self {
         Choker { max_unchoked }
     }
 
     /// Peers to unchoke now. `interested` is the current interested set (caller-stable order);
     /// `tick` rotates the optimistic slot over time.
     pub fn choose(&self, interested: &[u64], tick: u64) -> Vec<u64> {
-        let mut out: Vec<u64> = interested.iter().take(self.max_unchoked).copied().collect();
+        let max_unchoked = self.max_unchoked.load(Ordering::Relaxed);
+        let mut out: Vec<u64> = interested.iter().take(max_unchoked).copied().collect();
         let rest = &interested[out.len()..];
         if !rest.is_empty() {
             out.push(rest[(tick as usize) % rest.len()]);
@@ -589,8 +610,18 @@ pub struct ServedPeer {
 
 impl ServeCoordinator {
     pub fn new(max_unchoked: usize) -> Arc<Self> {
+        Self::with_choker(Choker::new(max_unchoked))
+    }
+
+    /// A coordinator whose unchoke count follows `max_unchoked`; a change applies at its next
+    /// recompute (an interest change, a leave or the periodic rechoke).
+    pub fn with_max_unchoked(max_unchoked: Arc<AtomicUsize>) -> Arc<Self> {
+        Self::with_choker(Choker::shared(max_unchoked))
+    }
+
+    fn with_choker(choker: Choker) -> Arc<Self> {
         Arc::new(ServeCoordinator {
-            choker: Choker::new(max_unchoked),
+            choker,
             next_id: AtomicU64::new(1),
             state: StdMutex::new(CoordState::default()),
         })

@@ -22,7 +22,7 @@ use crate::record::{verify_set, Checked, PayloadRules, RecordSet, VerifyError};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// An ed25519 attestation key.
 pub type AttesterKey = [u8; 32];
@@ -99,10 +99,11 @@ pub struct Accepted {
 }
 
 /// Checks answers against the namespace rules, the user's trust and the replay memory.
-/// One per process; cheap to share.
+/// One replay memory per process; cheap to share. A checker for a changed attester set keeps
+/// that memory ([`Checker::with_attesters`]).
 pub struct Checker {
     attesters: Box<[AttesterKey]>,
-    memory: Mutex<Memory>,
+    memory: Arc<Mutex<Memory>>,
 }
 
 impl fmt::Debug for Checker {
@@ -124,7 +125,17 @@ impl Checker {
     pub fn new(attesters: Vec<AttesterKey>) -> Self {
         Self {
             attesters: attesters.into(),
-            memory: Mutex::new(Memory::default()),
+            memory: Arc::default(),
+        }
+    }
+
+    /// A checker whose trusted attester set is `attesters` and that shares this one's replay
+    /// and sequence memory, so a configuration change never makes an older pointer or
+    /// attestation acceptable again. What either accepts raises the memory of both.
+    pub fn with_attesters(&self, attesters: Vec<AttesterKey>) -> Self {
+        Self {
+            attesters: attesters.into(),
+            memory: Arc::clone(&self.memory),
         }
     }
 
@@ -450,6 +461,22 @@ mod tests {
         assert_eq!(accept(&seq6), Err(Refused::Replay));
         assert!(accept(&seq8).is_ok());
         assert_eq!(accept(&seq7), Err(Refused::Replay));
+    }
+
+    #[test]
+    fn a_checker_with_new_attesters_keeps_the_replay_memory() {
+        let (seq6, seq7) = (set(crate::record::tests::KEY_DEMO_SEQ6), set(KEY_DEMO));
+        let checker = Checker::default();
+        assert!(checker
+            .accept(&seq7.name, &seq7, &VectorRules, NOW, &untrusted())
+            .is_ok());
+        let rebuilt = checker.with_attesters(vec![unhex(RESOLVER_KEY)]);
+        assert_eq!(rebuilt.attesters(), &[unhex(RESOLVER_KEY)]);
+        assert_eq!(rebuilt.sequence(&seq7.name), Some(7));
+        assert_eq!(
+            rebuilt.accept(&seq6.name, &seq6, &VectorRules, NOW, &untrusted()),
+            Err(Refused::Replay)
+        );
     }
 
     #[test]

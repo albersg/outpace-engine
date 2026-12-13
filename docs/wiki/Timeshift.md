@@ -43,6 +43,11 @@ outpace serve
 With Docker Compose, these must go in `compose.override.yml`, not just `.env`; see
 [Deployment](Deployment#passing-other-settings).
 
+(edge) The shared budget (`stream.hls.history.total_bytes`) can also be changed with
+`PATCH /properties` while the daemon runs. It applies to the next segment any source keeps:
+lowering it drops nothing at once, and each source sheds its own oldest history as new segments
+arrive. See [What takes effect at once](Properties#what-takes-effect-at-once).
+
 ## Sizing memory
 
 History stops growing at whichever limit is reached first:

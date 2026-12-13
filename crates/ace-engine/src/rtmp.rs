@@ -323,7 +323,7 @@ mod tests {
             registry: crate::broadcast::BroadcastRegistry::new(),
             seed_registry: ace_swarm::listen::SeedRegistry::new(),
             trackers: vec![],
-            store_bytes: 4 << 20,
+            store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
             inbound_peer_port: tokio::sync::watch::channel(None).1,
         }
     }

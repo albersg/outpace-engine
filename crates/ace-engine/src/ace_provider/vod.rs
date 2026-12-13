@@ -113,21 +113,26 @@ pub(super) struct AceVodContent {
 
 /// Selected-file disk preflight state: one bit per raw `info.files` index whose check passed,
 /// so each file is checked at most once per resolved handle (as a single-file VOD is checked
-/// once per resolution). Bounded by the decoder's file-count limit.
+/// once per resolution). A file not checked yet uses the reserve in force when it starts, however
+/// long ago the handle was resolved. Bounded by the decoder's file-count limit.
 pub(super) struct FilePreflight {
     passed: Box<[std::sync::atomic::AtomicU64]>,
     cache_dir: std::path::PathBuf,
-    reserve: u64,
+    store_policy: Arc<crate::store_policy::StorePolicy>,
 }
 
 impl FilePreflight {
-    pub(super) fn new(files: usize, cache_dir: std::path::PathBuf, reserve: u64) -> Self {
+    pub(super) fn new(
+        files: usize,
+        cache_dir: std::path::PathBuf,
+        store_policy: Arc<crate::store_policy::StorePolicy>,
+    ) -> Self {
         Self {
             passed: (0..files.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             cache_dir,
-            reserve,
+            store_policy,
         }
     }
 
@@ -301,7 +306,7 @@ impl VodContent for AceVodContent {
             held,
             self.info.chunk_length,
             available,
-            preflight.reserve,
+            preflight.store_policy.vod_disk_reserve(),
         )
         .map_err(|no_space| {
             crate::alog!(

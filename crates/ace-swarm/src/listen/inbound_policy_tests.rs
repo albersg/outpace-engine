@@ -280,7 +280,7 @@ async fn zero_and_large_n_preserve_global_limit_and_nonblocking_accept() {
         )
         .is_none());
     drop(futures);
-    assert_eq!(admission.global.available_permits(), 20);
+    assert_eq!(admission.available_permits(), 20);
 
     let above_global = policy(0, 99, 8);
     let (server, _client) = tokio::io::duplex(128);
@@ -306,7 +306,7 @@ async fn zero_and_large_n_preserve_global_limit_and_nonblocking_accept() {
         )
         .is_none());
     drop(retained);
-    assert_eq!(above_global.global.available_permits(), 1);
+    assert_eq!(above_global.available_permits(), 1);
 }
 
 async fn connect_handler(
@@ -396,7 +396,7 @@ async fn broadcast_idle_inbound_releases_slot_for_viewer() {
         connect_handler(&admission, registry.clone(), key, 1024).await;
     expect_closed_without_reply(&mut rejected).await;
     assert!(rejected_task.await.unwrap().is_err());
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
 
     timeout(Duration::from_secs(151), task)
         .await
@@ -407,7 +407,7 @@ async fn broadcast_idle_inbound_releases_slot_for_viewer() {
         idle.read_message().await,
         Err(ace_peer::PeerError::Closed)
     ));
-    assert_eq!(admission.global.available_permits(), 2);
+    assert_eq!(admission.available_permits(), 2);
 
     let (mut viewer, viewer_task) = connect_broadcast_peer(&admission, registry, key).await;
     viewer.send(&PeerMessage::Interested).await.unwrap();
@@ -455,7 +455,7 @@ async fn broadcast_idle_inbound_refreshes_on_control_and_media_requests() {
     ));
 
     assert!(timeout(Duration::from_secs(120), &mut task).await.is_err());
-    assert_eq!(admission.global.available_permits(), 0);
+    assert_eq!(admission.available_permits(), 0);
     store.lock().await.put_chunk(6, 0, b"next");
     assert_eq!(
         peer.read_message().await.unwrap(),
@@ -466,7 +466,7 @@ async fn broadcast_idle_inbound_refreshes_on_control_and_media_requests() {
         .expect("outbound advertisements do not extend the idle window")
         .unwrap()
         .unwrap();
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -497,7 +497,7 @@ async fn broadcast_idle_inbound_waits_for_active_request() {
         .expect("the idle window starts after the reply")
         .unwrap()
         .unwrap();
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
 }
 
 #[tokio::test]
@@ -529,12 +529,12 @@ async fn handler_rejects_without_reply_and_shares_media_metadata_capacity() {
         connect_handler(&admission, registry.clone(), metadata_key, 128).await;
     expect_closed_without_reply(&mut metadata_client).await;
     assert!(metadata_task.await.unwrap().is_err());
-    assert_eq!(admission.global.available_permits(), 3);
+    assert_eq!(admission.available_permits(), 3);
 
     drop(message_client);
     media_task.abort();
     let _ = media_task.await;
-    assert_eq!(admission.global.available_permits(), 4);
+    assert_eq!(admission.available_permits(), 4);
 
     let unknown_key = [43; 20];
     let unknown_registry = SeedRegistry::new();
@@ -542,7 +542,7 @@ async fn handler_rejects_without_reply_and_shares_media_metadata_capacity() {
         connect_handler(&admission, unknown_registry, unknown_key, 128).await;
     expect_closed_without_reply(&mut unknown_client).await;
     assert!(unknown_task.await.unwrap().is_err());
-    assert_eq!(admission.global.available_permits(), 4);
+    assert_eq!(admission.available_permits(), 4);
 
     let conflicted_registry = SeedRegistry::new();
     let old_media = [44; 20];
@@ -569,7 +569,7 @@ async fn handler_rejects_without_reply_and_shares_media_metadata_capacity() {
         connect_handler(&admission, conflicted_registry.clone(), shared_alias, 128).await;
     expect_closed_without_reply(&mut inconsistent_client).await;
     assert!(inconsistent_task.await.unwrap().is_err());
-    assert_eq!(admission.global.available_permits(), 4);
+    assert_eq!(admission.available_permits(), 4);
     assert!(!admission
         .accounting
         .lock()
@@ -660,7 +660,7 @@ async fn handler_removal_is_coherent_and_uses_required_coordinator() {
     drop(peer);
     task.abort();
     let _ = task.await;
-    assert_eq!(admission.global.available_permits(), 4);
+    assert_eq!(admission.available_permits(), 4);
 }
 
 #[tokio::test]
@@ -684,14 +684,14 @@ async fn handler_releases_canonical_and_global_permits_after_eof_and_cancellatio
         .unwrap();
     assert!(handler_result.is_err(), "serving EOF exits the handler");
     assert!(admission.accounting.lock().unwrap().counts.is_empty());
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
 
     let (mut client, task) = connect_handler(&admission, registry.clone(), key, 128).await;
     expect_handshake_reply(&mut client).await;
     task.abort();
     let _ = task.await;
     assert!(admission.accounting.lock().unwrap().counts.is_empty());
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
     let replacement = registry.admit_inbound(&key, &admission).unwrap();
     drop(replacement);
 }
@@ -728,7 +728,7 @@ async fn pre_admission_handshake_failure_leaves_no_canonical_reservation() {
     );
     assert!(task.await.unwrap().is_err());
     assert!(admission.accounting.lock().unwrap().counts.is_empty());
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
 }
 
 struct FailHandshakeReply<S>(S);
@@ -842,7 +842,7 @@ async fn handshake_peer_id_read_failure_after_predicate_releases_permits() {
     client.write_all(&peer_handshake(key)).await.unwrap();
     assert!(task.await.unwrap().is_err());
     assert!(admission.accounting.lock().unwrap().counts.is_empty());
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
     let replacement = registry.admit_inbound(&key, &admission).unwrap();
     drop(replacement);
 }
@@ -870,7 +870,7 @@ async fn handshake_reply_failure_after_predicate_releases_both_permits() {
     client.write_all(&peer_handshake(key)).await.unwrap();
     assert!(task.await.unwrap().is_err());
     assert!(admission.accounting.lock().unwrap().counts.is_empty());
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
     let replacement = registry.admit_inbound(&key, &admission).unwrap();
     drop(replacement);
 }
@@ -995,11 +995,11 @@ async fn handler_backpressure_retains_permits_until_cancelled() {
         .await
         .expect("actual prepared piece reply must reach a blocked duplex write");
     assert!(registry.admit_inbound(&key, &admission).is_none());
-    assert_eq!(admission.global.available_permits(), 0);
+    assert_eq!(admission.available_permits(), 0);
 
     task.abort();
     let _ = task.await;
-    assert_eq!(admission.global.available_permits(), 1);
+    assert_eq!(admission.available_permits(), 1);
     assert!(admission.accounting.lock().unwrap().counts.is_empty());
     let replacement = registry.admit_inbound(&key, &admission).unwrap();
     drop(replacement);
@@ -1080,4 +1080,145 @@ async fn compatibility_policy_uses_zero_stream_limit_and_global_acquisition() {
     drop(peer);
     task.abort();
     let _ = task.await;
+}
+
+fn accept_one(
+    admission: &InboundAdmission,
+) -> Option<impl std::future::Future<Output = ace_peer::Result<()>> + Send + 'static> {
+    let (server, _client) = tokio::io::duplex(128);
+    admission.accept(
+        server,
+        SeedRegistry::new(),
+        [1; 20],
+        [0; 8],
+        identity(),
+        [127, 0, 0, 1],
+    )
+}
+
+#[test]
+fn registry_admission_follows_a_live_global_cap() {
+    let registry = SeedRegistry::new();
+    let admission = registry.admission(InboundPolicy {
+        max_inbound: 1,
+        max_per_stream: 0,
+        max_unchoked: 1,
+    });
+    assert_eq!(registry.inbound_policy().max_inbound, 1);
+    let first = accept_one(&admission).expect("one slot");
+    assert!(accept_one(&admission).is_none());
+
+    // Raising the cap admits the next connection at once.
+    registry.set_inbound_policy(InboundPolicy {
+        max_inbound: 3,
+        max_per_stream: 0,
+        max_unchoked: 1,
+    });
+    let second = accept_one(&admission).expect("raised cap");
+    let third = accept_one(&admission).expect("raised cap");
+    assert!(accept_one(&admission).is_none());
+
+    // Lowering it keeps every accepted connection and refuses new ones until below the cap.
+    registry.set_inbound_policy(InboundPolicy {
+        max_inbound: 1,
+        max_per_stream: 0,
+        max_unchoked: 1,
+    });
+    assert_eq!(admission.available_permits(), 0);
+    drop(first);
+    assert!(accept_one(&admission).is_none());
+    drop(second);
+    assert!(accept_one(&admission).is_none());
+    drop(third);
+    assert!(accept_one(&admission).is_some());
+}
+
+#[test]
+fn registry_admission_follows_a_live_per_stream_cap() {
+    let registry = SeedRegistry::new();
+    let key = [1; 20];
+    registry.register(key, store());
+    let admission = registry.admission(InboundPolicy {
+        max_inbound: 8,
+        max_per_stream: 1,
+        max_unchoked: 1,
+    });
+    let first = registry.admit_inbound(&key, &admission).expect("one slot");
+    assert!(registry.admit_inbound(&key, &admission).is_none());
+    registry.set_inbound_policy(InboundPolicy {
+        max_inbound: 8,
+        max_per_stream: 2,
+        max_unchoked: 1,
+    });
+    let second = registry.admit_inbound(&key, &admission).expect("raised");
+    assert!(registry.admit_inbound(&key, &admission).is_none());
+    // Zero disables the per-stream cap.
+    registry.set_inbound_policy(InboundPolicy {
+        max_inbound: 8,
+        max_per_stream: 0,
+        max_unchoked: 1,
+    });
+    let third = registry.admit_inbound(&key, &admission).expect("uncapped");
+    drop((first, second, third));
+}
+
+#[test]
+fn rechoke_applies_a_live_unchoke_count() {
+    let registry = SeedRegistry::new();
+    let key = [1; 20];
+    registry.register(key, store());
+    let admission = registry.admission(InboundPolicy {
+        max_inbound: 8,
+        max_per_stream: 0,
+        max_unchoked: 1,
+    });
+    let seeds: Vec<_> = (0..4)
+        .map(|_| registry.admit_inbound(&key, &admission).unwrap())
+        .collect();
+    let coordinator = seeds[0].coordinator.clone();
+    let peers: Vec<_> = (0..4)
+        .map(|_| {
+            let (id, rx) = coordinator.join();
+            coordinator.set_interested(id, true);
+            rx
+        })
+        .collect();
+    let unchoked = |peers: &[tokio::sync::watch::Receiver<bool>]| {
+        peers.iter().filter(|rx| *rx.borrow()).count()
+    };
+    // One stable slot plus the optimistic one.
+    assert_eq!(unchoked(&peers), 2);
+    registry.set_inbound_policy(InboundPolicy {
+        max_inbound: 8,
+        max_per_stream: 0,
+        max_unchoked: 3,
+    });
+    // Nothing changes until the next recompute; the periodic rechoke applies it.
+    assert_eq!(unchoked(&peers), 2);
+    registry.rechoke_all();
+    assert_eq!(unchoked(&peers), 4);
+    registry.set_inbound_policy(InboundPolicy {
+        max_inbound: 8,
+        max_per_stream: 0,
+        max_unchoked: 0,
+    });
+    registry.rechoke_all();
+    assert_eq!(unchoked(&peers), 1);
+
+    // The last producer stops while the peers stay connected: they still follow the policy.
+    registry.remove(&key);
+    registry.set_inbound_policy(InboundPolicy {
+        max_inbound: 8,
+        max_per_stream: 0,
+        max_unchoked: 3,
+    });
+    registry.rechoke_all();
+    assert_eq!(unchoked(&peers), 4);
+
+    // Once its sessions end, the coordinator is no longer tracked.
+    drop(peers);
+    drop(seeds);
+    drop(coordinator);
+    registry.rechoke_all();
+    assert!(registry.coordinators.lock().unwrap().is_empty());
 }

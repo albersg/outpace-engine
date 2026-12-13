@@ -61,6 +61,10 @@ pub struct EngineRuntime {
     srt_config: Option<crate::srt::config::PreparedConfig>,
     /// The resolver relay (#614), when `OUTPACE_RESOLVER_BIND` is set.
     relay: Option<Arc<crate::relay::Relay>>,
+    /// The playback provider's resolvers and descriptor fallback store, which
+    /// `PATCH /properties` replaces and resizes. `None` without the `ace` network.
+    playback_resolvers: Option<crate::resolvers::SharedResolvers>,
+    descriptor_fallback: Option<crate::ace_provider::descriptor_fallback::DescriptorFallback>,
 
     background: RuntimeTasks,
 }
@@ -154,6 +158,7 @@ pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
     crate::private_network::validate_private_config(&config, &bootstrap_peers_from_env())?;
     crate::outbound_proxy::validate_proxy_config(&config)?;
     crate::broadcast_options::validate_broadcast_options(&config.broadcast_options)?;
+    crate::broadcast::validate_key_labels(&config)?;
     if config.session_buffer == 0 {
         return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
     }
@@ -172,13 +177,10 @@ pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
 /// resolvers, relay, identity, private mode, catalog hosts) read their own variables.
 fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     // Read later, outside this function, by readers that cannot fail: checked here so a
-    // non-UTF-8 value stops startup instead of reading as unset. The process environment
-    // does not change after startup.
+    // non-UTF-8 value stops startup instead of reading as unset.
     for prop in [
         &props::DISCOVERY_TRACKERS,
         &props::DISCOVERY_BOOTSTRAP_PEERS,
-        &props::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL,
-        &props::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL,
     ] {
         strict_env(prop.env)?;
     }
@@ -187,6 +189,15 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         allow_non_global_broadcast_source: parse_non_global_source_opt_in(
             strict_env(props::BROADCAST_SOURCES_ALLOW_NON_GLOBAL.env)?.as_deref(),
         ),
+        // Exact `1` switches, like the broadcast-source opt-in.
+        tracker_allow_non_global: strict_env(props::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL.env)?
+            .as_deref()
+            == Some("1"),
+        transport_allow_non_global: strict_env(props::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL.env)?
+            .as_deref()
+            == Some("1"),
+        // Set with any value, even empty, means on; `0` does not turn it off.
+        seed_debug: config_env::var_os(props::DIAGNOSTICS_SEED_DEBUG.env).is_some(),
         ..defaults
     };
     config.srt = crate::srt::config::SrtConfig::from_lookup(config_env::var_os)?;
@@ -497,14 +508,22 @@ fn apply_inbound_per_stream_env(
     Ok(())
 }
 
-/// Construct the actual listener domain once, including canonical admission capacity.
-fn inbound_admission_from_config(config: &Config) -> ace_swarm::listen::InboundAdmission {
+/// The inbound limits of `config`.
+pub(crate) fn inbound_policy_from_config(config: &Config) -> ace_swarm::listen::InboundPolicy {
     ace_swarm::listen::InboundPolicy {
         max_inbound: config.max_inbound_peers,
         max_per_stream: config.max_inbound_per_stream,
         max_unchoked: config.max_unchoked,
     }
-    .admission()
+}
+
+/// Construct the actual listener domain once, including canonical admission capacity. Its
+/// limits are the registry's, which `PATCH /properties` changes in place.
+fn inbound_admission_from_config(
+    registry: &ace_swarm::listen::SeedRegistry,
+    config: &Config,
+) -> ace_swarm::listen::InboundAdmission {
+    registry.admission(inbound_policy_from_config(config))
 }
 
 fn validate_descriptor_fallback_entries(entries: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -976,6 +995,53 @@ fn ace_provider_with_resolvers(
         .with_session_policy(policy)
 }
 
+/// Install the process-wide discovery and diagnostics settings `config` changes from the
+/// library defaults, before any lookup: the catalog hosts (never in private mode, which
+/// contacts no catalog), the tracker and transport-fetch opt-ins and detailed seeding logs. A
+/// setting left at its default is not written, so a fresh process starts from the library
+/// defaults and an embedder's own setting is kept. Each field of `config` then holds what the
+/// process uses, inherited settings included, so the property store reports them and moves
+/// from them. `PATCH /properties` replaces them later through [`publish_process_policy`].
+pub(crate) fn install_process_policy(config: &mut Config) {
+    if !config.peer_policy.is_private() {
+        if !config.catalog_hosts.is_built_in() {
+            ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+        }
+        config.catalog_hosts = ace_swarm::catalog_hosts::current();
+    }
+    if config.tracker_allow_non_global {
+        ace_swarm::discover::set_tracker_allow_non_global(true);
+    }
+    config.tracker_allow_non_global =
+        ace_swarm::discover::TrackerPolicy::current().allow_non_global;
+    if config.transport_allow_non_global {
+        ace_swarm::resolve::set_transport_allow_non_global(true);
+    }
+    config.transport_allow_non_global = ace_swarm::resolve::allow_non_global_transport();
+    if config.seed_debug {
+        ace_swarm::seed::set_seed_debug(true);
+    }
+    config.seed_debug = ace_swarm::seed::seed_debug();
+}
+
+/// Move the process-wide settings of [`install_process_policy`] from `previous` to `config`,
+/// writing only those that changed: every later announce, transport fetch and catalog lookup,
+/// and every seeding session that starts afterwards, uses them.
+pub(crate) fn publish_process_policy(previous: &Config, config: &Config) {
+    if previous.catalog_hosts != config.catalog_hosts && !config.peer_policy.is_private() {
+        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+    }
+    if previous.tracker_allow_non_global != config.tracker_allow_non_global {
+        ace_swarm::discover::set_tracker_allow_non_global(config.tracker_allow_non_global);
+    }
+    if previous.transport_allow_non_global != config.transport_allow_non_global {
+        ace_swarm::resolve::set_transport_allow_non_global(config.transport_allow_non_global);
+    }
+    if previous.seed_debug != config.seed_debug {
+        ace_swarm::seed::set_seed_debug(config.seed_debug);
+    }
+}
+
 /// The checks [`build_runtime`] runs on a [`Config`] that read a property `PATCH /properties`
 /// applies to the running engine, against the rest of that `Config`. The property store runs
 /// them on the configuration it would publish, so a change the running `Config` (an
@@ -994,6 +1060,7 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
     config.hls.validate()?;
     config.hls_history.validate()?;
     config.normalization_config().validate()?;
+    crate::broadcast::validate_key_labels(config)?;
     Ok(())
 }
 
@@ -1034,9 +1101,7 @@ pub async fn build_runtime(
     crate::engine_identity::apply(&config)?;
     // Before any provider, listener or announcer opens a socket.
     ace_swarm::proxy::install(&config.proxy);
-    if !config.peer_policy.is_private() {
-        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
-    }
+    install_process_policy(&mut config);
 
     // Fail fast on a misconfigured disk cache, and start from a clean slate: wipe the cache root
     // so per-infohash dirs orphaned by a hard crash (no `Drop` ran) don't survive a restart. The
@@ -1063,6 +1128,7 @@ pub async fn build_runtime(
 
     // Register enabled providers. Only "ace" exists today; the registry is the path for more.
     let seed_registry = ace_swarm::listen::SeedRegistry::new();
+    seed_registry.set_inbound_policy(inbound_policy_from_config(&config));
     if config.adopt_inbound {
         if config.enable_inbound {
             seed_registry.enable_inbound_adoption();
@@ -1107,7 +1173,12 @@ pub async fn build_runtime(
     let (session_policy_tx, session_policy) = tokio::sync::watch::channel(Arc::new(
         crate::session_policy::SessionPolicy::from_config(&config, normalizer),
     ));
+    // Seed store bounds, the VOD reserve and the reaper TTL: shared by the provider, the
+    // broadcasts and the reaper, and updated in place by `PATCH /properties`.
+    let store_policy = crate::store_policy::StorePolicy::from_config(&config);
     let mut key_lookup = None;
+    let mut playback_resolvers = None;
+    let mut descriptor_fallback = None;
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
             .with_peer_policy(config.peer_policy.clone())
@@ -1118,10 +1189,8 @@ pub async fn build_runtime(
             .with_bootstrap_peers(bootstrap_peers)
             .with_seed_registry(seed_registry.clone())
             .with_broadcast_registry(broadcast_registry.clone())
-            .with_seed_store_bytes(config.seed_store_bytes)
-            .with_seed_store_retention(std::time::Duration::from_secs(config.seed_retention_secs))
-            .with_cache(config.cache_type, config.cache_dir.clone())
-            .with_vod_disk_reserve(config.vod_disk_reserve_bytes);
+            .with_store_policy(store_policy.clone())
+            .with_cache(config.cache_type, config.cache_dir.clone());
         let provider = ace_provider_with_resolvers(
             provider,
             &config,
@@ -1132,6 +1201,8 @@ pub async fn build_runtime(
         .with_inbound_announce_port_receiver(announce_port_rx.clone())
         .with_reachability(reachability.clone());
         let provider = Arc::new(provider);
+        playback_resolvers = Some(provider.shared_resolvers());
+        descriptor_fallback = Some(provider.descriptor_fallback_store());
         key_lookup = Some(crate::ace_provider::relay_key_lookup(Arc::clone(&provider)));
         registry.register(provider);
     }
@@ -1167,7 +1238,7 @@ pub async fn build_runtime(
         // Process trackers select fresh identities only. Resumed announcements use the
         // validated transport's own list, including an empty list.
         trackers: process_trackers,
-        store_bytes: config.seed_store_bytes,
+        store: store_policy.clone(),
         inbound_peer_port: announce_port_rx,
     };
 
@@ -1195,7 +1266,7 @@ pub async fn build_runtime(
         .registry
         .reload_persisted(
             &broadcasts.seed_registry,
-            broadcasts.store_bytes,
+            broadcasts.store_bytes(),
             &source_configs.keys().cloned().collect(),
         )
         .await
@@ -1217,21 +1288,11 @@ pub async fn build_runtime(
 
     // Start maintenance only once fallible construction has succeeded.
     let mut background = RuntimeTasks::default();
-    if config.seed_ttl_secs > 0 {
-        let seed_registry_reap = seed_registry.clone();
-        let ttl = std::time::Duration::from_secs(config.seed_ttl_secs);
-        background.spawn(async move {
-            // Sweep at a fraction of the TTL so an idle entry is reclaimed within ~1.25x the TTL.
-            let interval = (ttl / 4).max(std::time::Duration::from_secs(5));
-            loop {
-                tokio::time::sleep(interval).await;
-                let n = seed_registry_reap.reap(ttl);
-                if n > 0 {
-                    crate::alog!("[seed] reaped {n} idle leech registry entr(y/ies)");
-                }
-            }
-        });
-    }
+    // Runs even with a zero TTL (parked on the watch), so `store.seed.ttl_secs` can start it.
+    background.spawn(crate::store_policy::run_seed_reaper(
+        seed_registry.clone(),
+        store_policy.seed_ttl(),
+    ));
     if config.enable_inbound {
         let rechoke_registry = seed_registry.clone();
         background.spawn(async move {
@@ -1259,6 +1320,8 @@ pub async fn build_runtime(
 
         srt_config,
         relay,
+        playback_resolvers,
+        descriptor_fallback,
 
         background,
     })
@@ -1402,6 +1465,8 @@ async fn serve_http_inner(
 
         srt_config,
         relay,
+        playback_resolvers,
+        descriptor_fallback,
 
         background: _,
     } = runtime;
@@ -1466,6 +1531,12 @@ async fn serve_http_inner(
             hls_as_ts: Some(hls_as_ts.clone()),
             ace_sessions: Some(ace_sessions.clone()),
             session: Some(session_policy_tx),
+            seeds: Some(seed_registry.clone()),
+            store: Some(broadcasts.store.clone()),
+            broadcasts: Some(broadcasts.registry.clone()),
+            resolvers: playback_resolvers,
+            descriptor_fallback,
+            process: true,
         },
     );
     let state = AppState {
@@ -1502,7 +1573,7 @@ async fn serve_http_inner(
         );
         let listener_peer_id = ace_wire::handshake::random_peer_id();
         let inbound_registry = seed_registry.clone();
-        let inbound_admission = inbound_admission_from_config(&config);
+        let inbound_admission = inbound_admission_from_config(&seed_registry, &config);
         let listener_identity = identity.clone();
         let listener_reachability = reachability.clone();
         let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));
