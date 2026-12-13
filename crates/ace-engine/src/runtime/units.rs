@@ -463,7 +463,9 @@ impl Running {
             })?;
         // Publishers connected to the old listener are tasks of their own and keep publishing.
         if let Some(mut old) = self.rtmp.replace(listener) {
-            old.stop(self.shared.broadcasts.registry.cleanup_deadline())
+            // Not the registry's `cleanup_deadline`: asking for that one starts the engine's own
+            // shutdown grace, which would have run out by the time the engine stops.
+            old.stop(tokio::time::Instant::now() + crate::broadcast::CLEANUP_GRACE)
                 .await;
         }
         crate::alog!("[rtmp] ingest listening on rtmp://{bind}/live/<name>");

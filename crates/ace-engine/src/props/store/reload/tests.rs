@@ -681,3 +681,40 @@ async fn the_route_is_guarded_and_its_body_is_checked() {
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     assert!(fx.units.names().is_empty());
 }
+
+#[tokio::test]
+async fn a_stopped_unit_is_started_again_with_its_old_settings() {
+    let fx = fixture("[relay]\nbind = \"127.0.0.1:7001\"\n");
+    let failure = |code, kept| json!([{"unit": "relay", "code": code, "kept": kept}]);
+    fx.units.fail(
+        "relay",
+        Some(UnitFailure {
+            code: "start_failed",
+            kept: "none",
+        }),
+    );
+    fx.patch(json!({"set": {"relay.bind": "127.0.0.1:7002"}}))
+        .await;
+    let (_, body) = fx.reload(None).await;
+    assert_eq!(body["failed"], failure("start_failed", "none"));
+
+    // Nothing is pending once the old address is back, but nothing listens on it either. The
+    // unit's own "previous" would name a listener that is gone.
+    fx.patch(json!({"unset": ["relay.bind"]})).await;
+    assert_eq!(fx.get("/properties").await["pending"], none_pending());
+    fx.units
+        .fail("relay", Some(UnitFailure::kept("bind_failed")));
+    let (_, body) = fx.reload(None).await;
+    assert_eq!(body["failed"], failure("bind_failed", "none"));
+
+    fx.units.fail("relay", None);
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reloaded"], json!(["relay"]));
+    let bind = fx.units.last().relay.as_ref().unwrap().bind;
+    assert_eq!(bind, "127.0.0.1:7001".parse().unwrap());
+
+    // It runs again, so a reload leaves it alone.
+    let (_, body) = fx.reload(None).await;
+    assert_eq!(body["reloaded"], json!([]));
+}

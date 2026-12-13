@@ -35,6 +35,12 @@ fn outpace(dir: &Path, arguments: &[&str]) -> Command {
         .env("OUTPACE_CONFIG", dir.join("outpace.toml"))
         .env("OUTPACE_DATA_DIR", dir.join("data"))
         .stdin(Stdio::null());
+    // Where a build with the `srt` feature finds its libsrt.
+    for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
 }
 

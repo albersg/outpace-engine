@@ -522,6 +522,8 @@ pub struct PropertyStore {
     reloading: watch::Sender<bool>,
     /// The running listener units, attached when serving starts.
     units: std::sync::OnceLock<std::sync::Weak<dyn reload::Units>>,
+    /// The units a failed reload left without a listener. Every reload tries them again.
+    stopped: std::sync::Mutex<BTreeSet<&'static str>>,
 }
 
 /// One committed revision.
@@ -711,6 +713,7 @@ impl PropertyStore {
             file_io,
             reloading: watch::channel(false).0,
             units: std::sync::OnceLock::new(),
+            stopped: std::sync::Mutex::default(),
         })
     }
 

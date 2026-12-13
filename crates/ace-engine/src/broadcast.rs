@@ -2097,6 +2097,12 @@ impl BroadcastRegistry {
             .get_or_insert_with(|| tokio::time::Instant::now() + CLEANUP_GRACE)
     }
 
+    /// Whether [`Self::cleanup_deadline`] started the one shutdown grace of this registry.
+    #[cfg(test)]
+    pub(crate) fn grace_started(&self) -> bool {
+        self.shutdown_deadline.lock().unwrap().is_some()
+    }
+
     pub fn close_admissions(&self) {
         self.cleanup_deadline();
         let map = self.by_name.lock().unwrap();

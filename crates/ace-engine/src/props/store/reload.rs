@@ -207,7 +207,10 @@ impl PropertyStore {
                 let name = unit_name(unit);
                 let current = self.state();
                 let pending = pending_of(&current, unit);
-                if pending.is_empty() || tried.contains(name) {
+                // A stopped unit is started again even when its old settings were put back and
+                // nothing of it is pending.
+                let stopped = self.stopped_units().contains(name);
+                if (pending.is_empty() && !stopped) || tried.contains(name) {
                     continue;
                 }
                 let next = {
@@ -217,14 +220,23 @@ impl PropertyStore {
                         .map_err(|_| ReloadError::Internal)?
                 };
                 let Some((effective_raw, effective)) = next else {
-                    if !current.blocked.contains_key(PROPS[pending[0]].path) {
+                    let held = pending
+                        .first()
+                        .is_some_and(|&index| current.blocked.contains_key(PROPS[index].path));
+                    if !held {
                         // Not held when it was set, so what it names changed since: a file that
                         // is gone, say. Tell the caller instead of leaving it pending in silence.
                         crate::alog!(
                             "[props] reload of {name}: the configuration it would run with no longer passes the startup checks; see outpace config check"
                         );
                         tried.insert(name);
-                        failed.push((name, UnitFailure::kept("invalid_config")));
+                        failed.push((
+                            name,
+                            UnitFailure {
+                                code: "invalid_config",
+                                kept: if stopped { "none" } else { "previous" },
+                            },
+                        ));
                     }
                     continue;
                 };
@@ -232,11 +244,20 @@ impl PropertyStore {
                 let effective = Arc::new(effective);
                 match self.reload_unit(unit, effective.clone()).await {
                     Ok(()) => {
+                        self.stopped_units().remove(name);
                         self.commit_unit(&current, &pending, effective_raw, effective)
                             .await?;
                         reloaded.push(name);
                     }
-                    Err(failure) => failed.push((name, failure)),
+                    Err(mut failure) => {
+                        if stopped {
+                            // What "previous" names was already gone.
+                            failure.kept = "none";
+                        } else if failure.kept == "none" {
+                            self.stopped_units().insert(name);
+                        }
+                        failed.push((name, failure));
+                    }
                 }
             }
             if tried.len() == before {
@@ -256,6 +277,12 @@ impl PropertyStore {
         };
         log_outcome(&outcome, reread_file);
         Ok(outcome)
+    }
+
+    fn stopped_units(&self) -> std::sync::MutexGuard<'_, BTreeSet<&'static str>> {
+        self.stopped
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     async fn reload_unit(&self, unit: Unit, config: Arc<Config>) -> Result<(), UnitFailure> {

@@ -16,6 +16,7 @@ const LIMIT: Duration = Duration::from_secs(10);
 
 struct Engine {
     http: SocketAddr,
+    broadcasts: BroadcastState,
     /// What the provider and the broadcasts announce.
     announced: watch::Receiver<Option<u16>>,
     reachability: watch::Receiver<Option<Arc<ReachabilityMonitor>>>,
@@ -76,6 +77,7 @@ impl Engine {
         };
         adjust(&mut config, &dir);
         let runtime = build_runtime(config, vec![]).await.unwrap();
+        let broadcasts = runtime.broadcasts.clone();
         let announced = runtime.announce_port_tx.subscribe();
         let reachability = runtime.reachability_tx.subscribe();
         let (stop, stopped) = oneshot::channel();
@@ -89,6 +91,7 @@ impl Engine {
         until(|| recorded_address(&dir).is_some()).await;
         Self {
             http: recorded_address(&dir).unwrap(),
+            broadcasts,
             announced,
             reachability,
             stop,
@@ -362,6 +365,8 @@ async fn rtmp_moves_while_publishers_stay_connected() {
             assert!(refused(first).await && !refused(second).await);
             let listen = engine.engine().await["config"]["listen"]["rtmp"].clone();
             assert_eq!(listen, second.to_string());
+            // Stopping the old listener must not use up the grace the engine stops with.
+            assert!(!engine.broadcasts.registry.grace_started());
             // The reload closed the old listener, not its connection.
             let mut byte = [0];
             assert!(futures::poll!(Box::pin(publisher.read(&mut byte))).is_pending());
