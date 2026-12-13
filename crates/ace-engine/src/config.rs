@@ -457,6 +457,8 @@ config_with_root_redaction! {
     pub vod_disk_reserve_bytes: u64,
     /// Pieces behind the live edge to start at, giving an immediate playback cushion.
     pub prefetch_pieces: Option<u64>,
+    /// Leave out stretches of a live stream that its emitter sent before (#826).
+    pub skip_repeats: bool,
     /// Depth of the per-session fan-out broadcast channel (messages buffered per client).
     /// Must be >= 1.
     pub session_buffer: usize,
@@ -640,6 +642,7 @@ impl Default for Config {
             cache_dir,
             vod_disk_reserve_bytes: crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES,
             prefetch_pieces: None,
+            skip_repeats: true,
             session_buffer: 256,
             live_recovery: LiveRecoveryConfig::default(),
             startup_buffer: StartupBufferConfig::default(),

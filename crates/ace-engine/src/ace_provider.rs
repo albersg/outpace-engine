@@ -337,6 +337,7 @@ pub struct AceProvider {
     /// Age bound for live seed stores; `None` disables it (byte-only). Default `SEED_STORE_RETENTION`.
     seed_store_retention: Option<Duration>,
     prefetch_pieces: Option<u64>,
+    skip_repeats: bool,
     startup_buffer: StartupBufferConfig,
     live_recovery: LiveRecoveryConfig,
     enable_seeding: bool,
@@ -392,6 +393,7 @@ impl AceProvider {
             seed_store_bytes: SEED_STORE_BYTES,
             seed_store_retention: Some(SEED_STORE_RETENTION),
             prefetch_pieces: None,
+            skip_repeats: true,
             startup_buffer: StartupBufferConfig::default(),
             live_recovery: LiveRecoveryConfig::default(),
             enable_seeding: true,
@@ -654,6 +656,12 @@ impl AceProvider {
     /// Set an exact operator prefetch depth, or preserve `None` for derived policy selection.
     pub fn with_prefetch_pieces(mut self, pieces: Option<u64>) -> Self {
         self.prefetch_pieces = pieces;
+        self
+    }
+
+    /// Whether live sessions leave out stretches the emitter sent before (#826).
+    pub fn with_skip_repeats(mut self, skip: bool) -> Self {
+        self.skip_repeats = skip;
         self
     }
 

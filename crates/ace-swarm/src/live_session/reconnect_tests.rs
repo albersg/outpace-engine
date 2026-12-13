@@ -479,6 +479,7 @@ async fn learned_source_recovers_after_outage(disconnect: bool, pex: bool, full_
         enabled: false,
         // The fixture emits piece7 before its advertised head8.
         prefetch_pieces: 1,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig {
             request_timeout_ms: 100,
             request_check_interval_ms: 10,
@@ -961,6 +962,7 @@ fn cancellation_fixture() -> (StreamInfo, SeedConfig) {
         store_factory: test_store_factory(4096, None),
         enabled: false,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
 
         warm_peers: WarmPeerCache::memory(),

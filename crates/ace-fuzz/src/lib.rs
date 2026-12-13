@@ -4,6 +4,7 @@
 
 use ace_media::audio::{AudioCodec, LayoutDecision, LiveAudioSelection};
 use ace_media::mpegts::{self, KeyframeGate, SelectedPcrClock, TsResync, TS_PACKET_LEN};
+use ace_media::repeat::RepeatFilter;
 use ace_wire::bencode::Bencode;
 use ace_wire::handshake::{Handshake, HandshakeProtocol};
 use ace_wire::message::PeerMessage;
@@ -197,6 +198,38 @@ fn gate(data: &[u8], chunk_size: usize) -> Vec<u8> {
     output
 }
 
+/// Whatever the packets say, the filter only removes whole runs of them: what it keeps is in
+/// order, accounted for, and nothing disappears unless it reports a repeat.
+fn repeats(data: &[u8], chunk_size: usize) {
+    let (mut parser, mut filter) = (TsResync::new(), RepeatFilter::new());
+    let now = std::time::Instant::now();
+    let (mut pending, mut dropped, mut skipped) = (Vec::new(), 0, false);
+    for chunk in data.chunks(chunk_size) {
+        let report = parser.push_report(chunk);
+        pending.extend_from_slice(&report.bytes);
+        let output = filter.push(report, now);
+        assert!(output.consumed <= pending.len());
+        let (mut last, mut kept) = (0, Vec::new());
+        for range in &output.selected {
+            assert!(range.start >= last && range.end <= output.consumed);
+            assert!(range.start.is_multiple_of(TS_PACKET_LEN));
+            kept.extend_from_slice(&pending[range.clone()]);
+            last = range.end;
+        }
+        assert_eq!(kept, output.bytes);
+        let mut last = 0;
+        for boundary in &output.boundaries {
+            assert!(boundary.output_offset >= last && boundary.output_offset <= kept.len());
+            assert!(boundary.output_offset.is_multiple_of(TS_PACKET_LEN));
+            last = boundary.output_offset;
+        }
+        dropped += output.consumed - kept.len();
+        skipped |= !output.skipped.is_empty() || filter.skipping();
+        assert!(dropped == 0 || skipped);
+        pending.drain(..output.consumed);
+    }
+}
+
 pub fn media_resync(data: &[u8]) {
     if data.len() > MAX_INPUT {
         return;
@@ -206,6 +239,9 @@ pub fn media_resync(data: &[u8]) {
     let chunk_size = 1 + usize::from(data.first().copied().unwrap_or(0));
     assert_eq!(whole, resync(data, chunk_size));
     assert_eq!(whole, resync(data, TS_PACKET_LEN));
+    repeats(data, MAX_INPUT);
+    repeats(data, chunk_size);
+    repeats(data, TS_PACKET_LEN);
     let mut clock = SelectedPcrClock::new();
     let mut selection = LiveAudioSelection::default();
     for packet in data.as_chunks::<TS_PACKET_LEN>().0 {

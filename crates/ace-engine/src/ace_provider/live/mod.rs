@@ -208,6 +208,7 @@ impl AceProvider {
             store_factory: self.store_factory(&info),
             enabled: self.enable_seeding,
             prefetch_pieces,
+            skip_repeats: self.skip_repeats,
             live_recovery: self.live_recovery.into(),
             warm_peers: self.warm_peers.clone(),
         };

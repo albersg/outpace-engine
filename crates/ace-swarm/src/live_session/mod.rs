@@ -147,6 +147,8 @@ pub struct LiveSeedOptions {
     pub store_factory: StoreFactory,
     pub enabled: bool,
     pub prefetch_pieces: u64,
+    /// Leave out stretches the emitter sent before (#826).
+    pub skip_repeats: bool,
     pub live_recovery: LiveRecoveryOptions,
     pub warm_peers: WarmPeerCache,
 }
@@ -739,8 +741,8 @@ pub(super) struct Continuity {
     /// Delivery cursor: every piece before it has had all of its output sent to the
     /// source channel. Lags `reasm.next_needed()` while output is still in the actor.
     delivered: Option<u64>,
-    resync_credit: Vec<(std::ops::Range<usize>, Arc<OutputCredit>)>,
-    resync_tail: usize,
+    resync_credit: continuity::CreditTrack,
+    repeat_credit: continuity::CreditTrack,
     output_ceiling: Option<u64>,
     output_clock: OutputBudgetClock,
     first_output: FirstOutput,
@@ -758,6 +760,8 @@ pub(super) struct Continuity {
     pub(super) live_recovery: LiveRecoveryConfig,
     pub(super) reasm: PieceReassembler,
     pub(super) resync: ace_media::mpegts::TsResync,
+    /// Leaves out what the emitter sends again (#826); `None` passes it on.
+    pub(super) repeats: Option<ace_media::repeat::RepeatFilter>,
     output_gate: ace_media::mpegts::KeyframeGate,
     pub(super) transport_recovery: Option<TransportRecovery>,
     discontinuity_pending: bool,

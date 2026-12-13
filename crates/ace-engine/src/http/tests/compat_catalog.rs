@@ -878,6 +878,8 @@ async fn compat_catalog_concurrent_requests_share_resolution_and_source() {
     ));
     let provider = Arc::new(
         AceProvider::new(Arc::new(Identity::generate()), 0)
+            // The peer answers every piece with the same media.
+            .with_skip_repeats(false)
             .with_bootstrap_peers(vec![addr])
             .with_live_recovery(LiveRecoveryConfig {
                 max_active_upstreams: 1,
@@ -1072,6 +1074,8 @@ async fn compat_catalog_cancelled_direct_request_keeps_json_waiter_live() {
         post_drop_release_observed.clone(),
     ));
     let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+        // The peer answers every piece with the same media.
+        .with_skip_repeats(false)
         .with_bootstrap_peers(vec![addr])
         .with_live_recovery(LiveRecoveryConfig {
             max_active_upstreams: 1,

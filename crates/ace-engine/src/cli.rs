@@ -859,6 +859,7 @@ fn play_provider_from_config(
             config.descriptor_fallback_entries,
         )
         .with_prefetch_pieces(config.prefetch_pieces)
+        .with_skip_repeats(config.skip_repeats)
         .with_startup_buffer(config.startup_buffer)
         .with_live_recovery(config.live_recovery)
 }

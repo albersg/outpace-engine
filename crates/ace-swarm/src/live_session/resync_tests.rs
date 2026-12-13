@@ -289,3 +289,141 @@ fn resync_synthetic_vector_keeps_prefix_and_resumes_without_new_psi() {
     assert_eq!(markers(&output[1].bytes), b"rs");
     assert!(output[1].discontinuity);
 }
+
+pub(in crate::live_session) mod repeats {
+    use super::*;
+
+    const FRAME: u64 = 3_600;
+
+    /// One group of pictures of `frames`: tables, then frames of four packets. The first
+    /// carries a random access indicator, the decode time and the frame number.
+    fn group(frames: std::ops::Range<u64>, marker: u8) -> Vec<u8> {
+        let mut out = [pat(PMT), pmt(PMT, VIDEO, 0x1b)].concat();
+        for n in frames.clone() {
+            for part in 0..4u8 {
+                let mut p = packet(VIDEO, marker ^ part ^ (n as u8), n == frames.start);
+                let payload = if n == frames.start { 6 } else { 4 };
+                if part == 0 {
+                    let t = n * FRAME;
+                    p[payload..payload + 14].copy_from_slice(&[
+                        0,
+                        0,
+                        1,
+                        0xe0,
+                        0,
+                        0,
+                        0x80,
+                        0x80,
+                        5,
+                        0x21 | ((t >> 29) as u8 & 0x0e),
+                        (t >> 22) as u8,
+                        (t >> 14) as u8 | 1,
+                        (t >> 7) as u8,
+                        (t << 1) as u8 | 1,
+                    ]);
+                } else {
+                    p[1] &= !0x40;
+                    if n == frames.start {
+                        p[5] = 0;
+                    }
+                }
+                p[40..48].copy_from_slice(&n.to_be_bytes());
+                out.extend(p);
+            }
+        }
+        out
+    }
+
+    pub(in crate::live_session) fn stream(groups: std::ops::Range<u64>) -> Vec<u8> {
+        groups
+            .flat_map(|g| group(g * 25..(g + 1) * 25, 0x55))
+            .collect()
+    }
+
+    fn filtering() -> Continuity {
+        let mut c = continuity();
+        c.repeats = Some(ace_media::repeat::RepeatFilter::new());
+        c
+    }
+
+    /// The stream, cut inside a packet, and the bytes the emitter sends after the cut.
+    fn repeated() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let s = stream(0..20);
+        let group = s.len() / 20;
+        let cut = group * 12 + 50 * TS_PACKET_LEN + 52;
+        (s[..cut].to_vec(), s[group * 3..].to_vec(), s)
+    }
+
+    #[test]
+    fn a_repeat_is_left_out_without_a_discontinuity() {
+        let (before, after, whole) = repeated();
+        let mut c = filtering();
+        let mut out = c.resync_output(&before);
+        out.extend(c.resync_output(&after));
+        assert!(out.iter().all(|chunk| !chunk.discontinuity));
+        assert!(output_bytes(out) == output_bytes(filtering().resync_output(&whole)));
+        assert!(!c.output_gate_armed());
+    }
+
+    #[test]
+    fn a_repeat_passes_when_the_setting_is_off() {
+        let (before, after, whole) = repeated();
+        let mut c = continuity();
+        let mut out = c.resync_output(&before);
+        out.extend(c.resync_output(&after));
+        assert!(out.iter().any(|chunk| chunk.discontinuity));
+        assert!(output_bytes(out).len() > whole.len());
+    }
+
+    #[test]
+    fn a_piece_skip_forgets_the_held_frame() {
+        let s = stream(0..20);
+        let group = s.len() / 20;
+        let mut c = filtering();
+        c.resync_output(&s[..group * 10]);
+        // The clock goes back; the first frame of the copy is held.
+        c.resync_output(&s[group * 2..group * 2 + 6 * TS_PACKET_LEN]);
+        c.arm_output_gate();
+        let out = c.resync_output(&s[group * 12..]);
+        assert!(out[0].discontinuity);
+        let first = out[0].bytes.as_chunks::<TS_PACKET_LEN>().0;
+        let video = first
+            .iter()
+            .find(|p| ts_pid(p.as_slice()) == VIDEO)
+            .unwrap();
+        assert_eq!(video[40..48], (12 * 25u64).to_be_bytes());
+    }
+
+    #[test]
+    fn credit_follows_the_bytes_that_play() {
+        let (before, after, _) = repeated();
+        let group = (stream(0..20)).len() / 20;
+        let credit = |port| {
+            Arc::new(OutputCredit {
+                producer: SocketAddrV4::new([127, 0, 0, 1].into(), port),
+                kind: CandidateKind::Discovered,
+                inbound: false,
+                credited: std::sync::atomic::AtomicBool::new(false),
+            })
+        };
+        let mut c = filtering();
+        c.resync_output_credited(&before, Some(credit(1)));
+        c.pending_credit.clear();
+        let copy = group * 5;
+        assert!(c
+            .resync_output_credited(&after[..copy], Some(credit(2)))
+            .iter()
+            .all(|out| out.bytes.len() < 4 * TS_PACKET_LEN));
+        c.pending_credit.clear();
+        let out = c.resync_output_credited(&after[copy..], Some(credit(3)));
+        assert!(!out.is_empty());
+        assert_eq!(out.len(), c.pending_credit.len());
+        let ports: Vec<_> = c
+            .pending_credit
+            .iter()
+            .flatten()
+            .map(|c| c.producer.port())
+            .collect();
+        assert!(ports.iter().all(|&port| port == 3), "{ports:?}");
+    }
+}

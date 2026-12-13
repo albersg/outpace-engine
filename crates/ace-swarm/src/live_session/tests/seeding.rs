@@ -46,6 +46,7 @@ async fn start_pool(enabled: bool) -> PoolCaller {
         store_factory: test_store_factory(4096, None),
         enabled,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: default_live_recovery(),
         warm_peers: WarmPeerCache::memory(),
     };

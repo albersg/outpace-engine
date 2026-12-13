@@ -267,6 +267,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     if let Some(v) = parse_env(&props::STREAM_PREFETCH_PIECES)? {
         config.prefetch_pieces = Some(v);
     }
+    bool_env_override(&mut config.skip_repeats, &props::STREAM_SKIP_REPEATS)?;
     env_override(
         &mut config.startup_buffer.target_ms,
         &props::STREAM_PREBUFFER_DURATION_MS,
@@ -980,6 +981,7 @@ fn ace_provider_with_resolvers(
             config.descriptor_fallback_entries,
         )
         .with_prefetch_pieces(config.prefetch_pieces)
+        .with_skip_repeats(config.skip_repeats)
         .with_startup_buffer(config.startup_buffer)
         .with_live_recovery(config.live_recovery)
 }

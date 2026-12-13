@@ -53,6 +53,7 @@ Columns:
 | `identity.acestream.user_agent` | `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` | `string` | the engine's user agent | restart | restart | secret | HTTP user agent claimed by the identity. |
 | `stream.session_buffer` | `OUTPACE_SESSION_BUFFER` | `uint (messages)` | `256` | restart | live (new sessions) |  | Depth of each session's fan-out channel. |
 | `stream.prefetch_pieces` | `OUTPACE_PREFETCH_PIECES` | `uint (pieces)` | `(unset)` | restart | live (new sessions) |  | Pieces behind the live edge to start at; unset derives it. |
+| `stream.skip_repeats` | `OUTPACE_SKIP_REPEATS` | `bool` | `true` | restart | live (new sessions) |  | Leave out live video that the emitter sends a second time. |
 | `stream.prebuffer.duration_ms` | `OUTPACE_PREBUFFER_MS` | `uint (ms)` | `30000` | restart | live (new sessions) |  | Media duration buffered before playback starts; 0 disables. |
 | `stream.prebuffer.max_bytes` | `OUTPACE_PREBUFFER_BYTES` | `uint (bytes)` | `134217728` | restart | live (new sessions) |  | Byte ceiling of the startup buffer. |
 | `stream.prebuffer.timeout_ms` | `OUTPACE_PREBUFFER_TIMEOUT_MS` | `uint (ms)` | `15000` | restart | live (new sessions) |  | Longest wait for the startup buffer to fill. |
