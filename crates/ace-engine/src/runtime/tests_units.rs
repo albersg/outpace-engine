@@ -208,8 +208,21 @@ async fn refused(address: SocketAddr) -> bool {
 
 /// A loopback address nothing listens on.
 async fn free() -> SocketAddr {
-    let probe = TcpListener::bind(ANY).await.unwrap();
+    let probe = TcpListener::bind((own_loopback(), 0)).await.unwrap();
     probe.local_addr().unwrap()
+}
+
+/// An IP of 127.0.0.0/8 no one else asks for, so that no parallel test is given the port of an
+/// address [`free`] returned before it is bound again. Only Linux answers on the whole block.
+fn own_loopback() -> std::net::IpAddr {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static NEXT: AtomicU8 = AtomicU8::new(0);
+    if !cfg!(target_os = "linux") {
+        return std::net::Ipv4Addr::LOCALHOST.into();
+    }
+    let [.., high, low] = std::process::id().to_be_bytes();
+    let host = NEXT.fetch_add(1, Ordering::Relaxed) % 250 + 2;
+    std::net::Ipv4Addr::new(127, high | 1, low, host).into()
 }
 
 #[tokio::test]
@@ -607,7 +620,7 @@ async fn srt_starts_changes_in_place_moves_and_stops() {
         std::net::UdpSocket::bind(address).is_err()
     }
     fn free() -> SocketAddr {
-        let probe = std::net::UdpSocket::bind(ANY).unwrap();
+        let probe = std::net::UdpSocket::bind((own_loopback(), 0)).unwrap();
         probe.local_addr().unwrap()
     }
     with_engine(
