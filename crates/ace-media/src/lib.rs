@@ -13,9 +13,12 @@ pub mod audio;
 pub mod hls;
 pub mod hls_input;
 pub mod mpegts;
+pub mod repeat;
 
 #[cfg(test)]
 mod gate_bench;
+#[cfg(test)]
+mod repeat_bench;
 #[cfg(test)]
 mod test_stream;
 

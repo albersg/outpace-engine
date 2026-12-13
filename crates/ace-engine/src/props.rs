@@ -435,6 +435,16 @@ props! {
         get: |c| Value::uint_option(c.prefetch_pieces),
         doc: "Pieces behind the live edge to start at; unset derives it.",
     }
+    STREAM_SKIP_REPEATS {
+        path: "stream.skip_repeats",
+        env: "OUTPACE_SKIP_REPEATS",
+        ty: Type::Bool,
+        apply: Live(New("sessions")),
+        flags: NONE,
+        default: Fixed(Value::Bool(true)),
+        get: |c| Value::Bool(c.skip_repeats),
+        doc: "Leave out live video that the emitter sends a second time.",
+    }
     STREAM_PREBUFFER_DURATION_MS {
         path: "stream.prebuffer.duration_ms",
         env: "OUTPACE_PREBUFFER_MS",

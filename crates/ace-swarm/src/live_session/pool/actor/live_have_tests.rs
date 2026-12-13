@@ -55,6 +55,7 @@ async fn deliver_piece(seeding: bool, later: &[u64]) -> Outcome {
         store_factory: test_store_factory(4096, None),
         enabled: seeding,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: policy,
         warm_peers: WarmPeerCache::memory(),
     };
@@ -311,6 +312,7 @@ async fn run_loop_haves(
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: policy,
         warm_peers: WarmPeerCache::memory(),
     };

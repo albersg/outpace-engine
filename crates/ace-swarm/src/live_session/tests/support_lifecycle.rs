@@ -112,6 +112,7 @@ async fn signed_support_lifecycle(private: bool) {
         }),
         enabled: true,
         prefetch_pieces: 1,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig {
             max_active_upstreams: 1,
             max_parallel_connect: 1,

@@ -83,6 +83,7 @@ async fn diagnostic(close: bool) {
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: policy,
 
         warm_peers: WarmPeerCache::memory(),

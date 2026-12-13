@@ -159,6 +159,8 @@ Other environment variables parsed by the daemon include:
 - `OUTPACE_PREFETCH_PIECES` - optional exact number of pieces behind the live edge to start at.
   When unset, Outpace derives the depth from the startup target and advertised bitrate, falling
   back to `32` pieces when the bitrate is unavailable.
+- `OUTPACE_SKIP_REPEATS` - leave out live video that the emitter sends a second time, default `1`.
+  Only exact copies of the last 60 seconds are left out. `0` passes them on to the player.
 - `OUTPACE_SESSION_BUFFER` - per-client fan-out channel depth, default `256`;
   must be at least `1`.
 - `OUTPACE_PREBUFFER_MS` - target server-resident live startup queue duration, default `30000`.

@@ -267,6 +267,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     if let Some(v) = parse_env(&props::STREAM_PREFETCH_PIECES)? {
         config.prefetch_pieces = Some(v);
     }
+    bool_env_override(&mut config.skip_repeats, &props::STREAM_SKIP_REPEATS)?;
     env_override(
         &mut config.startup_buffer.target_ms,
         &props::STREAM_PREBUFFER_DURATION_MS,
@@ -986,7 +987,7 @@ fn ace_provider_from_config(provider: AceProvider, config: &Config) -> AceProvid
 
 /// [`ace_provider_from_config`] with resolvers the relay (#614) shares: one down-memory, cache
 /// and replay memory per resolver for playback and relaying alike.
-/// New sessions read prefetch, startup buffering and live recovery from `policy`.
+/// New sessions read prefetch, repeat skipping, startup buffering and live recovery from `policy`.
 fn ace_provider_with_resolvers(
     provider: AceProvider,
     config: &Config,

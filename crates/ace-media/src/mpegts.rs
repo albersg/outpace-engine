@@ -207,6 +207,9 @@ pub struct TsResyncOutput {
     pub bytes: Vec<u8>,
     pub discarded_bytes: usize,
     pub boundaries: Vec<TsResyncBoundary>,
+    /// The packet that ends `bytes` (or ended an earlier push) is followed by unaligned
+    /// data, so a later push will report a loss right after it.
+    pub lost_sync: bool,
 }
 
 impl TsResync {
@@ -299,6 +302,11 @@ impl TsResync {
             bytes: out,
             discarded_bytes,
             boundaries,
+            lost_sync: self.acquired_sync
+                && self
+                    .buf
+                    .first()
+                    .is_some_and(|&b| !self.locked || b != TS_SYNC),
         }
     }
 }

@@ -68,6 +68,7 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
             store_factory: test_store_factory(4096, None),
             enabled: true,
             prefetch_pieces: 0,
+            skip_repeats: true,
             live_recovery: policy,
             warm_peers: WarmPeerCache::memory(),
         };
@@ -434,6 +435,7 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 1,
+        skip_repeats: true,
         live_recovery: policy,
         warm_peers: WarmPeerCache::memory(),
     };
@@ -604,6 +606,7 @@ async fn pending_activation_counts_as_work_after_startup_dials_stop() {
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: policy,
         warm_peers: WarmPeerCache::memory(),
     };

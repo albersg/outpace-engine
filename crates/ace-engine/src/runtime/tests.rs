@@ -1059,6 +1059,7 @@ fn parses_playback_policy_and_distinguishes_absent_prefetch() {
         "OUTPACE_HLS_STARTUP_SEGMENTS",
         "OUTPACE_HLS_STARTUP_TIMEOUT_MS",
         "OUTPACE_PREFETCH_PIECES",
+        "OUTPACE_SKIP_REPEATS",
         "OUTPACE_SESSION_BUFFER",
     ];
     let old: Vec<_> = names.iter().map(std::env::var_os).collect();
@@ -1068,7 +1069,9 @@ fn parses_playback_policy_and_distinguishes_absent_prefetch() {
 
     let c = config_from_env().unwrap();
     assert_eq!(c.prefetch_pieces, None);
+    assert!(c.skip_repeats);
 
+    std::env::set_var("OUTPACE_SKIP_REPEATS", "0");
     std::env::set_var("OUTPACE_PREBUFFER_MS", "12000");
     std::env::set_var("OUTPACE_PREBUFFER_BYTES", "33554432");
     std::env::set_var("OUTPACE_PREBUFFER_TIMEOUT_MS", "9000");
@@ -1084,6 +1087,7 @@ fn parses_playback_policy_and_distinguishes_absent_prefetch() {
     assert_eq!(c.hls.startup_timeout_ms, 18_000);
     assert_eq!(c.prefetch_pieces, Some(32));
     assert_eq!(c.session_buffer, 512);
+    assert!(!c.skip_repeats);
 
     std::env::set_var("OUTPACE_PREFETCH_PIECES", "8");
     assert_eq!(config_from_env().unwrap().prefetch_pieces, Some(8));

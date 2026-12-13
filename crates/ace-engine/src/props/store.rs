@@ -62,6 +62,7 @@ pub static WIRED: &[&Prop] = &[
     // The session scope: read when a session, packager or relay lease is created.
     &super::STREAM_SESSION_BUFFER,
     &super::STREAM_PREFETCH_PIECES,
+    &super::STREAM_SKIP_REPEATS,
     &super::STREAM_PREBUFFER_DURATION_MS,
     &super::STREAM_PREBUFFER_MAX_BYTES,
     &super::STREAM_PREBUFFER_TIMEOUT_MS,
@@ -228,6 +229,7 @@ fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
         path if path == STREAM_PREFETCH_PIECES.path => {
             effective.prefetch_pieces = next.prefetch_pieces
         }
+        path if path == STREAM_SKIP_REPEATS.path => effective.skip_repeats = next.skip_repeats,
         path if path == STREAM_PREBUFFER_DURATION_MS.path => {
             effective.startup_buffer.target_ms = next.startup_buffer.target_ms
         }

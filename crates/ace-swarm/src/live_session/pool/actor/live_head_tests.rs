@@ -60,6 +60,7 @@ async fn bogus_haves(hosts: &[u32], liars: usize, honest_max: u64, claim: u32) -
         store_factory: test_store_factory(4096, None),
         enabled: false,
         prefetch_pieces: prefetch,
+        skip_repeats: true,
         live_recovery: policy,
         warm_peers: WarmPeerCache::memory(),
     };

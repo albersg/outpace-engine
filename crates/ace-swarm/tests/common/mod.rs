@@ -137,6 +137,7 @@ pub async fn follow_prefix(
             store_factory: Arc::new(move |_| PieceStore::new(piece_length, chunk_length, 1 << 20)),
             enabled: false,
             prefetch_pieces: count as u64,
+            skip_repeats: true,
             live_recovery: LiveRecoveryOptions {
                 request_timeout_ms: 1500,
                 stale_upstream_timeout_ms: 12000,

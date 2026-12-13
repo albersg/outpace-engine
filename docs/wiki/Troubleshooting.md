@@ -107,6 +107,23 @@ The `reason` on the `[prebuffer]` line tells you why playback started:
 | `EndOfStream` | The source ended during startup. |
 | `Disabled` | Prebuffering is off. |
 
+## The same scene plays twice
+
+(edge) Some broadcasters, after their own source stalls, send the last seconds of the stream
+again and then carry on. Outpace recognises the copy, leaves it out and logs:
+
+```text
+[ace] left out a repeat by the emitter: back_ms=27640 frames=691
+```
+
+This is on by default. Check that [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering)
+isn't set to `0`. Only exact copies from the last 60 seconds are left out: a broadcaster that
+encodes the same scene again, or goes back further, still shows it twice. A stream that keeps
+repeating itself for more than 30 seconds is treated as a loop and shown as it is.
+
+Leaving out a repeat can turn it into a short pause, because the copy was hiding the
+broadcaster's stall. A larger `OUTPACE_PREBUFFER_MS` covers longer stalls.
+
 ## HLS returns 503 during startup
 
 The playlist request waited `OUTPACE_HLS_STARTUP_TIMEOUT_MS` (45 seconds) and fewer than

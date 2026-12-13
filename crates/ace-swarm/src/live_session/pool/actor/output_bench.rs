@@ -35,8 +35,11 @@ async fn live_output_measurement() {
     };
     let mut packet = vec![0xff; PIECE];
     for p in packet.as_chunks_mut::<188>().0 {
-        p[0..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+        p[0..4].copy_from_slice(&[0x47, 0x01, 0x00, 0x10]);
     }
+    // One video frame per piece, without a timestamp, so the repeat filter reads every packet.
+    packet[1] |= 0x40;
+    packet[4..13].copy_from_slice(&[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0]);
     for trial in 0..=5 {
         let sink = Arc::new(Sink::default());
         let seed = SeedConfig {
@@ -46,11 +49,13 @@ async fn live_output_measurement() {
             store_factory: test_store_factory(4096, None),
             enabled: true,
             prefetch_pieces: 0,
+            skip_repeats: true,
             live_recovery: LiveRecoveryConfig::default(),
             warm_peers: WarmPeerCache::memory(),
         };
         let (mut c, _) = Continuity::fresh(&info, 0, 0, 0, seed.live_recovery);
         c.startup_deadline = None;
+        c.skip_repeats();
         c.observer = Some(sink.clone());
         // As in a served session: the piece window cell is present but nobody reads it, so
         // each publication pays only the not-requested check (#705).

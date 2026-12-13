@@ -686,6 +686,11 @@ impl AceProvider {
         self.with_fixed_policy(|policy| policy.prefetch_pieces = pieces)
     }
 
+    /// Whether live sessions leave out stretches the emitter sent before (#826).
+    pub fn with_skip_repeats(self, skip: bool) -> Self {
+        self.with_fixed_policy(|policy| policy.skip_repeats = skip)
+    }
+
     /// Store the validated startup buffering policy for installation around the live source.
     pub fn with_startup_buffer(self, startup_buffer: StartupBufferConfig) -> Self {
         self.with_fixed_policy(|policy| policy.startup_buffer = startup_buffer)

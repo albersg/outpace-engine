@@ -28,6 +28,7 @@ async fn peerless_drain_survives_cancel_between_segments_and_closes_promptly() {
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
         warm_peers: WarmPeerCache::memory(),
     };
@@ -139,6 +140,7 @@ async fn peerless_publication_before_extraction_and_withheld_does_not_complete_f
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
         warm_peers: WarmPeerCache::memory(),
     };
@@ -191,6 +193,7 @@ async fn peerless_cancel_before_extract_preserves_wire_and_older_pending_bypasse
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
         warm_peers: WarmPeerCache::memory(),
     };
@@ -292,6 +295,7 @@ async fn taking_the_cursor_piece_raises_the_worker_request_floor() {
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
         warm_peers: WarmPeerCache::memory(),
     };
@@ -348,6 +352,7 @@ async fn retained_startup_prefetch_reapplies_floor_before_drain_output() {
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
         warm_peers: WarmPeerCache::memory(),
     };

@@ -400,7 +400,7 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `cast.enabled` | The `/cast/*` routes. Off, they answer `404`, except `POST /cast/targets/{target}/stop`, so a cast that is already playing can still be stopped. |
 | `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
 | `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |
-| `stream.session_buffer`, `stream.prefetch_pieces`, `stream.prebuffer.*`, `stream.recovery.*` | Streams started afterwards. A running stream keeps the values it started with. |
+| `stream.session_buffer`, `stream.prefetch_pieces`, `stream.skip_repeats`, `stream.prebuffer.*`, `stream.recovery.*` | Streams started afterwards. A running stream keeps the values it started with. |
 | `stream.hls.segment_packets`, `segment_duration_ms` | Live HLS packagers started afterwards, and VODs opened afterwards. A running packager keeps its segment geometry. A VOD that is still open keeps the values it was opened with, also for files you select from it later. A VOD playlist keeps its segment size for as long as a player uses it, because its [segment URLs name that size](Playing-Streams#live-and-vod). |
 | `stream.hls.window_segments`, `startup_segments`, `startup_timeout_ms` | Live HLS packagers started afterwards. The startup timeout also applies to later requests that wait for a packager. VOD does not use them. |
 | `stream.hls.history.max_seconds`, `stream.hls.history.max_bytes` | Timeshift history of HLS packagers and origin-HLS relay playbacks started afterwards. The shared `stream.hls.history.total_bytes` applies to running sources too. |

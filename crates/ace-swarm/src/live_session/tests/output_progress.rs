@@ -58,6 +58,7 @@ fn run(
             store_factory: test_store_factory(16384, None),
             enabled: true,
             prefetch_pieces: 1,
+            skip_repeats: true,
             live_recovery: continuity.live_recovery,
             warm_peers: WarmPeerCache::memory(),
         };
