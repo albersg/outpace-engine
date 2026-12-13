@@ -34,7 +34,7 @@ async fn pieces_left_out_as_a_repeat_keep_the_pool_alive() {
     };
     let (mut c, _) = Continuity::fresh(&info, 0, 0, 0, seed.live_recovery);
     c.startup_deadline = None;
-    c.repeats = Some(ace_media::repeat::RepeatFilter::new());
+    c.skip_repeats();
     let mut candidates = SessionCandidates::default();
     let mut peers = BTreeMap::new();
     let downloaded = Arc::new(AtomicU64::new(0));

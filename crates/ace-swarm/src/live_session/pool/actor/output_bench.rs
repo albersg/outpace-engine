@@ -55,7 +55,7 @@ async fn live_output_measurement() {
         };
         let (mut c, _) = Continuity::fresh(&info, 0, 0, 0, seed.live_recovery);
         c.startup_deadline = None;
-        c.repeats = seed.skip_repeats.then(ace_media::repeat::RepeatFilter::new);
+        c.skip_repeats();
         c.observer = Some(sink.clone());
         // As in a served session: the piece window cell is present but nobody reads it, so
         // each publication pays only the not-requested check (#705).

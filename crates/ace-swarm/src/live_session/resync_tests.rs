@@ -334,6 +334,21 @@ pub(in crate::live_session) mod repeats {
         out
     }
 
+    #[test]
+    fn media_held_for_a_video_frame_gets_out_before_the_session_is_stale() {
+        let mut c = continuity();
+        c.live_recovery.stale_upstream_timeout_ms = 300;
+        c.skip_repeats();
+        c.resync_output(&stream(0..4));
+        // The clock restarts at a known time with another picture, and no video follows it.
+        let picture = &group(25..50, 0x12)[2 * TS_PACKET_LEN..6 * TS_PACKET_LEN];
+        let first = output_bytes(c.resync_output(picture));
+        assert!(first.len() <= TS_PACKET_LEN, "the frame is undecided");
+        std::thread::sleep(Duration::from_millis(160));
+        let later = output_bytes(c.resync_output(&packet(0x1ff, 1, false).repeat(2)));
+        assert!(later.len() >= 4 * TS_PACKET_LEN, "{} bytes", later.len());
+    }
+
     pub(in crate::live_session) fn stream(groups: std::ops::Range<u64>) -> Vec<u8> {
         groups
             .flat_map(|g| group(g * 25..(g + 1) * 25, 0x55))
@@ -342,7 +357,7 @@ pub(in crate::live_session) mod repeats {
 
     fn filtering() -> Continuity {
         let mut c = continuity();
-        c.repeats = Some(ace_media::repeat::RepeatFilter::new());
+        c.skip_repeats();
         c
     }
 

@@ -441,7 +441,9 @@ pub(super) async fn follow_peer_pool_with_discovery(
                 seed.live_recovery,
             );
             let mut c = c;
-            c.repeats = seed.skip_repeats.then(ace_media::repeat::RepeatFilter::new);
+            if seed.skip_repeats {
+                c.skip_repeats();
+            }
             c.observer = seed.metrics.clone();
             c.peer_table = seed.metrics.as_ref().and_then(|m| m.peer_table());
             c.piece_window = seed.metrics.as_ref().and_then(|m| m.piece_window());

@@ -581,6 +581,12 @@ impl Continuity {
         self.discontinuity_pending = true;
     }
 
+    /// Leave out what the emitter sends again (#826).
+    pub(super) fn skip_repeats(&mut self) {
+        let timeout = self.live_recovery.stale_upstream_timeout();
+        self.repeats = Some(ace_media::repeat::RepeatFilter::with_stale_timeout(timeout));
+    }
+
     /// Drop partial packets and held media: the next piece does not follow the last one.
     fn reset_alignment(&mut self) {
         self.resync = ace_media::mpegts::TsResync::new();

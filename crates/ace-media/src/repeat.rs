@@ -35,8 +35,8 @@ const MAX_STEP: i64 = 90_000;
 const MAX_SKIPPING: Duration = Duration::from_secs(30);
 /// Most data held back while one frame is checked.
 const MAX_HELD: usize = 8 << 20;
-/// Longest wait for the next video frame, so audio without video still gets out well before
-/// the upstreams count as stale.
+/// Longest wait for the next video frame, so audio without video still gets out. Shorter when
+/// the upstreams count as stale sooner.
 const MAX_HOLD: Duration = Duration::from_secs(5);
 /// Elementary-stream packets remembered to find the cut in the copy, 8 KiB of hashes. More
 /// than most frames have: what slips out before a repeat is noticed is the rest of one frame.
@@ -208,6 +208,7 @@ pub struct RepeatFilter {
     held: Vec<u8>,
     holding: bool,
     held_since: Option<Instant>,
+    stale_after: Option<Duration>,
     /// Losses inside the undecided data: position and discarded bytes.
     losses: Vec<(usize, usize)>,
     /// State at a loss, until the next video frame tells whether a repeat follows.
@@ -229,6 +230,19 @@ pub struct RepeatFilter {
 impl RepeatFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Forward held media in time for a session that gives up after `timeout` without output.
+    pub fn with_stale_timeout(timeout: Duration) -> Self {
+        Self {
+            stale_after: Some(timeout),
+            ..Self::default()
+        }
+    }
+
+    fn max_hold(&self) -> Duration {
+        self.stale_after
+            .map_or(MAX_HOLD, |timeout| MAX_HOLD.min(timeout / 2))
     }
 
     /// Forget held data after a jump in the input. What was sent stays known.
@@ -291,7 +305,7 @@ impl RepeatFilter {
             }
         }
         // Checked after reading: what arrives after a stall usually has the next frame.
-        let waited = |since| now.saturating_duration_since(since) >= MAX_HOLD;
+        let waited = |since| now.saturating_duration_since(since) >= self.max_hold();
         if self.holding && self.held_since.is_some_and(waited) {
             self.give_up(data.len(), &mut out);
         }
