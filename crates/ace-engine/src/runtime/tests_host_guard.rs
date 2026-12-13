@@ -57,6 +57,7 @@ async fn served_listener_refuses_rebound_host_names() {
                     Some(Box::new(move || {
                         let _ = ready_tx.send(());
                     })),
+                    hangup::Hangup::none(),
                 )
                 .await
                 .map_err(|error| error.to_string())

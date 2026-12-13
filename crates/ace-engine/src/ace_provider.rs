@@ -357,7 +357,8 @@ pub struct AceProvider {
     /// `None` unless inbound serving is enabled — with inbound off we can't be dialed anyway, so
     /// harvesting is inert (never wired). Shared with the inbound listener and the daemon's
     /// periodic reachability status logger.
-    reachability: Option<Arc<ReachabilityMonitor>>,
+    /// Read when a live session opens: a reload of the inbound listener replaces it.
+    reachability: tokio::sync::watch::Receiver<Option<Arc<ReachabilityMonitor>>>,
     #[cfg(test)]
     pub(crate) test_live_discovery: Option<PeerDiscovery>,
     /// Scripted content-id and infohash catalogs for opens that run on manager workers,
@@ -401,7 +402,7 @@ impl AceProvider {
             descriptor_fallback: DescriptorFallback::default(),
             resolvers: Default::default(),
             key_names: Arc::default(),
-            reachability: None,
+            reachability: tokio::sync::watch::channel(None).1,
             #[cfg(test)]
             test_live_discovery: None,
             #[cfg(test)]
@@ -463,7 +464,7 @@ impl AceProvider {
             self.bootstrap_peers = policy.endpoints();
             self.default_trackers.clear();
             self.announce_peer_port = tokio::sync::watch::channel(None).1;
-            self.reachability = None;
+            self.reachability = tokio::sync::watch::channel(None).1;
             self.warm_peers = WarmPeerCache::memory();
             self.descriptor_fallback = DescriptorFallback::default();
             self.resolve_cache = CatalogResolutionCache::new(RESOLVE_CACHE_TTL);
@@ -509,11 +510,24 @@ impl AceProvider {
     /// (the default) to disable harvesting entirely — the engine only supplies a monitor when
     /// inbound serving is on.
     pub fn with_reachability(mut self, reachability: Option<Arc<ReachabilityMonitor>>) -> Self {
-        self.reachability = if self.peer_policy.is_private() {
+        self.reachability = tokio::sync::watch::channel(if self.peer_policy.is_private() {
             None
         } else {
             reachability
-        };
+        })
+        .1;
+        self
+    }
+
+    /// [`Self::with_reachability`], following the daemon's current monitor: a reload replaces it
+    /// with the inbound listener.
+    pub(crate) fn with_reachability_receiver(
+        mut self,
+        reachability: tokio::sync::watch::Receiver<Option<Arc<ReachabilityMonitor>>>,
+    ) -> Self {
+        if !self.peer_policy.is_private() {
+            self.reachability = reachability;
+        }
         self
     }
 

@@ -1008,7 +1008,8 @@ async fn live_changes_wait_for_the_pending_values_they_need() {
     layers
         .api
         .insert(super::super::PEER_INBOUND_ADOPT.path, adopt);
-    let mut next = evaluate(layers, &current, &fx.store.env, &[]).expect("valid as configured");
+    let mut next = evaluate(layers, BTreeSet::new(), &current, &fx.store.env, &[])
+        .expect("valid as configured");
     assert!(!next.effective.acestream_services.enabled);
     assert!(next.pending(index_of(&super::super::PEER_INBOUND_ADOPT)));
     assert_eq!(

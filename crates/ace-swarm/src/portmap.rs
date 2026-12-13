@@ -287,6 +287,24 @@ impl PortMapHandle {
             let _ = task.await;
         }
     }
+
+    /// [`Self::shutdown`], giving up after `limit`: the task is then aborted, so it never
+    /// deletes a mapping made later for the same external port. `false` when it was. An
+    /// abandoned mapping ends with its lease.
+    pub async fn shutdown_within(mut self, limit: Duration) -> bool {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let Some(mut task) = self.task.take() else {
+            return true;
+        };
+        if tokio::time::timeout(limit, &mut task).await.is_ok() {
+            return true;
+        }
+        task.abort();
+        let _ = task.await;
+        false
+    }
 }
 
 impl Drop for PortMapHandle {

@@ -308,6 +308,14 @@ impl Cache {
         }
     }
 
+    /// Release the directory and its lock: the cache is in memory only from here on, whatever
+    /// writer is still scheduled. Waits for a write in progress.
+    pub(super) fn close(&self) {
+        if let Some(inner) = &self.0 {
+            *inner.dir.lock().unwrap() = None;
+        }
+    }
+
     /// How many times the file was written (Unix only, as the file is).
     #[cfg(all(test, unix))]
     pub(super) fn writes(&self) -> usize {

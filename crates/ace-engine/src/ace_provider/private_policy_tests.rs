@@ -119,7 +119,7 @@ fn private_provider_builders_cannot_restore_public_advertisement() {
         .with_cache(CacheType::Memory, PathBuf::new());
     assert_eq!(provider.discovery_announce_port(), 0);
     assert_eq!(provider.seeder_announce_port(), None);
-    assert!(provider.reachability.is_none());
+    assert!(provider.reachability.borrow().is_none());
 }
 
 #[tokio::test]

@@ -117,6 +117,8 @@ impl SaveOutcome {
 pub enum SaveError {
     /// The engine runs without a config file (`--no-config`, or no path could be chosen).
     Disabled,
+    /// A reload is running.
+    ReloadInProgress,
     /// The file changed on disk since the engine read it, and `force` was not set.
     Changed,
     /// The file on disk cannot be used as a config file (only with `force`, or unreadable
@@ -185,7 +187,7 @@ impl PropertyStore {
     /// (a client that disconnects) then never leaves the file replaced while the store still
     /// describes the old one, which the next save would refuse as an external edit.
     pub async fn save(self: &Arc<Self>, request: SaveRequest) -> Result<SaveOutcome, SaveError> {
-        let writer = self.writer.clone().lock_owned().await;
+        let writer = self.acquire().await.ok_or(SaveError::ReloadInProgress)?;
         let store = self.clone();
         tokio::spawn(async move { store.save_locked(writer, request).await })
             .await
@@ -255,7 +257,9 @@ impl PropertyStore {
             saved: markers,
             startup_resolvers: current.startup_resolvers.clone(),
             token_held: held,
+            unapplied: current.unapplied.clone(),
         };
+        state.blocked.extend(super::reload::held_units(&state));
         state.build_snapshot(&self.env);
         saved.outcome.revision = state.revision;
         *self

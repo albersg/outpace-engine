@@ -370,6 +370,16 @@ impl Relay {
         listener: tokio::net::TcpListener,
         cancel: tokio::sync::watch::Receiver<bool>,
     ) {
+        self.serve_shared(Arc::new(listener), cancel).await
+    }
+
+    /// [`Self::serve`] on a listener the caller keeps open, so that another relay can take the
+    /// address over without closing it.
+    pub(crate) async fn serve_shared(
+        self: Arc<Self>,
+        listener: Arc<tokio::net::TcpListener>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) {
         // Learn what each upstream serves, so `/v1/info` lists only what can be answered.
         for resolver in self.resolvers.iter() {
             if !resolver.is_bundle() {
@@ -379,6 +389,12 @@ impl Relay {
         listen::serve(listener, self.router(), self.limits, cancel).await;
         let cache = self.cache.clone();
         let _ = tokio::task::spawn_blocking(move || cache.flush()).await;
+    }
+
+    /// Release the cache directory, which one relay at a time may hold. [`Self::serve`] wrote the
+    /// file when it ended. Blocks while a write runs.
+    pub(crate) fn close_cache(&self) {
+        self.cache.close();
     }
 
     /// The `/v1` service.

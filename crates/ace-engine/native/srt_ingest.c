@@ -70,12 +70,14 @@ int op_srt_policy(int socket, struct op_policy *policy) {
 }
 
 #include <arpa/inet.h>
-int op_srt_listen(int socket, const char *ip, uint16_t port, uint32_t scope,
-                  uint32_t flow, int backlog, uint16_t *bound_port) {
+/* Bind only, so a second socket of this process can share an address another one still
+   listens on. A multiplexer has one listener: op_srt_listen follows once that one closed. */
+int op_srt_bind(int socket, const char *ip, uint16_t port, uint32_t scope,
+                uint32_t flow, uint16_t *bound_port) {
     struct sockaddr_storage storage;
     int length;
     memset(&storage, 0, sizeof(storage));
-    if (!ip || !bound_port || backlog < 1 || backlog > 16) return -1;
+    if (!ip || !bound_port) return -1;
     if (strchr(ip, ':')) {
         struct sockaddr_in6 *address = (struct sockaddr_in6 *)&storage;
         address->sin6_family = AF_INET6;
@@ -91,13 +93,17 @@ int op_srt_listen(int socket, const char *ip, uint16_t port, uint32_t scope,
         if (inet_pton(AF_INET, ip, &address->sin_addr) != 1) return -1;
         length = sizeof(*address);
     }
-    if (srt_bind(socket, (struct sockaddr *)&storage, length) != 0 || srt_listen(socket, backlog) != 0) return -1;
+    if (srt_bind(socket, (struct sockaddr *)&storage, length) != 0) return -1;
     length = sizeof(storage);
     if (srt_getsockname(socket, (struct sockaddr *)&storage, &length) != 0) return -1;
     *bound_port = storage.ss_family == AF_INET6
         ? ntohs(((struct sockaddr_in6 *)&storage)->sin6_port)
         : ntohs(((struct sockaddr_in *)&storage)->sin_port);
     return 0;
+}
+int op_srt_listen(int socket, int backlog) {
+    if (backlog < 1 || backlog > 16) return -1;
+    return srt_listen(socket, backlog) == 0 ? 0 : -1;
 }
 int op_srt_accept(int listener, int *accepted) {
     if (!accepted) return -1;
