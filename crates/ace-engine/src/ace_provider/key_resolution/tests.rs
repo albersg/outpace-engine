@@ -456,7 +456,7 @@ fn dht_relay(client: AceProvider) -> Arc<crate::relay::Relay> {
     let settings = crate::relay::RelaySettings::new("127.0.0.1:0".parse().unwrap())
         .with_token("relay-token-0123456789")
         .unwrap();
-    let resolvers = Arc::clone(&client.resolvers);
+    let resolvers = client.resolvers.current();
     let lookup = super::relay_key_lookup(Arc::new(client));
     let relay = crate::relay::Relay::with_dht(&settings, resolvers, None, lookup, None);
     Arc::new(relay)
@@ -522,4 +522,99 @@ async fn a_relay_answers_an_unpublished_key_name_not_found() {
         relay_get(&relay, &format!("/v1/resolve/{}", name(&publisher(&swarm)))).await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["negative_ttl"], 60);
+}
+
+/// A resolver that holds `payload` by its hash only, and the resolvers asking just it.
+async fn content_resolver(
+    payload: &Arc<Vec<u8>>,
+) -> (crate::resolvers::tests::Fake, Arc<Resolvers>) {
+    use crate::resolvers::tests::{found, not_found, Fake};
+    let hash = ContentHash::of(payload).name();
+    let set = RecordSet {
+        name: hash.clone(),
+        chain: Vec::new(),
+        content: ContentRecord::new(ACESTREAM_TRANSPORT, payload.as_ref().clone()),
+        claim: Claim {
+            origin: Origin::Dht,
+            hops: 0,
+        },
+    };
+    let wanted = format!("/v1/resolve/{hash}");
+    let fake = Fake::start(move |hit| {
+        if hit.path == wanted {
+            found(&set, 300)
+        } else {
+            not_found("unknown", 60)
+        }
+    })
+    .await;
+    let resolvers = Arc::new(Resolvers::new(&fake.settings("")));
+    (fake, resolvers)
+}
+
+/// `client`'s resolvers replaced by none, as `PATCH /properties` does.
+fn replace_with_none(client: &AceProvider) {
+    let current = client.resolvers.current();
+    client.resolvers.replace(Arc::new(Resolvers::replacing(
+        &Default::default(),
+        &current,
+    )));
+}
+
+/// A pointer in the DHT whose content only a resolver holds: no locator, so no peer has it.
+async fn resolver_only_name(swarm: &Swarm, publisher: &Publisher, payload: &[u8]) {
+    let now = crate::key_names::unix_now();
+    let (item, _) = publisher.sign(Some(LABEL), payload, None, now).unwrap();
+    let report = put_mutable_from(&swarm.start(), &item, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(report.acknowledged > 0);
+}
+
+/// Resolvers replaced while the DHT lookup waits: the lookup still fetches the content from the
+/// ones it started with, and the next lookup uses the new ones.
+#[tokio::test]
+async fn a_running_lookup_fetches_content_from_the_resolvers_it_started_with() {
+    use futures::FutureExt;
+    let swarm = Swarm::new(3).await;
+    let publisher = publisher(&swarm);
+    let (payload, infohash) = transport("snapshot").await;
+    resolver_only_name(&swarm, &publisher, &payload).await;
+    let (_fake, resolvers) = content_resolver(&payload).await;
+    let client = client(&swarm).with_resolvers(resolvers);
+    let id = name(&publisher);
+
+    let mut lookup = Box::pin(client.resolve_key_live_traced(&id));
+    assert!((&mut lookup).now_or_never().is_none(), "the DHT is waiting");
+    replace_with_none(&client);
+    let (info, provenance) = lookup.await.unwrap();
+    assert_eq!(info.infohash, infohash);
+    assert_eq!(provenance.source, "dht");
+    assert_eq!(client.resolvers.current().iter().count(), 0);
+}
+
+/// The relay's DHT source keeps fetching content from the resolvers the relay started with
+/// after playback moved to others.
+#[tokio::test]
+async fn a_relay_lookup_keeps_the_startup_resolvers() {
+    let swarm = Swarm::new(3).await;
+    let publisher = publisher(&swarm);
+    let (payload, _) = transport("relay-startup").await;
+    resolver_only_name(&swarm, &publisher, &payload).await;
+    let (fake, resolvers) = content_resolver(&payload).await;
+    let client = Arc::new(client(&swarm).with_resolvers(resolvers));
+    let lookup = super::relay_key_lookup(Arc::clone(&client));
+    replace_with_none(&client);
+    let key = Name::parse(&name(&publisher)).unwrap();
+
+    // The loop guard still forbids asking any resolver.
+    assert!(matches!(
+        lookup(key.clone(), false).await,
+        Outcome::Unavailable(_)
+    ));
+    assert!(fake.hits().is_empty());
+    let Outcome::Found(set) = lookup(key, true).await else {
+        panic!("the relay's own resolver has the content");
+    };
+    assert_eq!(set.content.payload(), payload.as_slice());
 }

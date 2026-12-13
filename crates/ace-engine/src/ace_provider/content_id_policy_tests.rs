@@ -781,14 +781,11 @@ fn lookup_trackers_apply_publicly_and_never_in_private_mode() {
     assert!(private.default_trackers.is_empty());
 }
 
-/// Restores `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` on drop (even on panic).
-struct TrackerPolicyEnv(Option<std::ffi::OsString>);
-impl Drop for TrackerPolicyEnv {
+/// Restores the default tracker policy on drop (even on panic).
+struct TrackerPolicyRestore;
+impl Drop for TrackerPolicyRestore {
     fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", value),
-            None => std::env::remove_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL"),
-        }
+        ace_swarm::discover::set_tracker_allow_non_global(false);
     }
 }
 
@@ -800,9 +797,9 @@ async fn production_metadata_discovery_never_announces_the_inbound_port() {
         build_announce_response, build_connect_response, parse_announce_request,
         parse_connect_request,
     };
-    let _restore = TrackerPolicyEnv(std::env::var_os("OUTPACE_TRACKER_ALLOW_NON_GLOBAL"));
+    let _restore = TrackerPolicyRestore;
     // The tracker below is on loopback, which the default tracker policy refuses.
-    std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", "1");
+    ace_swarm::discover::set_tracker_allow_non_global(true);
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let tracker = format!("udp://{}/announce", socket.local_addr().unwrap());
     let serving = SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 9), 8621);

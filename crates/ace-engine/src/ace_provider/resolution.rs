@@ -189,16 +189,17 @@ impl AceProvider {
     /// though they send nothing: private mode resolves only through its own descriptors
     /// (`OUTPACE_PRIVATE_DESCRIPTORS`), and a bundle is a mapping from outside that allowlist.
     fn resolver_entries<'a, S>(
-        &'a self,
+        &self,
+        resolvers: &'a crate::resolvers::Resolvers,
         make: impl Fn(ResolverLookup<'a>) -> S,
     ) -> [Option<Entry<S>>; MAX_SOURCES] {
         let private = self.peer_policy.is_private();
-        let mut resolvers = self.resolvers.iter();
+        let mut listed = resolvers.iter();
         std::array::from_fn(|index| {
-            let resolver = resolvers.next().filter(|_| !private)?;
+            let resolver = listed.next().filter(|_| !private)?;
             let lookup = ResolverLookup {
                 resolver,
-                resolvers: &self.resolvers,
+                resolvers,
             };
             Some(Entry::new(
                 make(lookup),
@@ -404,7 +405,8 @@ impl AceProvider {
                 Start::OnFailure,
             )
         });
-        let [r0, r1, r2, r3, r4] = self.resolver_entries(ContentIdSource::Resolver);
+        let resolvers = self.resolvers.current();
+        let [r0, r1, r2, r3, r4] = self.resolver_entries(&resolvers, ContentIdSource::Resolver);
         let saved = SavedDescriptors {
             fallback: &self.descriptor_fallback,
             key,
@@ -687,7 +689,8 @@ impl AceProvider {
             requested,
             catalog: Box::pin(catalog),
         });
-        let [r0, r1, r2, r3, r4] = self.resolver_entries(InfohashSource::Resolver);
+        let resolvers = self.resolvers.current();
+        let [r0, r1, r2, r3, r4] = self.resolver_entries(&resolvers, InfohashSource::Resolver);
         let resolution = Chain::new(
             &name,
             [Some(Entry::new(source, Start::Now)), r0, r1, r2, r3, r4],
@@ -992,7 +995,8 @@ impl AceProvider {
         let name = Name::AceStream(key);
         let catalog =
             (!private).then(|| Entry::new(VodSource::Catalog(Box::pin(catalog)), Start::Now));
-        let [r0, r1, r2, r3, r4] = self.resolver_entries(VodSource::Resolver);
+        let resolvers = self.resolvers.current();
+        let [r0, r1, r2, r3, r4] = self.resolver_entries(&resolvers, VodSource::Resolver);
         let peers = self.bep9_content_id_fallback.then(|| {
             Entry::new(
                 VodSource::Peers {

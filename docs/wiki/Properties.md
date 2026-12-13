@@ -307,10 +307,21 @@ objects follow changes that took effect.
 > the session cap, change the direct TS startup timeout, switch the compat, search, cast
 > and metrics routes and the origin-HLS relay on or off, raise or lower the inbound peer limits,
 > and change the seed store bounds, the HLS history budget and the VOD disk reserve (which can
-> fill memory or the disk). Every other property, including `http.bind`, the other peer settings,
-> broadcast and discovery settings, `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is
-> only stored and reported as pending: nothing applies it now, and a restart discards it unless
-> it was saved.
+> fill memory or the disk). They can also change discovery and broadcast policy at once:
+>
+> - let trackers, transport-file fetches and broadcast pull sources reach private, loopback and
+>   link-local addresses (the `*_allow_non_global` properties), which turns the engine into a
+>   client for hosts on its own network;
+> - point content-id lookups at other catalog hosts (`discovery.catalog_hosts`) and resolvers
+>   (`discovery.resolvers`), from the next lookup on. A `file:///` bundle is read from this host.
+>   A resolver's `token-env=` and `token-file=` options make the engine send an environment
+>   variable or a local file to the resolver's URL, so a value with one of them, set over HTTP,
+>   waits for a restart ([below](#pending-changes));
+> - register every public broadcast with the AceStream catalog (`broadcast.catalog_register`).
+>
+> Every other property, including `http.bind`, the other peer settings, `broadcast.sources`,
+> `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is only stored and
+> reported as pending: nothing applies it now, and a restart discards it unless it was saved.
 >
 > **Saving makes every change reach the engine at the next start.** `POST /properties/save`
 > writes changes to the config file ([below](#saving-to-the-config-file)), so after a restart a
@@ -390,6 +401,16 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `store.seed.retention_secs` | In-memory live stream stores created afterwards. Running streams keep their window. Broadcasts, VODs and disk stores have no age limit, only the byte cap. |
 | `store.seed.ttl_secs` | The idle-entry reaper at once: its next sweep uses the new time. `0` pauses it, and a nonzero value starts it again. |
 | `store.vod_disk_reserve_bytes` | The free-space check of the next VOD start, or of the next file started in a multi-file VOD. A file that already passed is not checked again while its VOD stays loaded. |
+| `discovery.tracker_allow_non_global` | The next announce or lookup that resolves a tracker list. |
+| `discovery.transport_allow_non_global` | The next transport-file fetch. |
+| `discovery.catalog_hosts` | The next catalog lookup. A lookup already running keeps the hosts it started with. Never contacted in private peer mode. |
+| `discovery.descriptor_fallback_entries` | The saved-descriptor store. A lower bound drops the oldest entries at once, in memory and on disk; `0` turns the store off (nothing is served or written, a remembered catalog outage is forgotten, and what it holds waits for a later resize); raising it from `0` turns it back on and writes the evictions it put off meanwhile. |
+| `discovery.resolvers`, `discovery.resolver_attesters` | The next lookup during playback. The resolvers are rebuilt, so their caches and down-memory start empty, but the newest key-name pointer and attestation accepted for each name are remembered; a lookup already running keeps the old ones. A `discovery.resolvers` value with `token-file=` or `token-env=` set over HTTP [waits for a restart](#pending-changes). The [resolver relay](Resolvers) keeps the resolvers it started with until the next start. |
+| `broadcast.sources_allow_non_global` | Source attachments and reconnects that start afterwards. A source already connected is not dropped. |
+| `broadcast.options` | Identities admitted afterwards. A broadcast that already has an identity keeps the profile it was minted with, its [key label](Broadcasting#key-names) included: another broadcast whose new profile names a label that is still held by `key_label` gets `409 key_label_in_use` until the holder is deleted. |
+| `broadcast.catalog_register` | Switching it on starts registering every announcing public broadcast that is not registered yet. Switching it off stops no registration already started, and a broadcast's own saved request still applies. Never in private peer mode. |
+| `broadcast.key_names` | Identities admitted afterwards. Turning key names on (here or with a profile's `key_name`) loads or creates the broadcast key the first time (a key that can't be loaded is logged, key names stay off, and the next change to `broadcast.key_names` or `broadcast.options` tries again); a key name already published stays published. |
+| `diagnostics.seed_debug` | Seeding sessions that start afterwards. |
 
 ### Pending changes
 
@@ -411,10 +432,26 @@ held because of one listed above it, even though it would work on its own.
 
 A change from the table can also be held when no other property is pending, because the running
 configuration itself rules it out: an embedder's private peer mode holds `compat.search.enabled`.
-Such an entry usually has no `blocked_by`, since there is no pending property to name.
+Profiles whose default [key labels](Broadcasting#key-names) clash are held the same way when the
+embedder turned key names on. Such an entry usually has no `blocked_by`, since there is no
+pending property to name.
 `blocked_by` is worked out from the configured values, not from an embedder's private
 configuration, so in that case it can also name another pending property that is not the
 actual cause.
+
+A switch, number or text that only the embedder set (in its configuration, or process-wide
+before it built the engine) reads back as the running value with source `default`. Setting a
+property from the table explicitly replaces such a value at once, even with the built-in
+default.
+
+A `discovery.resolvers` value set over HTTP with a `token-file=` or `token-env=` option in any
+entry is always held until a restart, and its pending entry has `"reason": "token_source"`.
+Applied at once, it would let a caller send a local file, such as the
+[broadcast key](Broadcasting#key-names), to a server of their choice. Saving it to the config
+file doesn't apply it either, even if the `api` value is then unset: the engine uses it from the
+next start. A value without those options applies at once, and so does unsetting the `api` value
+to return to the resolvers the engine started with, tokens included. While a value is held, the
+engine keeps using the resolvers it has.
 
 A pending entry for a property whose `apply` class is `reload` also has `unit`, the part of
 the engine a later version will reload for it.
