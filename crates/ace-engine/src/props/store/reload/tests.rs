@@ -540,6 +540,32 @@ async fn a_relay_token_is_pending_until_reloaded_and_never_confirmed() {
     assert_eq!(fx.units.names(), ["relay", "relay"]);
 }
 
+/// The key file changed after the write that read it: the reload serves the new key, and then
+/// nothing is pending.
+#[tokio::test]
+async fn a_key_file_changed_before_the_reload_is_not_pending_after_it() {
+    let fx = fixture("[relay]\nbind = \"127.0.0.1:7003\"\n");
+    let key = fx.dir.join("relay.key");
+    let write = |byte: &str| {
+        std::fs::write(&key, byte.repeat(32)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    };
+    write("11");
+    fx.patch(json!({"set": {"relay.attestation_key_file": key}}))
+        .await;
+    write("22");
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reloaded"], json!(["relay"]), "{body}");
+    assert_eq!(body["pending"], none_pending(), "{body}");
+    let (_, body) = fx.reload(None).await;
+    assert_eq!(body["reloaded"], json!([]), "{body}");
+}
+
 /// A resolver naming a local token source waits for a restart: a reload, which an API caller
 /// can ask for, must not send the file to a resolver that caller chose.
 #[tokio::test]

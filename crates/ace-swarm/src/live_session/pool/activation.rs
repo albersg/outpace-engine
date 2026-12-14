@@ -110,7 +110,7 @@ pub(super) fn prepare(
     start: u64,
     head: u64,
     identity: &Identity,
-    reachability: Option<&Arc<ReachabilityMonitor>>,
+    reachability: Option<&MonitorReceiver>,
 ) -> WriteJob {
     prepare_with_policy(
         Start {
@@ -128,7 +128,7 @@ pub(super) fn prepare_with_policy(
     start: Start,
     mut upstream: ConnectedUpstream,
     identity: &Identity,
-    reachability: Option<&Arc<ReachabilityMonitor>>,
+    reachability: Option<&MonitorReceiver>,
     policy: &crate::peer_policy::PeerPolicy,
     admission: WorkerAdmission,
 ) -> WriteJob {
@@ -139,7 +139,8 @@ pub(super) fn prepare_with_policy(
     // Observe the already-received echo exactly once, before any write can fail
     // or be cancelled. The returned future owns no observer/identity borrow.
     if let Some(ip) = upstream.yourip {
-        if let Some(monitor) = reachability {
+        // Read now: a reload can turn inbound serving on or off under a running session.
+        if let Some(monitor) = reachability.and_then(|current| current.borrow().clone()) {
             monitor.observe_yourip(ip);
         }
         // Identity mode learns our public address from the same echo. No identity, no work.
@@ -200,6 +201,7 @@ pub(super) fn prepare_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reachability::ReachabilityMonitor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -228,6 +230,9 @@ mod tests {
     #[tokio::test]
     async fn preparation_observes_echo_once_even_when_cancelled_or_writes_fail() {
         let monitor = Arc::new(ReachabilityMonitor::default());
+        // Inbound serving was off when this session took its receiver and is turned on later.
+        let (inbound, current) = tokio::sync::watch::channel(None);
+        inbound.send_replace(Some(monitor.clone()));
         let identity = Identity::generate();
         for fail in [false, true] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -258,7 +263,7 @@ mod tests {
                 0,
                 1,
                 &identity,
-                Some(&monitor),
+                Some(&current),
             );
             let expected = if fail { 2 } else { 1 };
             assert_eq!(monitor.observed().unwrap().total, expected);

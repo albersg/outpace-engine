@@ -618,7 +618,7 @@ async fn casting_uses_the_current_http_address() {
     );
     let listener = TcpListener::bind(ANY).await.unwrap();
     let first = listener.local_addr().unwrap();
-    units.start_http(listener, app).await;
+    let serving = units.start_http(listener, app).await;
     assert_eq!(cast.http_bind(), Some(first));
 
     let next = free().await;
@@ -632,6 +632,19 @@ async fn casting_uses_the_current_http_address() {
         .await
         .unwrap();
     assert_eq!(cast.http_bind(), Some(next));
+    // The serving future is cancelled while a reload holds the units: HTTP stops accepting
+    // without waiting for it.
+    {
+        let _reloading = units.running.lock().await;
+        drop(serving);
+        timeout(LIMIT, async {
+            while !refused(next).await {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("HTTP must stop accepting");
+    }
     units.begin_stop().await;
     let refused = units.clone().reload(Unit::Http, config).await;
     assert_eq!(refused, Err(UnitFailure::kept("shutting_down")));

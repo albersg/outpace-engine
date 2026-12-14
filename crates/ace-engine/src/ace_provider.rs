@@ -568,10 +568,6 @@ impl AceProvider {
         *self.announce_peer_port.borrow()
     }
 
-    fn discovery_announce_port(&self) -> u16 {
-        self.announce_peer_port.borrow().unwrap_or(0)
-    }
-
     /// Replace the trackers asked during a raw-hash content-id (BEP-9 metadata) lookup, live and
     /// VOD. Nothing else uses them: playback follows each descriptor's own trackers. The daemon
     /// and `outpace play` pass [`content_id_lookup_trackers`] (the default plus
@@ -968,6 +964,11 @@ impl StreamProvider for AceProvider {
     }
 }
 
+/// The port a discovery announce carries; `0` without an inbound listener.
+fn discovery_port(port: &tokio::sync::watch::Receiver<Option<u16>>) -> u16 {
+    port.borrow().unwrap_or(0)
+}
+
 impl AceProvider {
     fn live_discovery(&self, info: &StreamInfo) -> PeerDiscovery {
         #[cfg(test)]
@@ -976,9 +977,11 @@ impl AceProvider {
         }
         let trackers = info.trackers.clone();
         let infohash = info.infohash;
-        let port = self.discovery_announce_port();
+        let port = self.announce_peer_port.clone();
         Arc::new(move |options, sender| {
             let trackers = trackers.clone();
+            // Read for each run: a reload can move the peer listener under a running session.
+            let port = discovery_port(&port);
             Box::pin(async move {
                 discover_peers_incremental(
                     &trackers,

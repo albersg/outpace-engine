@@ -327,7 +327,7 @@ impl PropertyStore {
             layers: current.layers.clone(),
             configured_raw: current.configured_raw.clone(),
             effective_raw,
-            configured: current.configured.clone(),
+            configured: with_served_key(&current.configured, &effective, pending),
             effective,
             snapshot: current.snapshot.clone(),
             blocked: BTreeMap::new(),
@@ -561,6 +561,23 @@ fn candidate(state: &State, pending: &[usize]) -> Option<(Vec<Option<OsString>>,
     }
     crate::runtime::validate_unit_fields(&effective).ok()?;
     Some((raw, effective))
+}
+
+/// `configured` with the relay key a reload of `pending` now serves. The key file can have changed
+/// since the write that read it; the old key would keep the property pending for ever.
+fn with_served_key(configured: &Arc<Config>, effective: &Config, pending: &[usize]) -> Arc<Config> {
+    let relay = |&index: &usize| unit_of(PROPS[index]) == Some(Unit::Relay);
+    let (Some(_), Some(served)) = (&configured.relay, &effective.relay) else {
+        return configured.clone();
+    };
+    if !pending.iter().any(relay) {
+        return configured.clone();
+    }
+    let mut next = (**configured).clone();
+    if let Some(relay) = &mut next.relay {
+        relay.attestation = served.attestation.clone();
+    }
+    Arc::new(next)
 }
 
 /// Copy reload property `prop`'s field from `next` into `effective`.

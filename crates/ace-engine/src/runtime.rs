@@ -1738,7 +1738,7 @@ async fn serve_http_inner(
         if let Some(ready) = ready {
             ready();
         }
-        listeners.start_http(listener, app).await;
+        let _serving = listeners.start_http(listener, app).await;
         // A task of its own: cancelling the outer serving future drops the runtime tasks owner,
         // which must wake it to release its state too.
         let drained = tokio::spawn(async move {

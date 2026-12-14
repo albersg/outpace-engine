@@ -131,7 +131,7 @@ pub(super) struct PoolActor<'a> {
     pub(super) store: &'a Arc<tokio::sync::Mutex<PieceStore>>,
     pub(super) candidates: &'a mut SessionCandidates,
     pub(super) peer_count: &'a Arc<AtomicU32>,
-    pub(super) reachability: Option<&'a Arc<ReachabilityMonitor>>,
+    pub(super) reachability: Option<&'a MonitorReceiver>,
     pub(super) discovery_run: &'a mut Option<DiscoveryRun>,
     pub(super) continuity: &'a mut Continuity,
 }

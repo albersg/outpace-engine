@@ -128,7 +128,14 @@ struct Running {
     draining: Vec<HttpListener>,
     /// The API every HTTP connection is served with; `None` until serving starts.
     app: Option<watch::Sender<GuardedApp>>,
+    /// Closes when the serving future ends; every HTTP listener then stops accepting, even
+    /// while a reload holds this state.
+    serving: watch::Receiver<()>,
 }
+
+/// Held by the serving future: dropping it stops HTTP admission at once.
+#[must_use]
+pub(super) struct Serving(#[allow(dead_code)] watch::Sender<()>);
 
 struct RelayUnit {
     relay: Arc<Relay>,
@@ -177,6 +184,7 @@ impl ListenerUnits {
                 http: None,
                 draining: Vec::new(),
                 app: None,
+                serving: watch::channel(()).1,
             }),
         })
     }
@@ -249,8 +257,11 @@ impl ListenerUnits {
     }
 
     /// Serve `app` on `listener`, which startup bound before anything else used the network.
-    pub(super) async fn start_http(&self, listener: TcpListener, app: GuardedApp) {
+    /// HTTP stops accepting when the returned guard drops.
+    pub(super) async fn start_http(&self, listener: TcpListener, app: GuardedApp) -> Serving {
+        let (serving, ended) = watch::channel(());
         let mut running = self.running.lock().await;
+        running.serving = ended;
         running.app = Some(watch::channel(app).0);
         if let Ok(bound) = listener.local_addr() {
             let data_dir = running.shared.data_dir.clone();
@@ -260,6 +271,7 @@ impl ListenerUnits {
             .await;
         }
         running.serve_http(listener).await;
+        Serving(serving)
     }
 
     /// The current SRT listener's completion, for the supervisor.
@@ -696,7 +708,7 @@ impl Running {
         if let Some(bound) = bound {
             self.shared.cast.set_http_bind(bound);
         }
-        let started = HttpListener::start(listener, app.subscribe());
+        let started = HttpListener::start(listener, app.subscribe(), self.serving.clone());
         let Some(mut old) = self.http.replace(started) else {
             return;
         };
@@ -764,7 +776,11 @@ struct HttpListener {
 }
 
 impl HttpListener {
-    fn start(listener: TcpListener, app: watch::Receiver<GuardedApp>) -> Self {
+    fn start(
+        listener: TcpListener,
+        app: watch::Receiver<GuardedApp>,
+        mut serving: watch::Receiver<()>,
+    ) -> Self {
         let (stop, mut stopping) = watch::channel(false);
         let (open, closed) = oneshot::channel();
         let listener = OpenListener {
@@ -773,7 +789,11 @@ impl HttpListener {
         };
         let serving =
             axum::serve(listener, ConnectionApp(app)).with_graceful_shutdown(async move {
-                let _ = stopping.wait_for(|stop| *stop).await;
+                tokio::select! {
+                    _ = stopping.wait_for(|stop| *stop) => {}
+                    // Nothing is ever sent: this ends when the serving future does.
+                    _ = serving.changed() => {}
+                }
             });
         let task = tokio::spawn(async move {
             let _ = serving.await;

@@ -18,13 +18,17 @@
 //!   mapped a private upstream). A missing side simply skips the check.
 //!
 //! The monitor is a cheap, shared, daemon-wide handle (a couple of atomics plus a tiny tally
-//! map). The engine only creates one when `enable_inbound` is on; with inbound off nothing
-//! holds a monitor, so harvesting and counting are entirely absent (see issue #22 task 5).
+//! map). The engine only publishes one while `enable_inbound` is on ([`MonitorReceiver`]); with
+//! inbound off, harvesting and counting are entirely absent (see issue #22 task 5).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// The daemon's current monitor: `None` while inbound serving is off. A running session follows
+/// it, because inbound serving can be turned on or off under that session.
+pub type MonitorReceiver = tokio::sync::watch::Receiver<Option<Arc<ReachabilityMonitor>>>;
 
 /// Aggregates `yourip` observations and counts inbound peers. Cheap to share (`Arc`) across the
 /// outbound harvest path and the inbound listener.
