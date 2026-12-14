@@ -107,6 +107,23 @@ The `reason` on the `[prebuffer]` line tells you why playback started:
 | `EndOfStream` | The source ended during startup. |
 | `Disabled` | Prebuffering is off. |
 
+## The same scene plays twice
+
+(edge) Some broadcasters, after their own source stalls, send the last seconds of the stream
+again and then carry on. Outpace recognises the copy, leaves it out and logs:
+
+```text
+[ace] left out a repeat by the emitter: back_ms=27640 frames=691
+```
+
+This is on by default. Check that [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering)
+isn't set to `0`. Only exact copies from the last 60 seconds are left out: a broadcaster that
+encodes the same scene again, or goes back further, still shows it twice. A stream that keeps
+repeating itself for more than 30 seconds is treated as a loop and shown as it is.
+
+Leaving out a repeat can turn it into a short pause, because the copy was hiding the
+broadcaster's stall. A larger `OUTPACE_PREBUFFER_MS` covers longer stalls.
+
 ## HLS returns 503 during startup
 
 The playlist request waited `OUTPACE_HLS_STARTUP_TIMEOUT_MS` (45 seconds) and fewer than
@@ -139,6 +156,10 @@ Check the stream's `/status` while it stalls:
   Open the stream again.
 - `peers` dropping, or `recovery.upstream_reconnects` and `recovery.stale_teardowns` climbing:
   Outpace is rebuilding the pool after peers disconnected or stopped delivering contiguous media.
+  Each `upstream peer lost (<reason>)` line names the failing phase and cause: `read/...` or
+  `write/...` followed by `closed`, `timeout`, `io(<ErrorKind>)`, `wire`, `protocol` or
+  `infohash_mismatch`; `worker_closed` marks a loss synthesized after the worker exited;
+  `signature_rejected` marks a peer the pool disconnected after a failed source-signature fetch.
 - `harvesting gossip only` during a reconnect means a peer's advertised window ends before the
   resume point. Outpace briefly reads peer and source referrals from that connection, then closes
   it. When no current peer is available, Outpace tries eligible referrals before waiting on

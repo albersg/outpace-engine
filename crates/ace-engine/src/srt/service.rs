@@ -46,27 +46,44 @@ pub(crate) struct SrtService {
     completed: watch::Receiver<bool>,
     #[cfg(feature = "srt")]
     outcome: watch::Receiver<Option<Outcome>>,
+    /// What makes a service opened without listening listen.
+    #[cfg(feature = "srt")]
+    deferred: Option<super::owner::Deferred>,
     #[cfg(feature = "srt")]
     _cleanup: CleanupTracker,
 }
 impl SrtService {
+    #[cfg(all(test, feature = "srt"))]
     pub(crate) async fn start(
         config: Option<PreparedConfig>,
         state: BroadcastState,
     ) -> io::Result<Option<Self>> {
-        let Some(config) = config else {
-            return Ok(None);
-        };
+        match config {
+            Some(config) => Self::open(config, state, true).await.map(Some),
+            None => Ok(None),
+        }
+    }
+    /// Bind the listener and, with `listen`, start accepting. Without it the address may be one
+    /// another service in this process still uses; call [`Self::listen`] once that one closed.
+    pub(crate) async fn open(
+        config: PreparedConfig,
+        state: BroadcastState,
+        listen: bool,
+    ) -> io::Result<Self> {
         #[cfg(not(feature = "srt"))]
         {
-            let _ = (config, state);
+            let _ = (config, state, listen);
             Err(io::Error::other("srt_feature_unavailable"))
         }
         #[cfg(feature = "srt")]
         {
-            let mut native = NativeOwner::start(config)
-                .await
-                .map_err(|_| io::Error::other("srt_native_startup_failed"))?;
+            let failed = |_| io::Error::other("srt_native_startup_failed");
+            let (mut native, deferred) = if listen {
+                (NativeOwner::start(config).await.map_err(failed)?, None)
+            } else {
+                let (native, deferred) = NativeOwner::bound(config).await.map_err(failed)?;
+                (native, Some(deferred))
+            };
             let address = native.local_addr();
             let native_stop = native.stop_signal();
             let cleanup = CleanupTracker::default();
@@ -97,15 +114,27 @@ impl SrtService {
                 driver: control.cancellation_signal(),
             };
             control.transfer();
-            Ok(Some(Self {
+            Ok(Self {
                 stop,
                 address,
                 control: Some(control),
                 completed,
                 outcome,
+                deferred,
                 _cleanup: cleanup,
-            }))
+            })
         }
+    }
+    /// Start accepting on a service that was only bound.
+    pub(crate) async fn listen(&mut self) -> io::Result<()> {
+        #[cfg(feature = "srt")]
+        if let Some(deferred) = self.deferred.take() {
+            deferred
+                .listen()
+                .await
+                .map_err(|_| io::Error::other("srt_listen_failed"))?;
+        }
+        Ok(())
     }
     pub(crate) fn completion_receiver(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         #[cfg(feature = "srt")]

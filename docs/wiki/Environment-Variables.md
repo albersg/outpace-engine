@@ -12,7 +12,8 @@ config file and the image defaults file, and `--set` outranks the variable; see
 [Property Reference](Property-Reference) lists every property with its type and default.
 
 Restart the daemon after any change to a variable. (edge) The same settings can also be changed
-over HTTP while the daemon runs; a few apply at once and the rest at the next start. See
+over HTTP while the daemon runs; some apply at once, the listener settings with a
+[reload](Properties#reloading) and the rest at the next start. See
 [Properties](Properties#changing-properties-over-http) and the
 [Property Reference](Property-Reference). Booleans accept exactly `1`, `true`, `0` or `false`.
 Variables marked "exact `1`" turn on only for the string `1`. **Avail.** says where a variable
@@ -117,6 +118,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_SEED_STORE_BYTES`](Configuration#storage-and-cache) | `store.seed.max_bytes` | 128 MiB | all | Ceiling on retained pieces per stream. |
 | [`OUTPACE_SEED_TTL_SECS`](Configuration#seeding-and-inbound-peers) | `store.seed.ttl_secs` | `300` | all | Safety net that frees seeding data nothing owns. |
 | [`OUTPACE_SESSION_BUFFER`](Configuration#playback-and-startup-buffering) | `stream.session_buffer` | `256` | all | Per-viewer fan-out queue depth. |
+| [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering) | `stream.skip_repeats` | `true` | edge | Leave out live video that the broadcaster sends twice. |
 | [`OUTPACE_SRT_BIND`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.bind` | unset (off) | srt build | SRT ingest address (UDP). |
 | [`OUTPACE_SRT_LATENCY_MS`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.latency_ms` | `120` | srt build | SRT receiver latency, 20–2000 ms. |
 | [`OUTPACE_SRT_MAX_CONNECTIONS`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.max_connections` | `4` | srt build | Simultaneous SRT connections, 1–16. |

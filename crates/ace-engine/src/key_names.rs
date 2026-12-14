@@ -243,6 +243,22 @@ impl ClaimError {
     }
 }
 
+/// The broadcast lost its label to another one ([`Publisher::evict`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Evicted;
+
+/// Whether `claims` has `label` under `broadcast`'s claim `token`.
+fn held_by(
+    claims: &BTreeMap<String, (String, u64)>,
+    broadcast: &str,
+    label: Option<&str>,
+    token: u64,
+) -> bool {
+    claims
+        .get(label.unwrap_or_default())
+        .is_some_and(|(owner, held)| owner == broadcast && *held == token)
+}
+
 /// Publishes the `key:` names of this daemon's broadcasts.
 pub struct Publisher {
     seed: [u8; 32],
@@ -383,6 +399,30 @@ impl Publisher {
         }
     }
 
+    /// Whether `broadcast` still holds `label` under the claim `token`.
+    fn holds(&self, broadcast: &str, label: Option<&str>, token: u64) -> bool {
+        held_by(&self.claims.lock().unwrap(), broadcast, label, token)
+    }
+
+    /// [`Self::sign`] for the claim `token`: `Err(Evicted)` once another broadcast took the
+    /// label over. The claims stay locked while the `seq` is allocated, so every `seq` the new
+    /// holder signs is above any the old one can still publish.
+    fn sign_held(
+        &self,
+        broadcast: &str,
+        token: u64,
+        label: Option<&str>,
+        transport: &[u8],
+        infohash: Option<[u8; 20]>,
+        now: u64,
+    ) -> Result<Option<(MutableItem, u64)>, Evicted> {
+        let claims = self.claims.lock().unwrap();
+        if !held_by(&claims, broadcast, label, token) {
+            return Err(Evicted);
+        }
+        Ok(self.sign(label, transport, infohash, now))
+    }
+
     /// `broadcast`'s key name and publishing status, when it has one.
     pub fn status(&self, broadcast: &str) -> Option<PublishStatus> {
         self.status
@@ -482,14 +522,14 @@ impl Publisher {
 
     /// Publish `broadcast`'s pointer until cancelled: sign, put, then re-put every
     /// `republish`, signing a new pointer once its validity runs low. One timer per broadcast;
-    /// no task besides this one.
+    /// no task besides this one. Ends once the claim `token` ([`Self::claim`]) is evicted.
     pub async fn run(
         self: Arc<Self>,
         broadcast: String,
+        token: u64,
         label: Option<String>,
         transport: Arc<Vec<u8>>,
         infohash: Option<[u8; 20]>,
-        still_held: Box<dyn Fn() -> bool + Send + Sync>,
     ) {
         let label = label.as_deref();
         let mut current: Option<(MutableItem, u64)> = None;
@@ -497,7 +537,7 @@ impl Publisher {
         // Re-signing at once after a stale or conflicting seq, a few times in a row at most.
         let mut immediate = 0;
         loop {
-            if !still_held() {
+            if !self.holds(&broadcast, label, token) {
                 crate::alog!("[keyname] {broadcast}: lost its key label; publishing stopped");
                 return;
             }
@@ -515,7 +555,13 @@ impl Publisher {
                 expires.saturating_sub(now) < self.timings.resign_before.as_secs()
             });
             if resign {
-                current = self.sign(label, &transport, infohash, now);
+                // Evicted since the check above: the next one ends the task.
+                let Ok(signed) =
+                    self.sign_held(&broadcast, token, label, &transport, infohash, now)
+                else {
+                    continue;
+                };
+                current = signed;
             }
             let Some((item, _)) = &current else {
                 crate::alog!(

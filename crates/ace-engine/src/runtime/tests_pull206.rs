@@ -31,7 +31,7 @@ fn state(
         registry,
         seed_registry,
         trackers: vec![],
-        store_bytes: 2 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(2 << 20),
         inbound_peer_port: watch::channel(inbound).1,
     }
 }

@@ -159,7 +159,7 @@ OUTPACE_SRT_PASSPHRASE_FILE="$HOME/.config/outpace/srt.key" \
 | Setting | Default | Notes |
 | --- | --- | --- |
 | `OUTPACE_SRT_BIND` | unset (off) | Numeric UDP address. Setting it in a non-SRT build fails startup. |
-| `OUTPACE_SRT_PASSPHRASE_FILE` | none (required) | Passphrase of 10–79 bytes, without NUL or line breaks (one trailing newline is fine). The file must be a regular file (not a symlink), owned by the daemon user, with no group or other access. It is read once, so restart to change the key. |
+| `OUTPACE_SRT_PASSPHRASE_FILE` | none (required) | Passphrase of 10–79 bytes, without NUL or line breaks (one trailing newline is fine). The file must be a regular file (not a symlink), owned by the daemon user, with no group or other access. It is read when the listener starts, so restart to change the key, or (edge) set `broadcast.ingest.srt.passphrase_file` to a file with another name and [reload](Properties#reloading). |
 | `OUTPACE_SRT_LATENCY_MS` | `120` | 20–2000. SRT receive latency, not an end-to-end guarantee. |
 | `OUTPACE_SRT_MAX_CONNECTIONS` | `4` | 1–16, counting connections that are still opening or closing. |
 
@@ -332,7 +332,11 @@ off by default.
   label (one starting with `_`, say) needs an explicit `key_label`. An empty label (`null` or
   `""`, or `--key-label ""`) gives the bare `key:<public key>`. Two broadcasts never share a
   label: a label is taken when its broadcast is created and freed when it is deleted. An explicit
-  `key_label` always wins over a default one, whichever broadcast came first. Creating a
+  `key_label` always wins over a default one, whichever broadcast came first. (edge) Changing
+  a broadcast's profile with `PATCH /properties` doesn't change its label while it exists: it
+  goes on publishing the one it was created with. One created with an explicit `key_label` keeps
+  it even if its profile drops the label and another profile names it. Delete and recreate the
+  broadcast, or restart the daemon, to apply the new profile's label. Creating a
   broadcast whose label is taken fails with `409 key_label_in_use`; two configured profiles
   whose default labels clash (`Foo` and `foo`) stop startup. A saved broadcast whose label is
   taken still resumes, without a key name.

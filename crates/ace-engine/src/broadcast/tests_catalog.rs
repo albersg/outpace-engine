@@ -138,6 +138,69 @@ async fn off_unless_enabled() {
     registry.shutdown().await.unwrap();
 }
 
+/// `broadcast.catalog_register` is live (#794): switching it on registers a broadcast that is
+/// already announcing, once, and switching it off again leaves the registered id alone.
+#[tokio::test]
+async fn enabling_registers_broadcasts_already_announcing() {
+    let dir = temp_dir();
+    let (registry, calls, _) = registry_with(&dir, vec![Ok(CATALOG_ID)]);
+    let seed = SeedRegistry::new();
+    let bc = registry
+        .mint("synthetic-live", &[], &seed, 8 << 20)
+        .await
+        .unwrap();
+    let (_port_tx, port) = watch::channel(Some(4661));
+    registry
+        .ensure_announcing("synthetic-live", port)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    registry.set_catalog_registration(true);
+    assert_eq!(wait_for_id(&registry, &bc.content_id).await, CATALOG_ID);
+    registry.set_catalog_registration(true);
+    registry.set_catalog_registration(false);
+    registry.set_catalog_registration(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "registered once");
+    assert_eq!(
+        registry.catalog_content_id(&bc.content_id),
+        Some(CATALOG_ID)
+    );
+
+    registry.shutdown().await.unwrap();
+}
+
+/// A broadcast key that cannot be loaded leaves key names off, and the next change loads it.
+#[test]
+fn a_failed_key_load_leaves_key_names_off_until_the_next_change() {
+    let dir = temp_dir();
+    let registry = BroadcastRegistry::with_persist(&dir, CacheType::Memory, PathBuf::new());
+    let config = crate::config::Config {
+        data_dir: dir.to_path_buf(),
+        broadcast_key_names: true,
+        ..Default::default()
+    };
+    let seed = crate::key_names::seed_path(&dir);
+    std::fs::write(&seed, "not a seed").unwrap();
+    super::update_key_names(&registry, &config);
+    assert!(registry.key_publisher.lock().unwrap().is_none());
+    assert_eq!(
+        registry.key_label("my-channel", None),
+        None,
+        "key names stay off"
+    );
+
+    std::fs::remove_file(&seed).unwrap();
+    super::update_key_names(&registry, &config);
+    assert!(registry.key_publisher.lock().unwrap().is_some());
+    assert_eq!(
+        registry.key_label("my-channel", None),
+        Some(Some("my-channel".to_owned()))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn shutdown_cancels_a_pending_retry() {
     let dir = temp_dir();

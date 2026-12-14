@@ -201,6 +201,43 @@ impl Cache {
         Self(Some(inner))
     }
 
+    /// Hold the entries of `old` instead of the present ones, as far as `restore` and the bounds
+    /// allow. Changes nothing when either cache is off. `old` must have released the directory.
+    pub(super) fn adopt(&self, old: &Self, restore: Restore<'_>) {
+        let (Some(inner), Some(old)) = (&self.0, &old.0) else {
+            return;
+        };
+        // Least recently used first, so that what does not fit any more are the oldest.
+        let entries: Vec<(Name, Arc<Entry>)> = {
+            let state = old.state.lock().unwrap();
+            let entry = |name: &Name| Some((name.clone(), Arc::clone(&state.map.get(name)?.0)));
+            state.by_use.values().filter_map(entry).collect()
+        };
+        {
+            let mut state = inner.state.lock().unwrap();
+            state.map.clear();
+            state.by_use.clear();
+            state.bytes = 0;
+        }
+        for (name, entry) in entries {
+            let kept = RecordSet::decode(entry.json.as_bytes())
+                .ok()
+                .and_then(|set| {
+                    restore(
+                        &set,
+                        entry.fetched,
+                        entry.ttl,
+                        entry.source,
+                        entry.stale_limit,
+                    )
+                });
+            if kept.is_some() {
+                inner.insert(name, entry);
+            }
+        }
+        inner.schedule_write();
+    }
+
     /// Whether the cache keeps anything (a capacity above 0).
     pub(super) fn is_enabled(&self) -> bool {
         self.0.is_some()
@@ -305,6 +342,14 @@ impl Cache {
     pub(super) fn flush(&self) {
         if let Some(inner) = &self.0 {
             inner.write();
+        }
+    }
+
+    /// Release the directory and its lock: the cache is in memory only from here on, whatever
+    /// writer is still scheduled. Waits for a write in progress.
+    pub(super) fn close(&self) {
+        if let Some(inner) = &self.0 {
+            *inner.dir.lock().unwrap() = None;
         }
     }
 

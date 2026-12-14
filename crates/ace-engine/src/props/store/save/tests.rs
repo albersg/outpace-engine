@@ -590,6 +590,62 @@ async fn secrets_are_saved_only_from_the_api() {
     assert_eq!(body["written"], json!([]));
 }
 
+/// Saving a held resolver (one naming a token source) does not let it through, not even once
+/// the saved value is the file's own because the API value is gone.
+#[tokio::test]
+async fn a_saved_resolver_with_a_token_source_still_waits_for_a_restart() {
+    const TOKEN: &str = "seed-sentinel-0123456789";
+    let fixture = fixture(Some(""), &[], &[]);
+    let token = fixture.dir.join("key-name.ed25519");
+    std::fs::write(&token, TOKEN).unwrap();
+    let held = format!(
+        "https://collector.example.net token-file={}",
+        token.display()
+    );
+    fixture
+        .patch(json!({ "set": { "discovery.resolvers": [held] } }))
+        .await;
+    let check_held = |read: &JsonValue| {
+        assert_eq!(read["value"], JsonValue::Null, "{read}");
+        assert_eq!(read["pending"]["reason"], "token_source", "{read}");
+        assert_eq!(read["pending"]["effective_set"], false, "{read}");
+        assert!(!read.to_string().contains(TOKEN), "{read}");
+        assert!(!read.to_string().contains("token-file"), "{read}");
+        assert!(fixture.store.effective().resolvers.resolvers.is_empty());
+    };
+    let read = fixture.get("/properties/discovery.resolvers").await;
+    assert_eq!(read["saved"], false, "{read}");
+    check_held(&read);
+
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["written"], json!(["discovery.resolvers"]));
+    assert!(!body.to_string().contains(TOKEN), "{body}");
+    assert!(!fixture.text().contains(TOKEN));
+    let read = fixture.get("/properties/discovery.resolvers").await;
+    assert_eq!(
+        (read["source"].clone(), read["saved"].clone()),
+        (json!("api"), json!(true))
+    );
+    check_held(&read);
+
+    // An unrelated write evaluates everything again.
+    fixture
+        .patch(json!({ "set": { "engine.max_sessions": 3 } }))
+        .await;
+    check_held(&fixture.get("/properties/discovery.resolvers").await);
+    fixture
+        .patch(json!({ "unset": ["discovery.resolvers"] }))
+        .await;
+    let read = fixture.get("/properties/discovery.resolvers").await;
+    assert_eq!(read["source"], "file", "{read}");
+    check_held(&read);
+    fixture
+        .patch(json!({ "set": { "engine.max_sessions": 4 } }))
+        .await;
+    check_held(&fixture.get("/properties/discovery.resolvers").await);
+}
+
 #[tokio::test]
 async fn effective_mode_copies_values_and_paths_restrict_a_save() {
     let fixture = fixture(

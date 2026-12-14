@@ -558,7 +558,7 @@ pub async fn transport_bytes_via_peer_with_policy<S: AsyncRead + AsyncWrite + Un
 /// nonce and checksum checks precede transport decoding for each host. The embedded shared key
 /// matches engine verification but does not establish server-only authenticity; see protocol note 62.
 pub async fn resolve_via_catalog(content_id: &str) -> Result<StreamInfo, ResolveError> {
-    resolve_via_catalog_from(crate::catalog_hosts::current(), content_id).await
+    resolve_via_catalog_from(crate::catalog_hosts::current().endpoints(), content_id).await
 }
 
 async fn resolve_via_catalog_from(
@@ -572,7 +572,7 @@ async fn resolve_via_catalog_from(
 /// Resolve a swarm infohash using the engine's signed, padded-Base64 catalog query.
 /// Authentication precedes decoding; the returned descriptor must bind the requested hash.
 pub async fn resolve_infohash_via_catalog(infohash: &str) -> Result<StreamInfo, ResolveError> {
-    resolve_infohash_via_catalog_from(crate::catalog_hosts::current(), infohash).await
+    resolve_infohash_via_catalog_from(crate::catalog_hosts::current().endpoints(), infohash).await
 }
 
 async fn resolve_infohash_via_catalog_from(
@@ -596,7 +596,7 @@ async fn resolve_infohash_via_catalog_from(
 pub async fn catalog_transport_bytes(content_id: &str) -> Result<Vec<u8>, ResolveError> {
     hex20(content_id)?;
     catalog_lookup_from(
-        crate::catalog_hosts::current(),
+        crate::catalog_hosts::current().endpoints(),
         CatalogTiming::PRODUCTION,
         |endpoint| fetch_catalog_host(endpoint, "pid", content_id, Ok),
     )
@@ -1295,23 +1295,22 @@ fn decode_hex20(hex: &str) -> Option<[u8; 20]> {
     Some(out)
 }
 
-/// Env opt-in to allow fetching transport files from non-global (private/LAN/loopback)
-/// hosts. Default off — the SSRF guard stays closed for normal use. Intended for
-/// controlled self-hosted or test swarms on a private network, and mirrors
-/// [`crate::discover::TrackerPolicy`]'s `OUTPACE_TRACKER_ALLOW_NON_GLOBAL`.
-fn allow_non_global_transport() -> bool {
-    allow_non_global_transport_value(
-        crate::config_env::var("OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT")
-            .ok()
-            .as_deref(),
-    )
+/// The process-wide opt-in to fetch transport files from non-global (private/LAN/loopback)
+/// hosts. Off until the engine installs `discovery.transport_allow_non_global`
+/// (`OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT=1`), so the SSRF guard stays closed for normal use.
+/// Intended for controlled self-hosted or test swarms on a private network, and mirrors
+/// [`crate::discover::TrackerPolicy`].
+static TRANSPORT_ALLOW_NON_GLOBAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set the process-wide transport-fetch opt-in. Takes effect at the next transport fetch.
+pub fn set_transport_allow_non_global(allow: bool) {
+    TRANSPORT_ALLOW_NON_GLOBAL.store(allow, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Pure parse of the `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` value: only `Some("1")` allows;
-/// anything else (including unset, `"0"`, or `"true"`) denies. Mirrors
-/// [`crate::discover::TrackerPolicy::from_env_value`].
-fn allow_non_global_transport_value(value: Option<&str>) -> bool {
-    value == Some("1")
+/// Whether the process allows transport-file fetches from non-global hosts now.
+pub fn allow_non_global_transport() -> bool {
+    TRANSPORT_ALLOW_NON_GLOBAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // Retain the existing inline policy tests without duplicating the shared classifier.
@@ -1453,18 +1452,6 @@ mod tests {
             camouflaged.contains(&format!("\r\nUser-Agent: {}\r\n", identity.user_agent)),
             "{camouflaged}"
         );
-    }
-
-    #[test]
-    fn transport_non_global_env_value_parses_to_deny_unless_exactly_one() {
-        // Pure parse, no env mutation. Mirrors TrackerPolicy::from_env_value (#118): only the
-        // exact value "1" opts in. Note this is stricter than the daemon's general boolean gates
-        // (which also accept "true") -- "true" here denies, matching the sibling tracker knob.
-        assert!(!allow_non_global_transport_value(None));
-        assert!(!allow_non_global_transport_value(Some("0")));
-        assert!(!allow_non_global_transport_value(Some("true")));
-        assert!(!allow_non_global_transport_value(Some("")));
-        assert!(allow_non_global_transport_value(Some("1")));
     }
 
     fn vod_transport(pieces_bytes: usize, length: Option<i64>, multifile: bool) -> Vec<u8> {

@@ -66,27 +66,24 @@ impl Drop for OwnedChild {
         let _ = self.0.wait();
     }
 }
-pub(super) fn bounded_command(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    // All output files are private and capped even if a child fails noisily.
-    unsafe {
-        command.pre_exec(|| {
-            libc::umask(0o077);
-            let limit = libc::rlimit {
-                rlim_cur: 1 << 20,
-                rlim_max: 1 << 20,
-            };
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        });
-    }
-    command.stdin(Stdio::null());
+/// FFmpeg with a private umask and a 1 MiB limit on each file it writes, in case a child fails
+/// noisily. `sh` sets them because `pre_exec` would make the standard library call `fork`, whose
+/// libsrt child handler can wait for ever on a lock another SRT thread held. Without it
+/// `posix_spawn` runs no such handler.
+pub(super) fn bounded_ffmpeg() -> Command {
+    let mut command = Command::new("sh");
+    command
+        // `ulimit -f` counts 512-byte blocks.
+        .args([
+            "-c",
+            "umask 077 && ulimit -f 2048 && exec ffmpeg \"$@\"",
+            "ffmpeg",
+        ])
+        .stdin(Stdio::null());
+    command
 }
 async fn decode(capture: &Path, artifacts: &Artifacts) -> Result<(usize, u64), String> {
-    let mut command = Command::new("ffmpeg");
+    let mut command = bounded_ffmpeg();
     command
         .args([
             "-hide_banner",
@@ -116,7 +113,6 @@ async fn decode(capture: &Path, artifacts: &Artifacts) -> Result<(usize, u64), S
         .arg(artifacts.path("audio.pcm"))
         .stdout(Stdio::null())
         .stderr(artifacts.file("decoder.log"));
-    bounded_command(&mut command);
     let mut child = OwnedChild(command.spawn().map_err(|e| e.to_string())?);
     let status = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -150,7 +146,7 @@ fn publish(
     log: &str,
 ) -> io::Result<OwnedChild> {
     let url = format!("srt://{}?mode=caller&streamid={name}&passphrase=synthetic-loopback-passphrase&pkt_size=1316&connect_timeout=1000", address);
-    let mut command = Command::new("ffmpeg");
+    let mut command = bounded_ffmpeg();
     command
         .args([
             "-hide_banner",
@@ -191,7 +187,6 @@ fn publish(
         ])
         .stdout(Stdio::null())
         .stderr(artifacts.file(log));
-    bounded_command(&mut command);
     Ok(OwnedChild(command.spawn()?))
 }
 
@@ -215,7 +210,7 @@ async fn generated_srt_reaches_signed_peer_http_body_and_decoded_video_audio() {
         registry: registry.clone(),
         seed_registry: seed.clone(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     };
     let prepared = SrtConfig {
@@ -445,7 +440,7 @@ async fn generated_srt_reconnect_and_restart_preserve_identity_and_monotone_inde
         registry: registry.clone(),
         seed_registry: SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     };
     let prepared = SrtConfig {
@@ -539,7 +534,7 @@ async fn generated_srt_reconnect_and_restart_preserve_identity_and_monotone_inde
         registry: reloaded.clone(),
         seed_registry: seed,
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     };
     let prepared = SrtConfig {

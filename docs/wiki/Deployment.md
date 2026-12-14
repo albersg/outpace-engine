@@ -13,8 +13,9 @@ The HTTP API has **no authentication**, and some of its routes change state:
 - starting and stopping support sources;
 - (edge) changing settings with `PATCH /properties`: anyone who can reach the API can, for
   example, turn off the `Host` check, lift the session cap or switch routes on and off, and
-  probe whether local files exist. Other changes are stored but not applied until they are
-  saved to the config file with `POST /properties/save` and the engine restarts, which can then
+  probe whether local files exist. With `POST /engine/reload` they can also move the API, RTMP,
+  SRT or peer listener to other interfaces and turn on port mapping or the resolver relay. Other changes
+  are stored but not applied until they are saved to the config file with `POST /properties/save` and the engine restarts, which can then
   run a local binary of the caller's choosing. See the warning on
   [Properties](Properties#changing-properties-over-http).
 
@@ -87,6 +88,13 @@ services:
     healthcheck:
       test: ["CMD", "/usr/local/bin/outpace", "healthcheck"]
 ```
+
+(edge) Use the same override if you change `http.bind` and [reload](Properties#reloading) the
+running container: `outpace healthcheck` follows the new address, while the `curl` check keeps
+asking port 6878. Docker's published ports don't follow either, so inside a container it is
+usually better to leave the listen addresses alone and change the port mappings. To apply an
+edited config file without recreating the container, run
+`docker compose kill --signal=HUP outpace`.
 
 ### Passing other settings
 
@@ -285,7 +293,8 @@ sc.exe start outpace
     hold it open. Remove their read access if that matters.
 - Settings also come from the service's `Environment` registry value: one `NAME=value` per
   entry, separated by `\0`, and these win over the config file. Restart the service after
-  changing either:
+  changing either (edge: for the config file, `POST /engine/reload` with `reread_file` can be
+  [enough](Properties#reloading)):
 
 ```powershell
 reg add HKLM\SYSTEM\CurrentControlSet\Services\outpace /v Environment /t REG_MULTI_SZ `

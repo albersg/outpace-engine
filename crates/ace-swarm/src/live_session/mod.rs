@@ -38,7 +38,7 @@ pub type StoreFactory = std::sync::Arc<dyn Fn([u8; 20]) -> crate::store::PieceSt
 
 use crate::discover::{DiscoveryOptions, MAX_DISCOVERY_PEERS};
 use crate::listen::SeedRegistry;
-use crate::reachability::ReachabilityMonitor;
+use crate::reachability::MonitorReceiver;
 #[cfg(test)]
 use crate::scheduler::PeerAssignment;
 use crate::scheduler::{ActivePeers, Scheduler};
@@ -147,6 +147,8 @@ pub struct LiveSeedOptions {
     pub store_factory: StoreFactory,
     pub enabled: bool,
     pub prefetch_pieces: u64,
+    /// Leave out stretches the emitter sent before (#826).
+    pub skip_repeats: bool,
     pub live_recovery: LiveRecoveryOptions,
     pub warm_peers: WarmPeerCache,
 }
@@ -247,6 +249,75 @@ pub(super) enum PeerCommand {
     Stop,
 }
 
+/// Classification of the `PeerError` that ended a peer session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerLossCause {
+    Closed,
+    Timeout,
+    Io(std::io::ErrorKind),
+    Wire,
+    Protocol,
+    InfohashMismatch,
+}
+
+impl PeerLossCause {
+    fn of(error: &ace_peer::PeerError) -> Self {
+        match error {
+            ace_peer::PeerError::Closed => Self::Closed,
+            ace_peer::PeerError::Timeout => Self::Timeout,
+            ace_peer::PeerError::Io(error) => Self::Io(error.kind()),
+            ace_peer::PeerError::Wire(_) => Self::Wire,
+            ace_peer::PeerError::Protocol(_) => Self::Protocol,
+            ace_peer::PeerError::InfohashMismatch => Self::InfohashMismatch,
+        }
+    }
+}
+
+impl std::fmt::Display for PeerLossCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("closed"),
+            Self::Timeout => f.write_str("timeout"),
+            Self::Io(kind) => write!(f, "io({kind:?})"),
+            Self::Wire => f.write_str("wire"),
+            Self::Protocol => f.write_str("protocol"),
+            Self::InfohashMismatch => f.write_str("infohash_mismatch"),
+        }
+    }
+}
+
+/// Why a peer session ended: the failing phase plus the error classification, or a
+/// loss synthesized from a worker that exited or was aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerLossReason {
+    Read(PeerLossCause),
+    Write(PeerLossCause),
+    WorkerClosed,
+    /// The pool disconnected a peer itself after a failed source-signature fetch.
+    SignatureRejected,
+}
+
+impl PeerLossReason {
+    pub(super) fn read(error: &ace_peer::PeerError) -> Self {
+        Self::Read(PeerLossCause::of(error))
+    }
+
+    pub(super) fn write(error: &ace_peer::PeerError) -> Self {
+        Self::Write(PeerLossCause::of(error))
+    }
+}
+
+impl std::fmt::Display for PeerLossReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(cause) => write!(f, "read/{cause}"),
+            Self::Write(cause) => write!(f, "write/{cause}"),
+            Self::WorkerClosed => f.write_str("worker_closed"),
+            Self::SignatureRejected => f.write_str("signature_rejected"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum PeerEvent {
     Message {
@@ -257,13 +328,16 @@ pub(super) enum PeerEvent {
     Lost {
         peer_id: u64,
         addr: SocketAddrV4,
+        reason: PeerLossReason,
     },
 }
 
 impl PeerEvent {
     pub(super) fn is_current(&self, peers: &BTreeMap<u64, PeerRuntime>) -> bool {
         let (peer_id, addr) = match self {
-            Self::Message { peer_id, addr, .. } | Self::Lost { peer_id, addr } => (peer_id, addr),
+            Self::Message { peer_id, addr, .. } | Self::Lost { peer_id, addr, .. } => {
+                (peer_id, addr)
+            }
         };
         peers.get(peer_id).is_some_and(|peer| peer.addr == *addr)
     }
@@ -307,7 +381,7 @@ pub struct LiveSessionInputs {
     pub counters: LiveCounters,
     pub seed: LiveSeedOptions,
     pub discovery: PeerDiscovery,
-    pub reachability: Option<Arc<ReachabilityMonitor>>,
+    pub reachability: Option<MonitorReceiver>,
     pub initial_run: Option<DiscoveryRun>,
 }
 
@@ -329,7 +403,7 @@ pub(super) async fn follow_live_session(
     peers_served: Arc<AtomicU32>,
     seed: SeedConfig,
     discovery: PeerDiscovery,
-    reachability: Option<Arc<ReachabilityMonitor>>,
+    reachability: Option<MonitorReceiver>,
 ) {
     follow_live_session_with_run(LiveSessionInputs {
         info,
@@ -667,8 +741,8 @@ pub(super) struct Continuity {
     /// Delivery cursor: every piece before it has had all of its output sent to the
     /// source channel. Lags `reasm.next_needed()` while output is still in the actor.
     delivered: Option<u64>,
-    resync_credit: Vec<(std::ops::Range<usize>, Arc<OutputCredit>)>,
-    resync_tail: usize,
+    resync_credit: continuity::CreditTrack,
+    repeat_credit: continuity::CreditTrack,
     output_ceiling: Option<u64>,
     output_clock: OutputBudgetClock,
     first_output: FirstOutput,
@@ -686,7 +760,12 @@ pub(super) struct Continuity {
     pub(super) live_recovery: LiveRecoveryConfig,
     pub(super) reasm: PieceReassembler,
     pub(super) resync: ace_media::mpegts::TsResync,
+    /// Leaves out what the emitter sends again (#826); `None` passes it on.
+    pub(super) repeats: Option<ace_media::repeat::RepeatFilter>,
     output_gate: ace_media::mpegts::KeyframeGate,
+    /// The open gate, and its unreported discontinuity, from before a piece skip. It comes
+    /// back if an emitter's repeat leads to where the output stopped.
+    interrupted_gate: Option<(ace_media::mpegts::KeyframeGate, bool)>,
     pub(super) transport_recovery: Option<TransportRecovery>,
     discontinuity_pending: bool,
     pub(super) scheduler: Scheduler,

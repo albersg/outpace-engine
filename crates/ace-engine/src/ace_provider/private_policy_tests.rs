@@ -117,9 +117,9 @@ fn private_provider_builders_cannot_restore_public_advertisement() {
         .with_inbound_announce_port_receiver(port)
         .with_reachability(Some(Arc::new(ReachabilityMonitor::new())))
         .with_cache(CacheType::Memory, PathBuf::new());
-    assert_eq!(provider.discovery_announce_port(), 0);
+    assert_eq!(discovery_port(&provider.announce_peer_port), 0);
     assert_eq!(provider.seeder_announce_port(), None);
-    assert!(provider.reachability.is_none());
+    assert!(provider.reachability.borrow().is_none());
 }
 
 #[tokio::test]

@@ -287,6 +287,24 @@ impl PortMapHandle {
             let _ = task.await;
         }
     }
+
+    /// [`Self::shutdown`], giving up after `limit`: the task is then aborted, so it never
+    /// deletes a mapping made later for the same external port. `false` when it was. An
+    /// abandoned mapping ends with its lease.
+    pub async fn shutdown_within(mut self, limit: Duration) -> bool {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let Some(mut task) = self.task.take() else {
+            return true;
+        };
+        if tokio::time::timeout(limit, &mut task).await.is_ok() {
+            return true;
+        }
+        task.abort();
+        let _ = task.await;
+        false
+    }
 }
 
 impl Drop for PortMapHandle {
@@ -399,11 +417,23 @@ async fn run_port_mapping(
         _ = &mut shutdown_rx => return,
         active = establish(&cfg, &attempts, &status_tx) => active,
     };
-    let Some(active) = active else {
+    let Some(mut active) = active else {
         status_tx.send_modify(|s| s.state = PortMapState::Failed);
         crate::alog!("[portmap] no backend could map the inbound port; continuing NAT-bound");
         return;
     };
+    // The gateway has the mapping from here on, so a shutdown must delete it, also one that
+    // arrives while the gateway is asked for its address.
+    let stopped = tokio::select! {
+        biased;
+        _ = &mut shutdown_rx => true,
+        () = active.learn_external_ip() => false,
+    };
+    if stopped {
+        let external_port = active.endpoint().external_port;
+        remove_mapping(active, &cfg, external_port).await;
+        return;
+    }
 
     let endpoint = active.endpoint();
     crate::alog!(
@@ -445,6 +475,15 @@ fn effective_lease(endpoint: &MappedEndpoint) -> Duration {
     }
 }
 
+async fn remove_mapping(active: ActiveMapping, cfg: &PortMapConfig, external_port: u16) {
+    match active.remove(cfg).await {
+        Ok(()) => crate::alog!("[portmap] removed mapping for external port {external_port}"),
+        Err(e) => crate::alog!(
+            "[portmap] failed to remove mapping for external port {external_port}: {e}"
+        ),
+    }
+}
+
 /// Refresh the mapping before its lease expires; delete it on shutdown signal.
 async fn renewal_loop(
     mut active: ActiveMapping,
@@ -462,16 +501,7 @@ async fn renewal_loop(
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => {
-                match active.remove(&cfg).await {
-                    Ok(()) => crate::alog!(
-                        "[portmap] removed mapping for external port {}",
-                        endpoint.external_port
-                    ),
-                    Err(e) => crate::alog!(
-                        "[portmap] failed to remove mapping for external port {}: {e}",
-                        endpoint.external_port
-                    ),
-                }
+                remove_mapping(active, &cfg, endpoint.external_port).await;
                 return;
             }
             _ = tokio::time::sleep_until(expires_at) => {
@@ -519,6 +549,13 @@ enum ActiveMapping {
     Fake(MappedEndpoint),
     #[cfg(test)]
     FakeRenewFailure(MappedEndpoint),
+    /// A gateway that maps the port and never answers when asked for its address. The flag is
+    /// set when the mapping is removed.
+    #[cfg(test)]
+    FakeNoIp(
+        MappedEndpoint,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ),
 }
 
 impl ActiveMapping {
@@ -531,7 +568,9 @@ impl ActiveMapping {
                 crab_nat::PortMappingType::NatPmp => "natpmp",
             },
             #[cfg(test)]
-            ActiveMapping::Fake(ep) | ActiveMapping::FakeRenewFailure(ep) => ep.backend,
+            ActiveMapping::Fake(ep)
+            | ActiveMapping::FakeRenewFailure(ep)
+            | ActiveMapping::FakeNoIp(ep, _) => ep.backend,
         }
     }
 
@@ -552,7 +591,20 @@ impl ActiveMapping {
             #[cfg(test)]
             ActiveMapping::Fake(ep) => ep.clone(),
             #[cfg(test)]
-            ActiveMapping::FakeRenewFailure(ep) => ep.clone(),
+            ActiveMapping::FakeRenewFailure(ep) | ActiveMapping::FakeNoIp(ep, _) => ep.clone(),
+        }
+    }
+
+    /// Ask the gateway for its external address where the mapping did not come with one. Best
+    /// effort: a failure does not fail the mapping.
+    async fn learn_external_ip(&mut self) {
+        match self {
+            ActiveMapping::Upnp(a) => a.external_ip = a.gateway.get_external_ip().await.ok(),
+            ActiveMapping::NatPmp(_) => {}
+            #[cfg(test)]
+            ActiveMapping::FakeNoIp(..) => std::future::pending().await,
+            #[cfg(test)]
+            ActiveMapping::Fake(_) | ActiveMapping::FakeRenewFailure(_) => {}
         }
     }
 
@@ -564,7 +616,7 @@ impl ActiveMapping {
                 .await
                 .map_err(|e| PortMapError::NatPmp(e.to_string())),
             #[cfg(test)]
-            ActiveMapping::Fake(_) => Ok(()),
+            ActiveMapping::Fake(_) | ActiveMapping::FakeNoIp(..) => Ok(()),
             #[cfg(test)]
             ActiveMapping::FakeRenewFailure(_) => {
                 Err(PortMapError::Upnp("injected renewal failure".into()))
@@ -581,6 +633,11 @@ impl ActiveMapping {
                 .map_err(|(e, _)| PortMapError::NatPmp(e.to_string())),
             #[cfg(test)]
             ActiveMapping::Fake(_) | ActiveMapping::FakeRenewFailure(_) => Ok(()),
+            #[cfg(test)]
+            ActiveMapping::FakeNoIp(_, removed) => {
+                removed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
         }
     }
 }
@@ -673,14 +730,11 @@ impl MapAttempt for UpnpMapper {
             .await
             .map_err(|e| PortMapError::Upnp(e.to_string()))?;
 
-        // Best-effort external IP; failure here does not fail the mapping.
-        let external_ip = gateway.get_external_ip().await.ok();
-
         Ok(ActiveMapping::Upnp(Box::new(UpnpActive {
             gateway,
             local_addr,
             external_port,
-            external_ip,
+            external_ip: None,
             lease: Duration::from_secs(u64::from(cfg.lease_seconds)),
         })))
     }
@@ -1047,6 +1101,30 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
             .await
             .expect("shutdown must not wait for in-flight discovery");
+    }
+
+    // A gateway that mapped the port and then hangs on the address query: the mapping exists, so
+    // a shutdown has to delete it.
+    #[tokio::test]
+    async fn shutdown_during_the_address_query_removes_the_mapping() {
+        struct NoIp(Arc<std::sync::atomic::AtomicBool>, MappedEndpoint);
+        #[async_trait::async_trait]
+        impl MapAttempt for NoIp {
+            fn name(&self) -> &'static str {
+                "no-ip"
+            }
+            async fn attempt(&self, _cfg: &PortMapConfig) -> Result<ActiveMapping, PortMapError> {
+                Ok(ActiveMapping::FakeNoIp(self.1.clone(), self.0.clone()))
+            }
+        }
+        let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempt = NoIp(removed.clone(), test_endpoint(8621));
+        let handle = spawn_with_attempts(test_cfg(), vec![Box::new(attempt)]);
+        // Let the task reach the query; nothing announces that.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(handle.endpoint().is_none());
+        assert!(handle.shutdown_within(Duration::from_secs(2)).await);
+        assert!(removed.load(Ordering::SeqCst));
     }
 
     // When every backend fails, the background task ends without an endpoint and the handle's

@@ -51,23 +51,26 @@ pub(super) async fn peer_worker_with_stats<S>(
                             if piece < request_floor.load(Ordering::Relaxed) {
                                 break;
                             }
-                            if session.send(&chunk_request(piece as u32, chunk)).await.is_err() {
-                                let _ = events.send(PeerEvent::Lost { peer_id, addr }).await;
+                            if let Err(error) = session.send(&chunk_request(piece as u32, chunk)).await {
+                                let reason = PeerLossReason::write(&error);
+                                let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
                                 return;
                             }
                         }
                     }
                     Some(PeerCommand::Send(msg)) => {
-                        if session.send(&msg).await.is_err() {
-                            let _ = events.send(PeerEvent::Lost { peer_id, addr }).await;
+                        if let Err(error) = session.send(&msg).await {
+                            let reason = PeerLossReason::write(&error);
+                            let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
                             return;
                         }
                         stats.observe_sent(&msg);
                     }
                     Some(PeerCommand::LiveHave(piece)) => {
                         let frame = ace_wire::live_codec::live_have_frame(piece);
-                        if session.send_frame(&frame).await.is_err() {
-                            let _ = events.send(PeerEvent::Lost { peer_id, addr }).await;
+                        if let Err(error) = session.send_frame(&frame).await {
+                            let reason = PeerLossReason::write(&error);
+                            let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
                             return;
                         }
                     }
@@ -84,8 +87,9 @@ pub(super) async fn peer_worker_with_stats<S>(
                             return;
                         }
                     }
-                    Err(_) => {
-                        let _ = events.send(PeerEvent::Lost { peer_id, addr }).await;
+                    Err(error) => {
+                        let reason = PeerLossReason::read(&error);
+                        let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
                         return;
                     }
                 }

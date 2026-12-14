@@ -386,7 +386,9 @@ with no shell, package manager or `curl`. It is about a fifth of the size of the
 
 - It runs as user and group `10001`, so a bind-mounted data directory must be writable by that
   ID.
-- Its built-in health check runs `outpace healthcheck`, because there is no `curl`. In Compose,
+- Its built-in health check runs [`outpace healthcheck`](Command-Line#outpace-healthcheck),
+  because there is no `curl`. (edge) It probes the address the daemon listens on now, also after a
+  [reload](Properties#reloading) moved it. In Compose,
   override the health check (see [Deployment](Deployment#docker-compose)).
 - You can't extend it with `apt`. To add FFmpeg, start from the Debian image.
 - Everything else matches the Debian image: environment, image defaults file, ports, volume

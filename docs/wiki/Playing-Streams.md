@@ -454,8 +454,8 @@ the status route answers `404`: read the `error` from the start response itself.
 | `no_space` | `507` | VOD only, with the disk cache: the file doesn't fit in the free space on the cache disk, or the disk filled during the download. `message` gives the required and available sizes. See [VOD free-space check](Configuration#vod-free-space-check). |
 | `internal` | `404` (`502` for VOD; see below for audio normalisation) | Any other failure. The daemon log shows how far the start got. |
 
-The VOD routes also refuse a file selector (see [Multi-file VOD](#multi-file-vod)) with the same
-JSON body and one of these codes:
+The VOD routes also refuse a file selector (see [Multi-file VOD](#multi-file-vod)) or a segment
+size with the same JSON body and one of these codes:
 
 | `code` | Status | Meaning |
 | --- | --- | --- |
@@ -463,6 +463,7 @@ JSON body and one of these codes:
 | `invalid_file_index` | `400` | `index` isn't one plain non-negative decimal number, or appears twice. |
 | `file_index_out_of_range` | `404` | `index` is past the last file (a single-file VOD has only file `0`). |
 | `padding_file` | `404` | `index` names a padding entry, which isn't content. |
+| `invalid_segment_packets` | `400` | `segment_packets` in a segment URL isn't one plain decimal number that `stream.hls.segment_packets` could hold (at least `3`), or appears twice. |
 
 When [live audio normalisation](HLS-Output#audio-normalisation) fails before a continuous
 MPEG-TS stream (`/streams/<network>/<id>` or `.ts`) is ready, so before any response headers are
@@ -490,10 +491,17 @@ every piece before sending it:
 | --- | --- |
 | `GET /vod/ace/cid:<id>` | The whole file, with `Content-Length` and `Accept-Ranges: bytes`. Single byte ranges (`206`) work, so players can seek. An unsatisfiable range gives `416`. |
 | `GET /vod/ace/cid:<id>/manifest.m3u8` | A static HLS playlist for the file. |
-| `GET /vod/ace/cid:<id>/seg/<n>.ts` | One verified HLS segment. The playlist lists these as relative `./seg/<n>.ts` URLs. |
+| `GET /vod/ace/cid:<id>/seg/<n>.ts` | One verified HLS segment. The playlist lists these as relative `./seg/<n>.ts?segment_packets=<p>` URLs. |
 
 Each route also takes `?index=<n>` to pick one file of a multi-file torrent; see
 [Multi-file VOD](#multi-file-vod).
+
+`segment_packets` in a segment URL is the segment size, in 188-byte TS packets, that the playlist
+was made with. A player that started before
+[`stream.hls.segment_packets`](Properties#what-takes-effect-at-once) changed therefore keeps
+getting the segments its playlist lists, even after a long pause. Use the URLs as the
+playlist gives them. A segment URL without the parameter still works: it uses the size the VOD was
+opened with, or the current one if the VOD was opened again since.
 
 For a VOD using automatic peer discovery, Outpace reuses discovered peers across range reads.
 If they cannot supply a piece during playback or a seek, Outpace looks for peers once more and
@@ -535,7 +543,7 @@ mpv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567/
 ```
 
 - Lengths, `206` ranges and `416` are relative to the selected file. Its HLS playlist carries
-  the same `?index=<n>` into every segment URL.
+  the same `index=<n>` into every segment URL.
 - Only the pieces covering the requested bytes are downloaded and verified. A piece shared by
   two neighbouring files is downloaded once and reused from the cache. A range that needs to
   download pieces can delay later requests for other files in the same torrent.

@@ -5,8 +5,8 @@ same settings as dotted [properties](Properties) in a TOML config file or `--set
 line. This page lists every setting the daemon reads by topic: each **Setting** cell names the
 variable and, under it, the property. The [Environment Variables](Environment-Variables) page
 lists the same settings A to Z, and the [Property Reference](Property-Reference) lists every
-property with its type, default and whether a change over HTTP applies at once or at the next
-start.
+property with its type, default and whether a change over HTTP applies at once, with a reload or
+at the next start.
 
 ## How settings are applied
 
@@ -18,12 +18,20 @@ start.
   [Properties](Properties#where-a-value-comes-from). `outpace config show` prints where each
   value comes from.
 - **Read at startup.** The config file, the environment and `--set` are read once; restart the
-  daemon after changing them. With Docker Compose, recreate the container
+  daemon after changing them. (edge) For the config file a
+  [reload](Properties#reloading) can be enough: `POST /engine/reload` with `reread_file`, or
+  `SIGHUP`, reads it again. With Docker Compose, recreate the container
   (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
-  (edge) `PATCH /properties` changes a few settings while the daemon runs (the `Host` check,
-  media CORS, the compat, search, cast and metrics routes, managed HLS origins and
-  `OUTPACE_MAX_SESSIONS`) and keeps every other change until the next start. The
-  [Property Reference](Property-Reference) marks each property `now` or `restart`.
+  (edge) `PATCH /properties` changes some settings while the daemon runs (the `Host` check,
+  media CORS, the compat, search, cast and metrics routes, managed HLS origins,
+  `OUTPACE_MAX_SESSIONS`, the buffering, recovery, HLS, timeshift and audio settings of streams
+  started afterwards, the inbound peer limits, the seed store bounds and reaper, the shared
+  timeshift budget, the VOD disk reserve, the discovery and broadcast policy such as catalog
+  hosts, resolvers and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`).
+  Changes to the listeners (the HTTP, RTMP, SRT, peer and relay addresses and their settings, and
+  port mapping) wait for [`POST /engine/reload`](Properties#reloading), and every other change for
+  the next start. [Properties](Properties#what-takes-effect-at-once) lists them. The
+  [Property Reference](Property-Reference) marks each property `now`, `reload` or `restart`.
   `POST /properties/save` writes those changes to the config file, so they apply after a
   restart too, unless an environment variable or `--set` still sets them: those win over the
   file at the next start, and the save response lists them under `shadowed`. See
@@ -71,12 +79,14 @@ These settings decide what the daemon exposes to the network. Change them delibe
 > **Warning:** the HTTP API has no authentication, and (edge) anyone who can reach it can
 > change settings with `PATCH /properties`. In this version that can turn off the `Host`
 > check, change media CORS, the session cap, the direct TS startup timeout, which compat,
-> search, cast and metrics routes are served and whether the origin-HLS relay accepts new
-> requests (the full list is under
-> [What takes effect at once](Properties#what-takes-effect-at-once)), and probe whether local
-> files exist. Changes to any other property are stored but not applied, until the caller saves
-> them with `POST /properties/save`: the next start then applies them, which can mean running
-> a local binary (`stream.audio.ffmpeg_path`) or changing where the engine writes. Keep `OUTPACE_BIND`
+> search, cast and metrics routes are served, whether the origin-HLS relay accepts new
+> requests, how new streams are buffered, packaged and converted, the inbound peer limits, and
+> the memory and disk bounds of the seed store, timeshift history and VOD downloads (the full
+> list is under [What takes effect at once](Properties#what-takes-effect-at-once)), probe
+> whether local files exist, and run any local binary at once: turning audio conversion on with
+> `stream.audio.ffmpeg_path` runs that program to check it. Changes to any other property are
+> stored but not applied, until the caller saves them with `POST /properties/save`: the next
+> start then applies them, which can mean changing where the engine writes. Keep `OUTPACE_BIND`
 > on loopback, or put the API behind a reverse proxy with authentication, unless every host
 > that can reach it is trusted. Web pages on other origins can't send these changes while the
 > `Host` check is on. A DNS-rebinding page counts as the API's own origin, so the `Host` check
@@ -240,7 +250,8 @@ peers stall. The defaults favour smooth playback over a fast start.
 | `OUTPACE_PREBUFFER_BYTES`<br>`stream.prebuffer.max_bytes` | `134217728` (128 MiB) | bytes, at least `188` | all | Hard cap on the startup queue. Reaching it releases playback early. |
 | `OUTPACE_PREBUFFER_TIMEOUT_MS`<br>`stream.prebuffer.timeout_ms` | `15000` | ms, at least `1` when prebuffering is on | all | Longest wait, counted from the **first media byte**, before releasing whatever is queued. A short live window degrades to a shorter buffer, not a failure. It is absolute: source gaps don't restart it. |
 | `OUTPACE_PREFETCH_PIECES`<br>`stream.prefetch_pieces` | unset (automatic) | pieces | all | How far behind the live edge to start. When unset it is derived from the prebuffer target and the advertised bitrate, or 32 pieces if the bitrate is unknown. Leave unset unless you are debugging. |
-| `OUTPACE_SESSION_BUFFER`<br>`stream.session_buffer` | `256` | messages, at least `1` | all | Per-viewer fan-out queue depth. Lower it (for example `64`) on small devices. A viewer that falls this far behind skips ahead and sees a discontinuity. |
+| `OUTPACE_SKIP_REPEATS`<br>`stream.skip_repeats` | `true` | boolean | edge | Leave out live video that the broadcaster sends a second time, which some do after their own source stalls. Only exact copies of video from the last 60 seconds are left out. The copy no longer refills the player's buffer, so if the new video is late, the player pauses instead of showing the same scene again. `0` passes repeats on. See [The same scene plays twice](Troubleshooting#the-same-scene-plays-twice). |
+| `OUTPACE_SESSION_BUFFER`<br>`stream.session_buffer` | `256` | messages, at least `1` and (edge) at most `1048576` | all | Per-viewer fan-out queue depth. Lower it (for example `64`) on small devices. A viewer that falls this far behind skips ahead and sees a discontinuity. |
 
 ### Live recovery (advanced)
 
@@ -288,7 +299,7 @@ Off by default. Turning either switch on requires FFmpeg; see
 | --- | --- | --- | --- | --- |
 | `OUTPACE_HLS_AUDIO_NORMALIZE`<br>`stream.audio.hls_normalize` | `false` | boolean | all | Convert AC-3 or MPEG audio to ADTS AAC for live HLS only. E-AC-3 and LATM-AAC conversion is edge-only until a numbered release. |
 | `OUTPACE_LIVE_AUDIO_NORMALIZE`<br>`stream.audio.live_normalize` | `false` | boolean | all | Convert once per source, before TS, HLS and support fan-out. Takes over from the HLS-only switch when both are on. |
-| `OUTPACE_FFMPEG_PATH`<br>`stream.audio.ffmpeg_path` | `ffmpeg` | path or name on `PATH` | all | The FFmpeg executable. Resolved once at startup and only used when a switch above is on. |
+| `OUTPACE_FFMPEG_PATH`<br>`stream.audio.ffmpeg_path` | `ffmpeg` | path or name on `PATH` | all | The FFmpeg executable. Resolved and tested at startup, and (edge) again by a `PATCH /properties` that turns a switch above on or changes the path while one is on. Only used when a switch above is on. |
 
 ## Timeshift
 
@@ -322,7 +333,7 @@ See [Broadcasting](Broadcasting).
 | `OUTPACE_BROADCAST_OPTIONS`<br>`broadcast.options` | `{}` | JSON object, at most 64 names and 262144 bytes | all | Per-broadcast title, bitrate, piece size, quality and categories, applied when a broadcast identity is created. From v1.5.0, also `register`, which opts one broadcast into catalog registration when it is created or resumed (ignored in private peer mode). |
 | `OUTPACE_BROADCAST_SOURCES`<br>`broadcast.sources` | `{}` | JSON object, at most 64 names and 256 KiB | all | HTTP(S) MPEG-TS sources to pull from and broadcast at startup. URLs can contain tokens, so treat this as a secret. An explicitly empty value is an error. |
 | `OUTPACE_BROADCAST_CATALOG_REGISTER`<br>`broadcast.catalog_register` | `false` | boolean | 1.3.0 | Register each public broadcast with the AceStream catalog, as the original engine does, so its catalog `acestream://` id plays on stock clients. Sends the transport descriptor to the catalog operator. Ignored in private peer mode. When off, broadcasts can still opt in one at a time (from v1.5.0): `outpace broadcast <name> --register`, `POST /broadcast/<name>/register` or a profile's `register` key. Turning the flag off doesn't clear such a saved choice. See [Broadcasting](Broadcasting#registering-with-the-acestream-catalog). |
-| `OUTPACE_BROADCAST_KEY_NAMES`<br>`broadcast.key_names` | `false` | boolean | 1.5.0 | Give every broadcast a self-certifying `key:` name, published in the BitTorrent DHT and kept across restarts. The ed25519 seed is created as `key-name.ed25519` in the data directory (owner-only) on first use; an unreadable or world-readable seed stops startup. Ignored in private peer mode. When off, broadcasts can still opt in one at a time: `outpace broadcast <name> --key-name` or a profile's `key_name`/`key_label`. See [Broadcasting](Broadcasting#key-names). |
+| `OUTPACE_BROADCAST_KEY_NAMES`<br>`broadcast.key_names` | `false` | boolean | 1.5.0 | Give every broadcast a self-certifying `key:` name, published in the BitTorrent DHT and kept across restarts. The ed25519 seed is created as `key-name.ed25519` in the data directory (owner-only) on first use; an unreadable or world-readable seed stops startup. (edge) Turned on over `PATCH /properties`, it loads the seed then. A seed it cannot load is logged as `[keyname] key names stay off` instead, and tried again at the next change to `broadcast.key_names` or `broadcast.options`. Ignored in private peer mode. When off, broadcasts can still opt in one at a time: `outpace broadcast <name> --key-name` or a profile's `key_name`/`key_label`. See [Broadcasting](Broadcasting#key-names). |
 | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`<br>`broadcast.sources_allow_non_global` | off | exact `1` | all | Let broadcast pull sources use private, loopback, CGNAT and IPv6 ULA addresses. Link-local and cloud-metadata addresses stay blocked. |
 | `OUTPACE_TRACKERS`<br>`discovery.trackers` | built-in public tracker | comma-separated URLs, at most 64 kept | all | Trackers written into **new** broadcast descriptors and used for their announcements. When set, it fully replaces the default. Outpace itself only announces to lowercase `udp://` entries. Existing broadcasts keep the trackers they were created with. From v1.5.0 the entries are also asked, after the built-in tracker, when this daemon or `outpace play` resolves a content id through `OUTPACE_BEP9_CONTENT_ID_FALLBACK`. |
 | `OUTPACE_SRT_BIND`<br>`broadcast.ingest.srt.bind` | unset (off) | numeric socket address | srt build | Turns on the SRT listener (UDP), for example `127.0.0.1:9000`. Starting a non-SRT build with this set fails. |
@@ -468,6 +479,10 @@ catalog isn't.
   swarm) ends that start with the catalog's answer instead of the saved copy.
 - A fresh catalog answer always wins and replaces the saved copy, because live infohashes
   change.
+- (edge) `PATCH /properties` can change `discovery.descriptor_fallback_entries` while the daemon
+  runs. A lower bound drops the oldest saved copies at once; `0` turns the fallback off
+  (nothing is used or saved, and the saved copies wait on disk); a later non-zero value turns it
+  back on.
 - The first start that falls back still waits for every catalog host to fail. Hosts that
   refuse connections fail at once; hosts that drop packets take about 6 seconds with the
   built-in list (see [Catalog hosts](#catalog-hosts)).
@@ -546,6 +561,8 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   host start at once. A healthy host answers in well under a second, so a
   reachable first host is normally the only one asked. A blocked host delays the next one by
   at most 0.75 seconds: the fifth host in a list starts at most 3 seconds after the first.
+- (edge) `PATCH /properties` can change `discovery.catalog_hosts` while the daemon runs: the
+  next lookup uses the new list, and a lookup already running keeps the hosts it started with.
 - Each host gets at most 4 seconds and the whole lookup at most 16 seconds. When every
   built-in host drops packets, the lookup gives up after about 6 seconds. Up to 8 hosts
   are asked at once, one request each. The `[catalog] lookup failed on every host:` log line
@@ -560,9 +577,10 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   so a slow connection attempt may use the time available to subsequent addresses.
 - The daemon and `outpace play` both read the list, and their startup log shows the number
   of configured hosts. Private peer mode skips the list because it never contacts the catalog.
-- The first custom list installed at startup applies to the whole process. Restart Outpace
-  to change or remove it. When embedding Outpace, later runtime instances share that list,
-  even if created with the default configuration.
+- A custom list applies to the whole process. Restart Outpace to change or remove it, or
+  (edge) change `discovery.catalog_hosts` with `PATCH /properties`
+  ([Properties](Properties#what-takes-effect-at-once)). When embedding Outpace, later runtime
+  instances share that list, even if created with the default configuration.
 - Stream search and broadcast catalog registration use other services and ignore it.
 - If every host fails, a readable HTTP `200` reply that fails catalog validation, an
   authenticated malformed descriptor or a mismatched swarm counts as a rejection. For a live

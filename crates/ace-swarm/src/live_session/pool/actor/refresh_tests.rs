@@ -587,6 +587,7 @@ impl Fixture {
                 store_factory: Arc::new(move |_| PieceStore::new(piece_length, chunk_length, 4096)),
                 enabled: false,
                 prefetch_pieces: PREFETCH,
+                skip_repeats: true,
                 live_recovery: policy,
                 warm_peers: WarmPeerCache::memory(),
             },

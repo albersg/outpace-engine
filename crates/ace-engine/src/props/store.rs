@@ -9,14 +9,25 @@
 //! is not installed, and a property reaches the engine only through the targets this store
 //! publishes to.
 //!
-//! In this step the published properties are the `http_guards` scope (Host guard, media CORS,
+//! The published properties ([`WIRED`]) are the `http_guards` scope (Host guard, media CORS,
 //! the compat, search, cast and metrics route gates, `compat.ts_startup_timeout_ms` and the
-//! origin-HLS switches) and `engine.max_sessions` ([`WIRED`]). Every other change is stored
-//! and reported as pending until the next start. Before wired changes are published, the
-//! configuration the engine would then run (its effective values with those changes) is
-//! checked too. If that fails, the wired changes are added one at a time, greedily in
-//! [`WIRED`] order, and the ones that cannot run yet are held as pending with `blocked_by`
-//! naming the pending properties they need ([`blockers`]); the others still apply.
+//! origin-HLS switches), `engine.max_sessions`, the `session` scope (the `stream.*` values
+//! new sessions, HLS packagers and relay leases copy when they are created,
+//! [`crate::session_policy`]), the shared HLS history budget, the inbound peer limits, the seed
+//! store bounds, reaper TTL and VOD disk reserve, the discovery policy (the non-global opt-ins,
+//! catalog hosts, resolvers and attesters, the descriptor fallback bound), the broadcast policy
+//! (source destinations, profiles, catalog registration, key names) and
+//! `diagnostics.seed_debug`. A change to audio conversion runs the FFmpeg preflight as part of
+//! validation, so a broken `stream.audio.ffmpeg_path` is refused, never half applied.
+//!
+//! A change to a property of a listener unit ([`reload::UNITS`]) is stored and stays pending
+//! until `POST /engine/reload` or `SIGHUP` applies it ([`reload`]); every other change waits for
+//! the next start. Before wired changes are published, the configuration the engine would then
+//! run (its effective values with those changes) is checked too. If that fails, the wired changes
+//! are added one at a time, greedily in [`WIRED`] order, and the ones that cannot run yet are
+//! held as pending with `blocked_by` naming the pending properties they need ([`blockers`]); the
+//! others still apply. A reload unit whose pending values cannot run yet is held the same way, as
+//! a whole.
 //!
 //! Reads never wait for the writer: they clone the `Arc` of the last committed state.
 
@@ -24,10 +35,12 @@ use super::api::{apply_fields, Snapshot};
 use super::layers::{raw_value, Layers, Setting, Source};
 use super::{DefaultValue, Prop, PROPS};
 use crate::config::Config;
+use crate::hls_audio::PreparedNormalizer;
 use crate::http::guards::HttpGuards;
+use crate::session_policy::SessionPolicy;
 use ace_swarm::config_env::{self, Overlay};
 use serde_json::{json, Map, Value as JsonValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -50,27 +63,159 @@ pub static WIRED: &[&Prop] = &[
     &super::STREAM_ORIGIN_HLS_AS_TS,
     &super::CAST_ENABLED,
     &super::DIAGNOSTICS_METRICS_ENABLED,
+    // The session scope: read when a session, packager or relay lease is created.
+    &super::STREAM_SESSION_BUFFER,
+    &super::STREAM_PREFETCH_PIECES,
+    &super::STREAM_SKIP_REPEATS,
+    &super::STREAM_PREBUFFER_DURATION_MS,
+    &super::STREAM_PREBUFFER_MAX_BYTES,
+    &super::STREAM_PREBUFFER_TIMEOUT_MS,
+    &super::STREAM_RECOVERY_REQUEST_TIMEOUT_MS,
+    &super::STREAM_RECOVERY_STALE_UPSTREAM_TIMEOUT_MS,
+    &super::STREAM_RECOVERY_REQUEST_CHECK_INTERVAL_MS,
+    &super::STREAM_RECOVERY_MAX_ACTIVE_UPSTREAMS,
+    &super::STREAM_RECOVERY_MAX_PARALLEL_CONNECT,
+    &super::STREAM_RECOVERY_MAX_PIECE_ADVANCE,
+    &super::STREAM_RECOVERY_MAX_REASM_PIECES_AHEAD,
+    &super::STREAM_HLS_SEGMENT_PACKETS,
+    &super::STREAM_HLS_WINDOW_SEGMENTS,
+    &super::STREAM_HLS_SEGMENT_DURATION_MS,
+    &super::STREAM_HLS_STARTUP_SEGMENTS,
+    &super::STREAM_HLS_STARTUP_TIMEOUT_MS,
+    &super::STREAM_HLS_HISTORY_MAX_SECONDS,
+    &super::STREAM_HLS_HISTORY_MAX_BYTES,
+    &super::STREAM_AUDIO_HLS_NORMALIZE,
+    &super::STREAM_AUDIO_LIVE_NORMALIZE,
+    &super::STREAM_AUDIO_FFMPEG_PATH,
+    &super::STREAM_HLS_HISTORY_TOTAL_BYTES,
+    &super::PEER_INBOUND_MAX_CONNECTIONS,
+    &super::PEER_INBOUND_MAX_PER_STREAM,
+    &super::PEER_INBOUND_MAX_UNCHOKED,
+    &super::STORE_SEED_MAX_BYTES,
+    &super::STORE_SEED_RETENTION_SECS,
+    &super::STORE_SEED_TTL_SECS,
+    &super::STORE_VOD_DISK_RESERVE_BYTES,
+    &super::DIAGNOSTICS_SEED_DEBUG,
+    &super::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL,
+    &super::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL,
+    &super::DISCOVERY_CATALOG_HOSTS,
+    &super::DISCOVERY_DESCRIPTOR_FALLBACK_ENTRIES,
+    &super::DISCOVERY_RESOLVERS,
+    &super::DISCOVERY_RESOLVER_ATTESTERS,
+    &super::BROADCAST_SOURCES_ALLOW_NON_GLOBAL,
+    &super::BROADCAST_OPTIONS,
+    &super::BROADCAST_CATALOG_REGISTER,
+    &super::BROADCAST_KEY_NAMES,
 ];
 
 fn is_wired(prop: &Prop) -> bool {
     WIRED.iter().any(|wired| wired.path == prop.path)
 }
 
-/// How a change to `prop` applies in this build, derived from [`WIRED`]: `"now"` for a
-/// property a `PATCH /properties` applies to the running engine, `"restart"` for one whose
-/// change stays pending until the next start. The registry's `apply` class is the planned
-/// behaviour; this is the current one.
+/// Whether the configured `discovery.resolvers` value waits for a restart although the
+/// property is wired: it names a `token-file` or `token-env` and either comes from the API
+/// layer or differs from the value the engine started with (an API value saved to the config
+/// file, then unset). Applied at once, it would send the named local file or variable (the
+/// broadcast key's seed file, say) as a bearer token to a resolver an API caller picked. Such a
+/// value stays pending, as every change did before resolvers applied live: only a restart
+/// applies it. The value from the config file, the environment or `--set` that the engine
+/// started with applies again at once.
+fn token_held(
+    layers: &Layers,
+    configured_raw: &[Option<OsString>],
+    startup: &Option<OsString>,
+) -> bool {
+    let prop = &super::DISCOVERY_RESOLVERS;
+    let configured = &configured_raw[index_of(prop)];
+    configured
+        .as_ref()
+        .is_some_and(|raw| names_token_source(&raw.to_string_lossy()))
+        && (layers.api.contains_key(prop.path) || configured != startup)
+}
+
+/// Whether a `discovery.resolvers` value has a `token-file=` or `token-env=` option.
+fn names_token_source(raw: &str) -> bool {
+    raw.split(',').any(|entry| {
+        entry.split_ascii_whitespace().skip(1).any(|option| {
+            option
+                .split_once('=')
+                .is_some_and(|(key, _)| matches!(key, "token-file" | "token-env"))
+        })
+    })
+}
+
+/// Whether a change to `prop` applies to the running engine: wired, and not held by
+/// [`token_held`] (`held`).
+fn applies_now(prop: &Prop, held: bool) -> bool {
+    is_wired(prop) && !(held && prop.path == super::DISCOVERY_RESOLVERS.path)
+}
+
+/// How a change to `prop` applies in this build: `"now"` for a property a `PATCH /properties`
+/// applies to the running engine ([`WIRED`]), `"reload"` for one `POST /engine/reload` applies
+/// ([`reload::unit_of`]), `"restart"` for one whose change stays pending until the next start.
+/// The registry's `apply` class is the planned behaviour; this is the current one. One value of
+/// a `"now"` property can still wait for a restart: a `discovery.resolvers` value set through the
+/// API that names a token source ([`token_held`]).
 pub fn applies(prop: &Prop) -> &'static str {
     if is_wired(prop) {
         "now"
+    } else if reload::unit_of(prop).is_some() {
+        "reload"
     } else {
         "restart"
     }
 }
 
+/// Whether the API layer sets `prop`, which is wired or belongs to a reload unit, while
+/// `effective` runs a value the layers do not describe (an embedder's [`Config`], or a
+/// process-wide setting it installed). The environment forms can be equal then, `false` and
+/// unset for one, so they alone would miss that the explicit value still has to be applied. A
+/// reload secret is never compared ([`State::unapplied`] marks it).
+fn overrides_inherited(
+    prop: &Prop,
+    held: bool,
+    layers: &Layers,
+    configured: &Config,
+    effective: &Config,
+) -> bool {
+    (applies_now(prop, held) || (reload::unit_of(prop).is_some() && !prop.flags.secret()))
+        && layers.api.contains_key(prop.path)
+        && differs(prop, configured, effective)
+}
+
+/// Whether `prop` differs between `a` and `b`. The registry's `get` reports a non-empty list or
+/// map only as set, so those compare the fields [`apply_wired`] copies, and the relay's
+/// attestation key is compared by its public half. `relay.tokens_file` never differs here: the
+/// tokens it adds are kept together with `relay.tokens`, and comparing those would confirm a
+/// guessed token.
+fn differs(prop: &Prop, a: &Config, b: &Config) -> bool {
+    use super::*;
+    match prop.path {
+        path if path == HTTP_ALLOWED_HOSTS.path => a.allowed_hosts != b.allowed_hosts,
+        path if path == HTTP_MEDIA_CORS_ORIGINS.path => {
+            a.media_cors_origins != b.media_cors_origins
+        }
+        path if path == DISCOVERY_CATALOG_HOSTS.path => a.catalog_hosts != b.catalog_hosts,
+        path if path == DISCOVERY_RESOLVERS.path => a.resolvers.resolvers != b.resolvers.resolvers,
+        path if path == DISCOVERY_RESOLVER_ATTESTERS.path => {
+            a.resolvers.attesters != b.resolvers.attesters
+        }
+        path if path == BROADCAST_OPTIONS.path => a.broadcast_options != b.broadcast_options,
+        path if path == RELAY_ATTESTATION_KEY_FILE.path => {
+            let key = |c: &Config| {
+                let relay = c.relay.as_ref()?;
+                Some(relay.attestation.as_ref()?.public())
+            };
+            key(a) != key(b)
+        }
+        _ => (prop.get)(a) != (prop.get)(b),
+    }
+}
+
 /// Copy [`WIRED`] property `prop`'s field from `next` into `effective`. Only a property whose
-/// value changes is copied, so a field the running configuration set without any layer (an
-/// embedder's [`Config`]) is never reset to what the environment parses to.
+/// value changes, or that the API sets explicitly ([`overrides_inherited`]), is copied, so a
+/// field the running configuration set without any layer (an embedder's [`Config`]) is never
+/// reset to what the environment parses to.
 fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
     use super::*;
     match prop.path {
@@ -95,6 +240,129 @@ fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
         path if path == STREAM_ORIGIN_HLS_AS_TS.path => effective.hls_as_ts = next.hls_as_ts,
         path if path == CAST_ENABLED.path => effective.enable_cast = next.enable_cast,
         path if path == DIAGNOSTICS_METRICS_ENABLED.path => effective.metrics = next.metrics,
+        path if path == STREAM_SESSION_BUFFER.path => {
+            effective.session_buffer = next.session_buffer
+        }
+        path if path == STREAM_PREFETCH_PIECES.path => {
+            effective.prefetch_pieces = next.prefetch_pieces
+        }
+        path if path == STREAM_SKIP_REPEATS.path => effective.skip_repeats = next.skip_repeats,
+        path if path == STREAM_PREBUFFER_DURATION_MS.path => {
+            effective.startup_buffer.target_ms = next.startup_buffer.target_ms
+        }
+        path if path == STREAM_PREBUFFER_MAX_BYTES.path => {
+            effective.startup_buffer.max_bytes = next.startup_buffer.max_bytes
+        }
+        path if path == STREAM_PREBUFFER_TIMEOUT_MS.path => {
+            effective.startup_buffer.timeout_ms = next.startup_buffer.timeout_ms
+        }
+        path if path == STREAM_RECOVERY_REQUEST_TIMEOUT_MS.path => {
+            effective.live_recovery.request_timeout_ms = next.live_recovery.request_timeout_ms
+        }
+        path if path == STREAM_RECOVERY_STALE_UPSTREAM_TIMEOUT_MS.path => {
+            effective.live_recovery.stale_upstream_timeout_ms =
+                next.live_recovery.stale_upstream_timeout_ms
+        }
+        path if path == STREAM_RECOVERY_REQUEST_CHECK_INTERVAL_MS.path => {
+            effective.live_recovery.request_check_interval_ms =
+                next.live_recovery.request_check_interval_ms
+        }
+        path if path == STREAM_RECOVERY_MAX_ACTIVE_UPSTREAMS.path => {
+            effective.live_recovery.max_active_upstreams = next.live_recovery.max_active_upstreams
+        }
+        path if path == STREAM_RECOVERY_MAX_PARALLEL_CONNECT.path => {
+            effective.live_recovery.max_parallel_connect = next.live_recovery.max_parallel_connect
+        }
+        path if path == STREAM_RECOVERY_MAX_PIECE_ADVANCE.path => {
+            effective.live_recovery.max_piece_advance = next.live_recovery.max_piece_advance
+        }
+        path if path == STREAM_RECOVERY_MAX_REASM_PIECES_AHEAD.path => {
+            effective.live_recovery.max_reasm_pieces_ahead =
+                next.live_recovery.max_reasm_pieces_ahead
+        }
+        path if path == STREAM_HLS_SEGMENT_PACKETS.path => {
+            effective.hls.segment_packets = next.hls.segment_packets
+        }
+        path if path == STREAM_HLS_WINDOW_SEGMENTS.path => {
+            effective.hls.window_segments = next.hls.window_segments
+        }
+        path if path == STREAM_HLS_SEGMENT_DURATION_MS.path => {
+            effective.hls.segment_duration_ms = next.hls.segment_duration_ms
+        }
+        path if path == STREAM_HLS_STARTUP_SEGMENTS.path => {
+            effective.hls.startup_segments = next.hls.startup_segments
+        }
+        path if path == STREAM_HLS_STARTUP_TIMEOUT_MS.path => {
+            effective.hls.startup_timeout_ms = next.hls.startup_timeout_ms
+        }
+        path if path == STREAM_HLS_HISTORY_MAX_SECONDS.path => {
+            effective.hls_history.max_seconds = next.hls_history.max_seconds
+        }
+        path if path == STREAM_HLS_HISTORY_MAX_BYTES.path => {
+            effective.hls_history.max_bytes = next.hls_history.max_bytes
+        }
+        path if path == STREAM_AUDIO_HLS_NORMALIZE.path => {
+            effective.hls_audio.normalize = next.hls_audio.normalize
+        }
+        path if path == STREAM_AUDIO_LIVE_NORMALIZE.path => {
+            effective.live_audio_normalize = next.live_audio_normalize
+        }
+        path if path == STREAM_AUDIO_FFMPEG_PATH.path => {
+            effective.hls_audio.ffmpeg_path = next.hls_audio.ffmpeg_path.clone()
+        }
+        path if path == STREAM_HLS_HISTORY_TOTAL_BYTES.path => {
+            effective.hls_history.global_max_bytes = next.hls_history.global_max_bytes
+        }
+        path if path == PEER_INBOUND_MAX_CONNECTIONS.path => {
+            effective.max_inbound_peers = next.max_inbound_peers
+        }
+        path if path == PEER_INBOUND_MAX_PER_STREAM.path => {
+            effective.max_inbound_per_stream = next.max_inbound_per_stream
+        }
+        path if path == PEER_INBOUND_MAX_UNCHOKED.path => {
+            effective.max_unchoked = next.max_unchoked
+        }
+        path if path == STORE_SEED_MAX_BYTES.path => {
+            effective.seed_store_bytes = next.seed_store_bytes
+        }
+        path if path == STORE_SEED_RETENTION_SECS.path => {
+            effective.seed_retention_secs = next.seed_retention_secs
+        }
+        path if path == STORE_SEED_TTL_SECS.path => effective.seed_ttl_secs = next.seed_ttl_secs,
+        path if path == STORE_VOD_DISK_RESERVE_BYTES.path => {
+            effective.vod_disk_reserve_bytes = next.vod_disk_reserve_bytes
+        }
+        path if path == DIAGNOSTICS_SEED_DEBUG.path => effective.seed_debug = next.seed_debug,
+        path if path == DISCOVERY_TRACKER_ALLOW_NON_GLOBAL.path => {
+            effective.tracker_allow_non_global = next.tracker_allow_non_global
+        }
+        path if path == DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL.path => {
+            effective.transport_allow_non_global = next.transport_allow_non_global
+        }
+        path if path == DISCOVERY_CATALOG_HOSTS.path => {
+            effective.catalog_hosts = next.catalog_hosts.clone()
+        }
+        path if path == DISCOVERY_DESCRIPTOR_FALLBACK_ENTRIES.path => {
+            effective.descriptor_fallback_entries = next.descriptor_fallback_entries
+        }
+        path if path == DISCOVERY_RESOLVERS.path => {
+            effective.resolvers.resolvers = next.resolvers.resolvers.clone()
+        }
+        path if path == DISCOVERY_RESOLVER_ATTESTERS.path => {
+            effective.resolvers.attesters = next.resolvers.attesters.clone()
+        }
+        path if path == BROADCAST_SOURCES_ALLOW_NON_GLOBAL.path => {
+            effective.allow_non_global_broadcast_source = next.allow_non_global_broadcast_source
+        }
+        path if path == BROADCAST_OPTIONS.path => {
+            effective.broadcast_options = next.broadcast_options.clone()
+        }
+        path if path == BROADCAST_CATALOG_REGISTER.path => {
+            effective.broadcast_catalog_register = next.broadcast_catalog_register
+        }
+        path if path == BROADCAST_KEY_NAMES.path => {
+            effective.broadcast_key_names = next.broadcast_key_names
+        }
         path => unreachable!("{path} is not wired"),
     }
 }
@@ -107,16 +375,82 @@ pub struct Targets {
     pub origin_hls: Option<Arc<crate::origin_hls::OriginHls>>,
     pub hls_as_ts: Option<Arc<crate::hls_as_ts::HlsAsTs>>,
     pub ace_sessions: Option<Arc<crate::http::AceSessionStore>>,
+    /// The `session` scope the provider, the manager and the origin relay read.
+    pub session: Option<watch::Sender<Arc<SessionPolicy>>>,
+    /// Inbound limits (`peer.inbound.max_*`), read at the next accept, admission and rechoke.
+    pub seeds: Option<ace_swarm::listen::SeedRegistry>,
+    /// Seed store bounds, the VOD reserve and the reaper TTL (`store.seed.*`,
+    /// `store.vod_disk_reserve_bytes`).
+    pub store: Option<Arc<crate::store_policy::StorePolicy>>,
+    /// The broadcast registry: source policy, profiles, catalog registration, key names.
+    pub broadcasts: Option<Arc<crate::broadcast::BroadcastRegistry>>,
+    /// The playback provider's resolvers, replaced as a whole when they change.
+    pub resolvers: Option<crate::resolvers::SharedResolvers>,
+    /// The playback provider's descriptor fallback store, resized in place.
+    pub(crate) descriptor_fallback:
+        Option<crate::ace_provider::descriptor_fallback::DescriptorFallback>,
+    /// Publish the process-wide settings ([`crate::runtime::publish_process_policy`]): catalog
+    /// hosts, the tracker and transport opt-ins and detailed seeding logs. Off in tests, which
+    /// share one process.
+    pub process: bool,
 }
 
+/// A change to the prepared FFmpeg that [`Targets::publish`] installs: `None` keeps the one
+/// the published session policy holds, `Some` replaces it (`Some(None)` when conversion is off).
+type NormalizerChange = Option<Option<PreparedNormalizer>>;
+
 impl Targets {
-    /// Make the running engine use `config`'s wired values.
-    fn publish(&self, config: &Config) {
+    /// Make the running engine use `config`'s wired values, moving from `previous`. Work that
+    /// rebuilds state (resolvers, profiles, the key-name publisher) runs only when its values
+    /// changed.
+    fn publish(&self, previous: &Config, config: &Config, normalizer: NormalizerChange) {
+        if let Some(session) = &self.session {
+            let normalizer = normalizer.unwrap_or_else(|| session.borrow().normalizer().cloned());
+            session.send_replace(Arc::new(SessionPolicy::from_config(config, normalizer)));
+        }
+        if self.process {
+            crate::runtime::publish_process_policy(previous, config);
+        }
+        if let Some(fallback) = &self.descriptor_fallback {
+            fallback.set_capacity(config.descriptor_fallback_entries);
+        }
+        if let Some(resolvers) = &self.resolvers {
+            if previous.resolvers != config.resolvers {
+                let replacement =
+                    crate::resolvers::Resolvers::replacing(&config.resolvers, &resolvers.current());
+                replacement.log_configuration();
+                resolvers.replace(Arc::new(replacement));
+            }
+        }
+        if let Some(registry) = &self.broadcasts {
+            registry.set_source_policy(ace_swarm::http_fetch::FetchPolicy {
+                allow_non_global: config.allow_non_global_broadcast_source,
+            });
+            if previous.broadcast_options != config.broadcast_options {
+                registry.set_options(config.broadcast_options.clone());
+            }
+            // A private-mode daemon never publishes descriptors to the public catalog.
+            registry.set_catalog_registration(
+                config.broadcast_catalog_register && !config.peer_policy.is_private(),
+            );
+            if previous.broadcast_key_names != config.broadcast_key_names
+                || previous.broadcast_options != config.broadcast_options
+            {
+                crate::broadcast::update_key_names(registry, config);
+            }
+        }
         if let Some(guards) = &self.guards {
             guards.send_replace(Arc::new(HttpGuards::from_config(config)));
         }
         if let Some(manager) = &self.manager {
             manager.set_max_sessions(config.max_sessions);
+            manager.set_history_total_bytes(config.hls_history.global_max_bytes);
+        }
+        if let Some(seeds) = &self.seeds {
+            seeds.set_inbound_policy(crate::runtime::inbound_policy_from_config(config));
+        }
+        if let Some(store) = &self.store {
+            store.apply(config);
         }
         if let Some(relay) = &self.origin_hls {
             relay.set_accepting(config.managed_hls);
@@ -173,6 +507,8 @@ pub enum PatchError {
     RevisionConflict(u64),
     /// The candidate configuration is invalid: `{"path", "code", "message"}` entries.
     Validation(Vec<JsonValue>),
+    /// A reload is running.
+    ReloadInProgress,
     /// Validation could not run (its task panicked).
     Internal,
 }
@@ -184,6 +520,12 @@ pub struct PropertyStore {
     env: Env,
     targets: Targets,
     file_io: save::FileIo,
+    /// True from an accepted reload to its end; writes, saves and reloads are refused meanwhile.
+    reloading: watch::Sender<bool>,
+    /// The running listener units, attached when serving starts.
+    units: std::sync::OnceLock<std::sync::Weak<dyn reload::Units>>,
+    /// The units a failed reload left without a listener. Every reload tries them again.
+    stopped: std::sync::Mutex<BTreeSet<&'static str>>,
 }
 
 /// One committed revision.
@@ -198,11 +540,20 @@ struct State {
     configured: Arc<Config>,
     effective: Arc<Config>,
     snapshot: Arc<Snapshot>,
-    /// Each held wired property and the pending properties it waits for ([`blockers`]).
+    /// Each held wired property, and each property of a held reload unit, with the pending
+    /// properties it waits for ([`blockers`], [`reload::held_units`]).
     blocked: BTreeMap<&'static str, Vec<&'static str>>,
     /// The API-layer value each property was last saved with ([`save`]). Cleared by any
     /// write to the property, so a secret reads `saved` only for a value this process saved.
     saved: BTreeMap<&'static str, Option<OsString>>,
+    /// The `discovery.resolvers` value the engine started with, for [`token_held`].
+    startup_resolvers: Option<OsString>,
+    /// Whether [`token_held`] holds the configured `discovery.resolvers` value.
+    token_held: bool,
+    /// Secrets of reload units set or unset through the API since their unit last reloaded. They are
+    /// pending whatever their value, so the pending lists never tell whether a guess matched the
+    /// running secret.
+    unapplied: BTreeSet<&'static str>,
 }
 
 /// One consistent view of a committed revision.
@@ -224,10 +575,59 @@ impl State {
             || (matches!(prop.default, DefaultValue::Derived(_))
                 && self.configured_raw[index].is_none()
                 && (prop.get)(&self.configured) != (prop.get)(&self.effective))
-            || (prop.flags.secret() && !is_wired(prop) && self.layers.api.contains_key(prop.path))
+            || overrides_inherited(
+                prop,
+                self.token_held,
+                &self.layers,
+                &self.configured,
+                &self.effective,
+            )
+            || (prop.flags.secret()
+                && !applies_now(prop, self.token_held)
+                && match reload::unit_of(prop) {
+                    Some(_) => self.unapplied.contains(prop.path),
+                    None => self.layers.api.contains_key(prop.path),
+                })
     }
 
-    /// What held wired property `prop` waits for: empty when it is not held.
+    /// The pending fields of `prop` ([`pending_fields`]), with `"reason": "token_source"` for a
+    /// value held by [`token_held`].
+    fn pending_fields(&self, prop: &Prop) -> Map<String, JsonValue> {
+        let mut entry = Map::new();
+        entry.insert("needs".into(), self.needs(prop).into());
+        apply_fields(prop, &mut entry, "unit");
+        let blocked_by = self.blocked_by(prop);
+        if !blocked_by.is_empty() {
+            entry.insert("blocked_by".into(), json!(blocked_by));
+        }
+        if !applies_now(prop, self.token_held) && is_wired(prop) {
+            entry.insert("reason".into(), "token_source".into());
+        }
+        entry
+    }
+
+    /// What applies pending property `prop`: `"reload"` when the next reload does, else
+    /// `"restart"`. A held property waits for a reload only when everything it waits for does.
+    fn needs(&self, prop: &Prop) -> &'static str {
+        let reloads = |path: &'static str| {
+            super::by_path(path).is_some_and(|prop| {
+                reload::unit_of(prop).is_some() && !self.blocked.contains_key(prop.path)
+            })
+        };
+        let by_reload = match self.blocked.get(prop.path) {
+            Some(blocked_by) => {
+                !blocked_by.is_empty() && blocked_by.iter().all(|path| reloads(path))
+            }
+            None => reload::unit_of(prop).is_some(),
+        };
+        if by_reload {
+            "reload"
+        } else {
+            "restart"
+        }
+    }
+
+    /// What held property `prop` waits for: empty when it is not held.
     fn blocked_by(&self, prop: &Prop) -> &[&'static str] {
         self.blocked.get(prop.path).map_or(&[], Vec::as_slice)
     }
@@ -238,7 +638,7 @@ impl State {
             return None;
         }
         let prop = PROPS[index];
-        let mut entry = pending_fields(prop, self.blocked_by(prop));
+        let mut entry = self.pending_fields(prop);
         if prop.flags.secret() {
             entry.insert("effective".into(), JsonValue::Null);
             entry.insert(
@@ -276,19 +676,6 @@ impl State {
     }
 }
 
-/// `needs`, the registry's apply class (with `unit` for a reload property, as in design
-/// section 4.3) and, when held, `blocked_by`. Nothing applies a pending change before the next
-/// start in this build: there is no reload yet.
-fn pending_fields(prop: &Prop, blocked_by: &[&'static str]) -> Map<String, JsonValue> {
-    let mut entry = Map::new();
-    entry.insert("needs".into(), "restart".into());
-    apply_fields(prop, &mut entry, "unit");
-    if !blocked_by.is_empty() {
-        entry.insert("blocked_by".into(), json!(blocked_by));
-    }
-    entry
-}
-
 impl PropertyStore {
     /// A store over `layers` (whose API layer should be empty), the running `config`, the
     /// environment `env` and the publish `targets`.
@@ -305,6 +692,7 @@ impl PropertyStore {
         file_io: save::FileIo,
     ) -> Arc<Self> {
         let raw = raws(&layers, &env);
+        let startup_resolvers = raw[index_of(&super::DISCOVERY_RESOLVERS)].clone();
         let config = Arc::new(config);
         let mut state = State {
             revision: 0,
@@ -316,6 +704,9 @@ impl PropertyStore {
             snapshot: Arc::new(Snapshot::empty()),
             blocked: BTreeMap::new(),
             saved: BTreeMap::new(),
+            startup_resolvers,
+            token_held: false,
+            unapplied: BTreeSet::new(),
         };
         state.build_snapshot(&env);
         Arc::new(Self {
@@ -324,6 +715,9 @@ impl PropertyStore {
             env,
             targets,
             file_io,
+            reloading: watch::channel(false).0,
+            units: std::sync::OnceLock::new(),
+            stopped: std::sync::Mutex::default(),
         })
     }
 
@@ -371,10 +765,33 @@ impl PropertyStore {
         self.state().effective.clone()
     }
 
+    /// The configuration `current`'s layers describe, parsed only when `set` repeats a wired
+    /// or reload value they already give: the one case that needs it to tell an unchanged value
+    /// from an inherited one.
+    async fn described(
+        &self,
+        current: &State,
+        set: &[(&'static Prop, Setting)],
+    ) -> Result<Option<Config>, PatchError> {
+        let repeats = set.iter().any(|(prop, setting)| {
+            applies(prop) != "restart"
+                && !prop.flags.secret()
+                && !current.layers.api.contains_key(prop.path)
+                && setting.raw == current.configured_raw[index_of(prop)]
+        });
+        if !repeats {
+            return Ok(None);
+        }
+        let raw = current.configured_raw.clone();
+        tokio::task::spawn_blocking(move || check(&raw).ok())
+            .await
+            .map_err(|_| PatchError::Internal)
+    }
+
     /// Apply `request` to the API layer: validate the whole candidate, then commit all of it
     /// or nothing. With `dry_run`, report without committing.
     pub async fn patch(&self, request: PatchRequest) -> Result<PatchOutcome, PatchError> {
-        let _writer = self.writer.lock().await;
+        let _writer = self.acquire().await.ok_or(PatchError::ReloadInProgress)?;
         let current = self.state();
         if let Some(expected) = request.if_revision {
             if expected != current.revision {
@@ -385,11 +802,24 @@ impl PropertyStore {
         let mut changed: Vec<&'static Prop> = Vec::new();
         let mut unchanged: Vec<&'static str> = Vec::new();
         let mut supplied: Vec<OsString> = Vec::new();
+        let described = self.described(&current, &request.set).await?;
+        // An explicit value the layers already describe still applies when the engine runs
+        // another one, inherited from its embedder.
+        let inherited = |prop: &Prop| {
+            described.as_ref().is_some_and(|described| {
+                applies(prop) != "restart"
+                    && !current.layers.api.contains_key(prop.path)
+                    && differs(prop, described, &current.effective)
+            })
+        };
         for (prop, setting) in request.set {
             let index = index_of(prop);
             supplied.extend(setting.raw.clone());
             // A secret is never reported unchanged: that would confirm a guessed value.
-            if !prop.flags.secret() && setting.raw == current.configured_raw[index] {
+            if !prop.flags.secret()
+                && setting.raw == current.configured_raw[index]
+                && !inherited(prop)
+            {
                 unchanged.push(prop.path);
                 continue;
             }
@@ -413,14 +843,29 @@ impl PropertyStore {
             });
         }
 
+        let mut unapplied = current.unapplied.clone();
+        for prop in &changed {
+            // An unset one too: whether the value it uncovers is the running one is as telling.
+            if prop.flags.secret() && reload::unit_of(prop).is_some() {
+                unapplied.insert(prop.path);
+            }
+        }
         let env = self.env.clone();
         let base = current.clone();
-        let evaluated =
-            tokio::task::spawn_blocking(move || evaluate(layers, &base, &env, &supplied))
-                .await
-                .map_err(|_| PatchError::Internal)?;
+        let evaluated = tokio::task::spawn_blocking(move || {
+            evaluate(layers, unapplied, &base, &env, &supplied)
+        })
+        .await
+        .map_err(|_| PatchError::Internal)?;
         let mut next = match evaluated {
             Ok(next) => next,
+            Err(error) => {
+                log_probes("refused write", &changed);
+                return Err(error);
+            }
+        };
+        let normalizer = match preflight_audio(&current, &next).await {
+            Ok(normalizer) => normalizer,
             Err(error) => {
                 log_probes("refused write", &changed);
                 return Err(error);
@@ -434,7 +879,7 @@ impl PropertyStore {
             let mut entry = Map::new();
             entry.insert("path".into(), prop.path.into());
             if next.pending(index) {
-                entry.extend(pending_fields(prop, next.blocked_by(prop)));
+                entry.extend(next.pending_fields(prop));
                 pending.push(JsonValue::Object(entry));
             } else {
                 apply_fields(prop, &mut entry, "unit");
@@ -461,18 +906,18 @@ impl PropertyStore {
         let effective = next.effective.clone();
         let revision = next.revision;
         let blocked = next.blocked.clone();
-        {
-            // Publish under the state lock: a reader that sees this revision also sees the
-            // engine running it (an admission after `GET /properties` uses the new cap).
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
-            *state = Arc::new(next);
-            if publish {
-                self.targets.publish(&effective);
-            }
+        // Publish before the revision becomes visible: a reader that sees it also sees the engine
+        // running it (an admission after `GET /properties` uses the new cap). The writer lock
+        // keeps concurrent writes in order, and the state lock is not held, so reads never wait
+        // for the key files a publish can load.
+        if publish {
+            self.targets
+                .publish(&current.effective, &effective, normalizer);
         }
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = Arc::new(next);
         log_commit(revision, &changed, &pending, &blocked);
         Ok(PatchOutcome {
             revision,
@@ -482,6 +927,56 @@ impl PropertyStore {
             dry_run: false,
         })
     }
+}
+
+/// Run the FFmpeg preflight (bounded by its own timeout) for the audio conversion `next` would
+/// run, when it is on and differs from the running one, and for the configured one when this
+/// write changes it and it differs again: a broken executable is a validation error, never a
+/// half-applied change. The result is the prepared FFmpeg to publish with `next`.
+async fn preflight_audio(current: &State, next: &State) -> Result<NormalizerChange, PatchError> {
+    let running = current.effective.normalization_config();
+    let applied = next.effective.normalization_config();
+    let configured = next.configured.normalization_config();
+    let mut change = None;
+    if applied != running {
+        change = Some(preflight(&applied).await?);
+    }
+    if configured.normalize
+        && configured != applied
+        && configured != running
+        && configured_audio_changes(current, next)
+    {
+        preflight(&configured).await?;
+    }
+    Ok(change)
+}
+
+/// Whether `next` configures another audio conversion than `current` does. An embedder's
+/// running [`Config`] can keep the two apart from the effective one for good, and a write to
+/// another property must not run the configured FFmpeg again. The raw values are compared too:
+/// before the first write, `current.configured` is the running `Config`, not what the layers say.
+fn configured_audio_changes(current: &State, next: &State) -> bool {
+    [
+        &super::STREAM_AUDIO_HLS_NORMALIZE,
+        &super::STREAM_AUDIO_LIVE_NORMALIZE,
+        &super::STREAM_AUDIO_FFMPEG_PATH,
+    ]
+    .into_iter()
+    .map(index_of)
+    .any(|index| current.configured_raw[index] != next.configured_raw[index])
+        && current.configured.normalization_config() != next.configured.normalization_config()
+}
+
+async fn preflight(
+    audio: &crate::config::HlsAudioConfig,
+) -> Result<Option<PreparedNormalizer>, PatchError> {
+    crate::hls_audio::preflight(audio).await.map_err(|error| {
+        PatchError::Validation(vec![json!({
+            "path": super::STREAM_AUDIO_FFMPEG_PATH.path,
+            "code": "invalid_value",
+            "message": error.to_string(),
+        })])
+    })
 }
 
 /// Log the local-access properties a write that commits nothing still validated. Validation
@@ -509,17 +1004,28 @@ fn log_commit(
     blocked: &BTreeMap<&'static str, Vec<&'static str>>,
 ) {
     let paths: Vec<&str> = changed.iter().map(|prop| prop.path).collect();
+    let needs = |what: &str| {
+        pending
+            .iter()
+            .filter(|entry| entry["needs"] == what)
+            .count()
+    };
     crate::alog!(
-        "[props] revision {revision}: changed {} from api; {} pending until restart",
+        "[props] revision {revision}: changed {} from api; {} pending until reload, {} until restart",
         paths.join(", "),
-        pending.len()
+        needs("reload"),
+        needs("restart")
     );
     for prop in changed.iter().filter(|prop| prop.flags.local_access()) {
         crate::alog!("[props] set {} from api (local-access)", prop.path);
     }
     for (held, blocked_by) in blocked {
+        if blocked_by.is_empty() {
+            crate::alog!("[props] change to {held} held: the running configuration refuses it");
+            continue;
+        }
         crate::alog!(
-            "[props] live change to {held} held until restart: it needs {}",
+            "[props] change to {held} held: it needs {}",
             blocked_by.join(", ")
         );
     }
@@ -566,6 +1072,7 @@ fn check(raw: &[Option<OsString>]) -> Result<Config, Box<dyn std::error::Error>>
 /// must wait for a restart never holds back the others.
 fn evaluate(
     layers: Layers,
+    unapplied: BTreeSet<&'static str>,
     current: &State,
     env: &Env,
     supplied: &[OsString],
@@ -574,23 +1081,31 @@ fn evaluate(
     let scrub = scrub_values(&layers, env, current, &configured_raw, supplied);
     let configured = check(&configured_raw)
         .map_err(|error| PatchError::Validation(vec![error_json(&*error, &scrub)]))?;
+    let held = token_held(&layers, &configured_raw, &current.startup_resolvers);
     let mut next_raw = current.effective_raw.clone();
     for (index, prop) in PROPS.iter().enumerate() {
-        if is_wired(prop) {
+        if applies_now(prop, held) {
             next_raw[index] = configured_raw[index].clone();
         }
     }
-    let applied = if next_raw == current.effective_raw {
+    let inherited: Vec<&Prop> = WIRED
+        .iter()
+        .copied()
+        .filter(|prop| applies_now(prop, held))
+        .filter(|prop| overrides_inherited(prop, held, &layers, &configured, &current.effective))
+        .collect();
+    let applied = if next_raw == current.effective_raw && inherited.is_empty() {
         None
     } else {
-        runnable(next_raw, current).or_else(|| apply_each(&configured_raw, current))
+        runnable(next_raw, &inherited, current)
+            .or_else(|| apply_each(held, &configured_raw, &inherited, current))
     };
     let (effective_raw, effective) = match applied {
         Some((raw, effective)) => (raw, Arc::new(effective)),
         None => (current.effective_raw.clone(), current.effective.clone()),
     };
-    let blocked = blockers(&configured_raw, &effective_raw);
-    Ok(State {
+    let blocked = blockers(held, &configured_raw, &effective_raw);
+    let mut next = State {
         revision: current.revision,
         layers: Arc::new(layers),
         configured_raw,
@@ -600,7 +1115,12 @@ fn evaluate(
         snapshot: current.snapshot.clone(),
         blocked,
         saved: current.saved.clone(),
-    })
+        startup_resolvers: current.startup_resolvers.clone(),
+        token_held: held,
+        unapplied,
+    };
+    next.blocked.extend(reload::held_units(&next));
+    Ok(next)
 }
 
 /// Every value of a secret that a validation message must never repeat: the values this
@@ -653,12 +1173,15 @@ const MAX_BLOCKER_TRIALS: usize = 64;
 /// at once), or the trial budget runs out, every other pending property is listed, so the field
 /// is never empty and never omits a dependency.
 fn blockers(
+    held_token: bool,
     configured_raw: &[Option<OsString>],
     effective_raw: &[Option<OsString>],
 ) -> BTreeMap<&'static str, Vec<&'static str>> {
     let differs = |index: usize| configured_raw[index] != effective_raw[index];
+    // A value held for its token source waits for a restart whatever else is pending.
     let held: Vec<usize> = WIRED
         .iter()
+        .filter(|prop| applies_now(prop, held_token))
         .map(|prop| index_of(prop))
         .filter(|&index| differs(index))
         .collect();
@@ -695,40 +1218,54 @@ fn blockers(
 /// accepted early is kept even when it makes a later one fail that would have run without it;
 /// that later one is then held until restart.
 fn apply_each(
+    held_token: bool,
     configured_raw: &[Option<OsString>],
+    inherited: &[&Prop],
     current: &State,
 ) -> Option<(Vec<Option<OsString>>, Config)> {
+    let mut overridden: Vec<&Prop> = Vec::new();
     let mut accepted: Option<(Vec<Option<OsString>>, Config)> = None;
-    for prop in WIRED {
+    for prop in WIRED.iter().filter(|prop| applies_now(prop, held_token)) {
         let index = index_of(prop);
         let raw = accepted
             .as_ref()
             .map_or(&current.effective_raw, |(raw, _)| raw);
-        if raw[index] == configured_raw[index] {
+        let overrides = inherited.iter().any(|other| other.path == prop.path);
+        if raw[index] == configured_raw[index] && !overrides {
             continue;
         }
         let mut trial = raw.clone();
         trial[index] = configured_raw[index].clone();
-        if let Some(next) = runnable(trial, current) {
+        if overrides {
+            overridden.push(prop);
+        }
+        if let Some(next) = runnable(trial, &overridden, current) {
             accepted = Some(next);
+        } else if overrides {
+            overridden.pop();
         }
     }
     accepted
 }
 
 /// The configuration the engine would run with the wired values of `raw`: the running
-/// configuration with each wired field `raw` changes copied in. `None` unless `raw` passes the
+/// configuration with each wired field `raw` changes, and each of `inherited`
+/// ([`overrides_inherited`]), copied in. `None` unless `raw` passes the
 /// startup checks and the result passes the checks startup runs on a whole [`Config`]
 /// ([`crate::runtime::validate_live_fields`]). The second matters when the running `Config`
 /// differs from what the environment parses to, as an embedder's private-mode one does.
 fn runnable(
     raw: Vec<Option<OsString>>,
+    inherited: &[&Prop],
     current: &State,
 ) -> Option<(Vec<Option<OsString>>, Config)> {
     let next = check(&raw).ok()?;
     let mut effective = (*current.effective).clone();
     for (index, prop) in PROPS.iter().enumerate() {
-        if is_wired(prop) && raw[index] != current.effective_raw[index] {
+        if is_wired(prop)
+            && (raw[index] != current.effective_raw[index]
+                || inherited.iter().any(|other| other.path == prop.path))
+        {
             apply_wired(&mut effective, &next, prop);
         }
     }
@@ -804,6 +1341,7 @@ fn strip_assignments(message: &str) -> String {
     out
 }
 
+pub mod reload;
 pub mod save;
 
 #[cfg(test)]

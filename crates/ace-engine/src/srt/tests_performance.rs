@@ -1,7 +1,7 @@
 //! Fixed local comparative profile, not a throughput/peak-memory/readiness gate.
 use super::{
     config::SrtConfig,
-    tests_loopback::{bounded_command, Artifacts, OwnedChild},
+    tests_loopback::{bounded_ffmpeg, Artifacts, OwnedChild},
     SrtService,
 };
 use crate::{
@@ -13,7 +13,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use std::{
     fs::OpenOptions,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -75,7 +75,7 @@ fn sample() -> Result<Sample, String> {
     })
 }
 async fn generated_input(artifacts: &Artifacts) -> Result<Bytes, String> {
-    let mut command = Command::new("ffmpeg");
+    let mut command = bounded_ffmpeg();
     command
         .args([
             "-hide_banner",
@@ -115,7 +115,6 @@ async fn generated_input(artifacts: &Artifacts) -> Result<Bytes, String> {
         .arg(artifacts.path("input.ts"))
         .stdout(Stdio::null())
         .stderr(artifacts.file("generate.log"));
-    bounded_command(&mut command);
     let mut child = OwnedChild(command.spawn().map_err(|e| e.to_string())?);
     let status = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -160,7 +159,7 @@ async fn fixed_one_or_four_stream_resource_profile() {
         registry: registry.clone(),
         seed_registry: SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     };
     let before = sample().unwrap();
@@ -188,7 +187,7 @@ async fn fixed_one_or_four_stream_resource_profile() {
         starts.push(Instant::now());
         if let Some(service) = &service {
             let url = format!("srt://{}?mode=caller&streamid={name}&passphrase=synthetic-loopback-passphrase&pkt_size=1316&connect_timeout=1000", service.local_addr().unwrap());
-            let mut command = Command::new("ffmpeg");
+            let mut command = bounded_ffmpeg();
             command
                 .args([
                     "-hide_banner",
@@ -203,7 +202,6 @@ async fn fixed_one_or_four_stream_resource_profile() {
                 .args(["-c", "copy", "-muxrate", "1000000", "-f", "mpegts", &url])
                 .stdout(Stdio::null())
                 .stderr(artifacts.file(&format!("publisher-{index}.log")));
-            bounded_command(&mut command);
             children.push(OwnedChild(command.spawn().unwrap()));
         } else {
             let state = state.clone();

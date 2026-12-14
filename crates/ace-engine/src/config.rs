@@ -38,6 +38,9 @@ pub enum CacheType {
     Disk,
 }
 
+/// Highest [`Config::session_buffer`], in messages.
+pub const MAX_SESSION_BUFFER: usize = 1 << 20;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LiveRecoveryConfig {
@@ -457,8 +460,10 @@ config_with_root_redaction! {
     pub vod_disk_reserve_bytes: u64,
     /// Pieces behind the live edge to start at, giving an immediate playback cushion.
     pub prefetch_pieces: Option<u64>,
+    /// Leave out stretches of a live stream that its emitter sent before (#826).
+    pub skip_repeats: bool,
     /// Depth of the per-session fan-out broadcast channel (messages buffered per client).
-    /// Must be >= 1.
+    /// Between 1 and [`MAX_SESSION_BUFFER`].
     pub session_buffer: usize,
     /// Live lag-recovery policy and active upstream bounds.
     pub live_recovery: LiveRecoveryConfig,
@@ -556,6 +561,16 @@ config_with_root_redaction! {
     pub broadcast_sources: BTreeMap<String, BroadcastSourceConfig>,
     /// Independent operator-only SSRF opt-in, enabled by exact env string `1`.
     pub allow_non_global_broadcast_source: bool,
+    /// Allow trackers on non-global addresses (`OUTPACE_TRACKER_ALLOW_NON_GLOBAL`, exact `1`).
+    /// Installed process-wide; read at each announce.
+    pub tracker_allow_non_global: bool,
+    /// Allow transport-file fetches from non-global addresses
+    /// (`OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT`, exact `1`). Installed process-wide; read at each
+    /// fetch.
+    pub transport_allow_non_global: bool,
+    /// Log seeding sessions in detail (`OUTPACE_SEED_DEBUG`, set with any value). Installed
+    /// process-wide; read as each seeding session starts.
+    pub seed_debug: bool,
     /// Opt-in AceStream engine identity. Off by default, so Outpace keeps its own labels.
     #[serde(skip)]
     pub acestream_identity: AcestreamIdentitySettings,
@@ -630,6 +645,7 @@ impl Default for Config {
             cache_dir,
             vod_disk_reserve_bytes: crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES,
             prefetch_pieces: None,
+            skip_repeats: true,
             session_buffer: 256,
             live_recovery: LiveRecoveryConfig::default(),
             startup_buffer: StartupBufferConfig::default(),
@@ -661,6 +677,9 @@ impl Default for Config {
             broadcast_options: BTreeMap::new(),
             broadcast_sources: BTreeMap::new(),
             allow_non_global_broadcast_source: false,
+            tracker_allow_non_global: false,
+            transport_allow_non_global: false,
+            seed_debug: false,
             acestream_identity: AcestreamIdentitySettings::default(),
             proxy: Default::default(),
             catalog_hosts: Default::default(),

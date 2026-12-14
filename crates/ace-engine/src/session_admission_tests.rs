@@ -236,7 +236,7 @@ async fn admission_vod_ranges_hold_owner_after_expiry_and_shutdown() {
         let mut cache = m.vod_cache.lock().await;
         cache
             .values_mut()
-            .for_each(|(_, at)| *at = Instant::now() - Duration::from_secs(60));
+            .for_each(|(_, at, _)| *at = Instant::now() - Duration::from_secs(60));
     }
     assert!(matches!(
         m.resolve_vod("synthetic", "vod").await,

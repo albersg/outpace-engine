@@ -18,13 +18,17 @@
 //!   mapped a private upstream). A missing side simply skips the check.
 //!
 //! The monitor is a cheap, shared, daemon-wide handle (a couple of atomics plus a tiny tally
-//! map). The engine only creates one when `enable_inbound` is on; with inbound off nothing
-//! holds a monitor, so harvesting and counting are entirely absent (see issue #22 task 5).
+//! map). The engine only publishes one while `enable_inbound` is on ([`MonitorReceiver`]); with
+//! inbound off, harvesting and counting are entirely absent (see issue #22 task 5).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// The daemon's current monitor: `None` while inbound serving is off. A running session follows
+/// it, because inbound serving can be turned on or off under that session.
+pub type MonitorReceiver = tokio::sync::watch::Receiver<Option<Arc<ReachabilityMonitor>>>;
 
 /// Aggregates `yourip` observations and counts inbound peers. Cheap to share (`Arc`) across the
 /// outbound harvest path and the inbound listener.
@@ -32,6 +36,8 @@ use std::sync::Mutex;
 pub struct ReachabilityMonitor {
     /// Unsolicited inbound peer connections accepted so far.
     inbound_peers: AtomicU64,
+    /// How many of them an earlier listener accepted: no proof that the current one is reachable.
+    earlier_inbound_peers: AtomicU64,
     /// Tally of every public IP a peer has echoed to us in `yourip`.
     yourip: Mutex<YourIpTally>,
     /// Whether the daemon-lifetime troubleshooting hint has already been claimed.
@@ -111,7 +117,7 @@ impl ReachabilityMonitor {
     /// `elapsed` is measured from the start of the daemon's reachability status task.
     pub fn take_troubleshooting_hint(&self, elapsed: std::time::Duration) -> bool {
         if elapsed < std::time::Duration::from_secs(600)
-            || self.inbound_peers() != 0
+            || self.is_reachable()
             || self.observed_ip().is_some()
         {
             return false;
@@ -137,6 +143,13 @@ impl ReachabilityMonitor {
         self.inbound_peers.load(Ordering::Relaxed)
     }
 
+    /// The listener moved to another address: it counts as reachable only once a peer dials it.
+    /// The total and the observed public IP, which the listen address does not change, stay.
+    pub fn listener_moved(&self) {
+        self.earlier_inbound_peers
+            .store(self.inbound_peers(), Ordering::Relaxed);
+    }
+
     /// The most-corroborated address peers report seeing us at, if any has been observed.
     pub fn observed(&self) -> Option<ObservedIp> {
         self.yourip.lock().unwrap().best()
@@ -152,7 +165,7 @@ impl ReachabilityMonitor {
     /// `yourip` alone proves we have a public address, not that anything can open a connection
     /// to it.
     pub fn is_reachable(&self) -> bool {
-        self.inbound_peers() >= 1
+        self.inbound_peers() > self.earlier_inbound_peers.load(Ordering::Relaxed)
     }
 
     /// Cross-check the observed `yourip` against the gateway's mapped external IP (#20).
@@ -205,6 +218,21 @@ mod tests {
         m.note_inbound_peer();
         assert!(!m.take_troubleshooting_hint(std::time::Duration::from_secs(600)));
         assert!(!m.take_troubleshooting_hint(std::time::Duration::from_secs(1_200)));
+    }
+
+    #[test]
+    fn a_moved_listener_proves_itself_again_and_keeps_the_total() {
+        let m = ReachabilityMonitor::new();
+        m.observe_yourip(ip(203, 0, 113, 7));
+        m.note_inbound_peer();
+        assert!(m.is_reachable());
+        m.listener_moved();
+        assert!(!m.is_reachable());
+        assert_eq!(m.inbound_peers(), 1);
+        assert_eq!(m.observed_ip(), Some(ip(203, 0, 113, 7)));
+        m.note_inbound_peer();
+        assert!(m.is_reachable());
+        assert_eq!(m.inbound_peers(), 2);
     }
 
     #[test]

@@ -16,7 +16,7 @@ fn state() -> BroadcastState {
         registry: BroadcastRegistry::new(),
         seed_registry: SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 2 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(2 << 20),
         inbound_peer_port: watch::channel(None).1,
     }
 }

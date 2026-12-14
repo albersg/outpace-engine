@@ -107,8 +107,49 @@ pub(crate) struct NativeOwner {
     outcome: watch::Receiver<Option<Result<(), OwnerError>>>,
     _cleanup: CleanupTracker,
 }
+/// The two ends that start a bound listener and report whether it listens.
+pub(crate) struct Deferred {
+    go: std::sync::mpsc::Sender<()>,
+    listening: oneshot::Receiver<Result<(), OwnerError>>,
+}
+impl Deferred {
+    pub(crate) async fn listen(self) -> Result<(), OwnerError> {
+        self.go.send(()).map_err(|_| OwnerError::Native)?;
+        self.listening.await.unwrap_or(Err(OwnerError::Native))
+    }
+}
+/// The listener thread's side of [`Deferred`].
+struct Held {
+    go: std::sync::mpsc::Receiver<()>,
+    listening: oneshot::Sender<Result<(), OwnerError>>,
+}
 impl NativeOwner {
+    /// Bind and listen.
     pub(crate) async fn start(config: PreparedConfig) -> Result<Self, OwnerError> {
+        Self::launch(config, None).await
+    }
+    /// Bind the address, which another owner in this process may still listen on, and listen
+    /// when the returned handle says so. Dropping that handle unused closes the owner.
+    pub(crate) async fn bound(config: PreparedConfig) -> Result<(Self, Deferred), OwnerError> {
+        let (go, held_go) = std::sync::mpsc::channel();
+        let (listening, listened) = oneshot::channel();
+        let owner = Self::launch(
+            config,
+            Some(Held {
+                go: held_go,
+                listening,
+            }),
+        )
+        .await?;
+        Ok((
+            owner,
+            Deferred {
+                go,
+                listening: listened,
+            },
+        ))
+    }
+    async fn launch(config: PreparedConfig, held: Option<Held>) -> Result<Self, OwnerError> {
         tokio::runtime::Handle::try_current().map_err(|_| OwnerError::Runtime)?;
         if !(1..=16).contains(&config.max_connections) || !(20..=2000).contains(&config.latency_ms)
         {
@@ -121,7 +162,7 @@ impl NativeOwner {
         let (incoming_sender, incoming) = mpsc::channel(config.max_connections);
         let thread = std::thread::Builder::new()
             .name("outpace-srt".into())
-            .spawn(move || run_listener(config, native_stop, ready, incoming_sender))
+            .spawn(move || run_listener(config, held, native_stop, ready, incoming_sender))
             .map_err(|_| OwnerError::Spawn)?;
         // No suspension occurs between spawning the thread and registering its join.
         let cleanup = CleanupTracker::default();
@@ -190,6 +231,7 @@ impl Drop for NativeOwner {
 
 fn run_listener(
     config: PreparedConfig,
+    held: Option<Held>,
     stop: Arc<AtomicBool>,
     ready: oneshot::Sender<Result<SocketAddr, OwnerError>>,
     incoming: mpsc::Sender<NativeIncoming>,
@@ -199,11 +241,38 @@ fn run_listener(
         let mut listener = library
             .receiver(config.latency_ms as i32, config.passphrase.as_bytes())
             .map_err(|_| OwnerError::Native)?;
-        let address = listener
-            .listen(config.bind, config.max_connections)
-            .map_err(|_| OwnerError::Native)?;
-        if ready.send(Ok(address)).is_err() {
-            stop.store(true, Ordering::Release);
+        let address = listener.bind(config.bind).map_err(|_| OwnerError::Native)?;
+        match held {
+            None => {
+                listener
+                    .listen(config.max_connections)
+                    .map_err(|_| OwnerError::Native)?;
+                if ready.send(Ok(address)).is_err() {
+                    stop.store(true, Ordering::Release);
+                }
+            }
+            Some(held) => {
+                if ready.send(Ok(address)).is_err() {
+                    stop.store(true, Ordering::Release);
+                }
+                // Wait for the go-ahead or a stop; both are rare, so a coarse poll is enough.
+                while !stop.load(Ordering::Acquire) {
+                    match held.go.recv_timeout(Duration::from_millis(5)) {
+                        Ok(()) => {
+                            let listening = listener
+                                .listen(config.max_connections)
+                                .map_err(|_| OwnerError::Native);
+                            let _ = held.listening.send(listening);
+                            listening?;
+                            break;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            stop.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
         }
         let mut connections: Vec<Connection<'_>> = Vec::with_capacity(config.max_connections);
         let mut scratch = [0u8; 65536];
@@ -336,7 +405,7 @@ mod tests {
             registry: crate::broadcast::BroadcastRegistry::new(),
             seed_registry: ace_swarm::listen::SeedRegistry::new(),
             trackers: vec![],
-            store_bytes: 4 << 20,
+            store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
             inbound_peer_port: watch::channel(None).1,
         }
     }

@@ -45,13 +45,13 @@ fn leech_self_announce_uses_the_peer_port_never_the_http_port() {
         "must never advertise the HTTP API port"
     );
     // Discovery announces (which also register us as a peer) use the same resolved port.
-    assert_eq!(p.discovery_announce_port(), PEER_PORT);
+    assert_eq!(discovery_port(&p.announce_peer_port), PEER_PORT);
 
     // Without an inbound listener (the default, and `enable_inbound = false`), we advertise
     // no dial-able endpoint at all — matching the broadcast path's `inbound_peer_port`.
     let leech_only = AceProvider::new(Arc::new(Identity::generate()), PEER_PORT);
     assert_eq!(leech_only.seeder_announce_port(), None);
-    assert_eq!(leech_only.discovery_announce_port(), 0);
+    assert_eq!(discovery_port(&leech_only.announce_peer_port), 0);
 }
 
 #[tokio::test]
@@ -59,10 +59,10 @@ async fn resolved_or_disabled_port_is_encoded_in_the_tracker_discovery_announce(
     use tokio::net::UdpSocket;
     const LOCAL_PORT: u16 = 8621;
     const MAPPED_PORT: u16 = 48621;
-    let (_port_tx, port_rx) = tokio::sync::watch::channel(Some(MAPPED_PORT));
+    let (port_tx, port_rx) = tokio::sync::watch::channel(Some(MAPPED_PORT));
     let provider = AceProvider::new(Arc::new(Identity::generate()), LOCAL_PORT)
         .with_inbound_announce_port_receiver(port_rx);
-    assert_eq!(provider.discovery_announce_port(), MAPPED_PORT);
+    assert_eq!(discovery_port(&provider.announce_peer_port), MAPPED_PORT);
 
     async fn capture_wire_port(port: u16) -> u16 {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -106,13 +106,19 @@ async fn resolved_or_disabled_port_is_encoded_in_the_tracker_discovery_announce(
         capture.await.unwrap()
     }
     assert_eq!(
-        capture_wire_port(provider.discovery_announce_port()).await,
+        capture_wire_port(discovery_port(&provider.announce_peer_port)).await,
         MAPPED_PORT
     );
     assert_ne!(MAPPED_PORT, LOCAL_PORT);
+    // A moved listener reaches the next discovery announce of a session that already runs.
+    port_tx.send_replace(Some(MAPPED_PORT + 1));
+    assert_eq!(
+        capture_wire_port(discovery_port(&provider.announce_peer_port)).await,
+        MAPPED_PORT + 1
+    );
     let inbound_disabled = AceProvider::new(Arc::new(Identity::generate()), LOCAL_PORT);
     assert_eq!(
-        capture_wire_port(inbound_disabled.discovery_announce_port()).await,
+        capture_wire_port(discovery_port(&inbound_disabled.announce_peer_port)).await,
         0
     );
 }

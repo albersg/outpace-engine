@@ -82,7 +82,7 @@ fn attached_state(registry: Arc<BroadcastRegistry>, policy: FetchPolicy) -> Broa
         registry,
         seed_registry: SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     }
 }
@@ -768,7 +768,7 @@ async fn pull206_local_ingest_timeout_is_terminal_and_retains_source_claim() {
                 "ingest-timeout",
                 &[],
                 &state.seed_registry,
-                state.store_bytes,
+                state.store_bytes(),
                 ProducerKind::RawPut
             )
             .await
@@ -782,7 +782,7 @@ async fn pull206_local_ingest_timeout_is_terminal_and_retains_source_claim() {
                 "ingest-timeout",
                 &[],
                 &state.seed_registry,
-                state.store_bytes,
+                state.store_bytes(),
                 ProducerKind::Rtmp
             )
             .await

@@ -753,6 +753,9 @@ A reload with nothing pending is a `200` with empty lists. Partial failure is `5
 Each unit is atomic on its own (5.3): a failed unit keeps running on its previous configuration
 and its properties stay pending, so the operator can correct them and reload again.
 
+*As built (step 9):* both bodies also carry `revision` and `applied`, the live properties a re-read
+file changed, since those apply in the same request. Each unit commits its own revision.
+
 ### 4.5 Errors
 
 | Status | Code | When |
@@ -929,6 +932,23 @@ reload get `409 reload_in_progress`. Reads never block on the writer.
 **SIGHUP.** On Unix, `SIGHUP` runs `POST /engine/reload` with `reread_file: true` and logs the
 result under `[props]`. It is added to the existing signal handling, not a new loop. Windows has
 no equivalent; the service uses the API.
+
+*As built (step 9):*
+
+- **One call per unit.** The store asks a unit to reload with one configuration; preparing and
+  committing are two phases inside that call, so no half-prepared state outlives it.
+- **SRT and the relay on an unchanged address** cannot run twice side by side: an SRT multiplexer
+  has one listener, and one relay owns the cache directory. The new SRT listener is bound (sharing
+  the old one's port) and the new relay reuses the open socket before the old one stops, so the
+  address is never released, but the last step can still fail. Then the unit reports
+  `listen_failed` or `start_failed` with `"kept": "none"`, the one exception to "a failed unit keeps
+  its previous listener".
+- **A unit the running configuration refuses is held**, not failed: it stays pending, with
+  `blocked_by` when other pending properties would let it run.
+- **SIGHUP from a terminal that closed ends the engine**, as before: it only means "reload" when
+  the engine's terminal still exists or it never had one.
+- **The relay takes the current resolvers** when its unit reloads; `discovery.resolvers` alone does
+  not rebuild it. A `discovery.resolvers` value held for its token source stays held.
 
 **Logging.** Every commit, save and reload is logged with `[props]`: paths, sources, apply class,
 unit outcomes; values only for non-secret properties.

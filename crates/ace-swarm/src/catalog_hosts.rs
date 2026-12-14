@@ -1,13 +1,14 @@
 //! The ordered endpoints the signed `/gettorrent` catalog client tries (`OUTPACE_CATALOG_HOSTS`).
 //!
 //! Unconfigured, every lookup uses the built-in public catalog hosts in their observed order.
-//! A daemon or CLI may [`install`] a parsed override once at startup, before any lookup; the
-//! library default stays the built-in list. Search and catalog registration use different
+//! A daemon or CLI [`install`]s a parsed list at startup, before any lookup, and may replace
+//! it later (`discovery.catalog_hosts` is live): each lookup reads the list once as it starts.
+//! The library default stays the built-in list. Search and catalog registration use different
 //! services and never read this list.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 /// The port an entry without one uses, which is the built-in hosts' port.
 pub const DEFAULT_PORT: u16 = 8081;
@@ -52,7 +53,8 @@ impl fmt::Display for CatalogEndpoint {
 /// The catalog endpoint list: the built-in hosts, or a validated override.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogHosts {
-    custom: Option<Box<[CatalogEndpoint]>>,
+    /// Shared, so taking the current list for a lookup is a reference-count increment.
+    custom: Option<Arc<[CatalogEndpoint]>>,
 }
 
 /// A rejected `OUTPACE_CATALOG_HOSTS` value. The message names the 1-based entry and the
@@ -104,7 +106,7 @@ impl CatalogHosts {
             endpoints.push(endpoint);
         }
         Ok(Self {
-            custom: Some(endpoints.into_boxed_slice()),
+            custom: Some(endpoints.into()),
         })
     }
 
@@ -215,27 +217,38 @@ fn validate_host_name(host: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-static INSTALLED: OnceLock<CatalogHosts> = OnceLock::new();
+/// The installed list; `None` (the built-in list) until a non-default list is installed.
+static INSTALLED: RwLock<Option<CatalogHosts>> = RwLock::new(None);
 
-/// Install the process-wide catalog endpoint list once, before any lookup. The built-in list
-/// installs nothing, so the default path stays a single `OnceLock` read.
+/// Install the process-wide catalog endpoint list, replacing any installed before. Lookups that
+/// already started keep the list they took; every later one uses this one. Installing the
+/// list already in use changes nothing and logs nothing.
 pub fn install(hosts: &CatalogHosts) {
+    let mut installed = INSTALLED
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let next = (!hosts.is_built_in()).then(|| hosts.clone());
+    if *installed == next {
+        return;
+    }
+    *installed = next;
+    drop(installed);
     if hosts.is_built_in() {
-        return;
+        crate::alog!("[catalog] using the built-in catalog hosts");
+    } else {
+        let count = hosts.endpoints().len();
+        crate::alog!("[catalog] using {count} configured catalog hosts");
     }
-    if INSTALLED.set(hosts.clone()).is_err() {
-        if INSTALLED.get() != Some(hosts) {
-            crate::alog!("[catalog] hosts already installed; ignoring a second configuration");
-        }
-        return;
-    }
-    let count = hosts.endpoints().len();
-    crate::alog!("[catalog] using {count} configured catalog hosts");
 }
 
-/// The endpoints lookups use now: the installed override, else the built-in hosts.
-pub fn current() -> &'static [CatalogEndpoint] {
-    INSTALLED.get().map_or(BUILT_IN, CatalogHosts::endpoints)
+/// The endpoints lookups use now: the installed override, else the built-in hosts. A lookup
+/// takes this once as it starts; a later [`install`] does not change it mid-lookup.
+pub fn current() -> CatalogHosts {
+    INSTALLED
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -266,9 +279,26 @@ mod tests {
             ]
         );
         // Nothing installed in this test binary: lookups use the built-in list.
-        assert_eq!(current(), hosts.endpoints());
+        assert_eq!(current().endpoints(), hosts.endpoints());
         install(&hosts);
-        assert!(INSTALLED.get().is_none(), "the default installs nothing");
+        assert!(
+            INSTALLED.read().unwrap().is_none(),
+            "the default installs nothing"
+        );
+
+        // A later install replaces the list for lookups that start afterwards; a lookup that
+        // took the list before keeps it. Installing the built-in list again restores it.
+        let taken = current();
+        let custom = CatalogHosts::parse("192.0.2.10,catalog.example.net:80").unwrap();
+        install(&custom);
+        assert_eq!(current(), custom);
+        let replacement = CatalogHosts::parse("192.0.2.11").unwrap();
+        install(&replacement);
+        assert_eq!(current().endpoints(), replacement.endpoints());
+        assert_eq!(taken.endpoints(), hosts.endpoints());
+        install(&hosts);
+        assert!(current().is_built_in());
+        assert!(INSTALLED.read().unwrap().is_none());
     }
 
     #[test]

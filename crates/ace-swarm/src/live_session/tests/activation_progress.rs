@@ -1,4 +1,5 @@
 use super::*;
+use crate::reachability::ReachabilityMonitor;
 use tokio::io::AsyncReadExt;
 
 #[tokio::test]
@@ -92,6 +93,7 @@ async fn diagnostic(pressure: bool, close: bool, media: bool) {
     )));
     let monitor = Arc::new(ReachabilityMonitor::default());
     let observed = monitor.clone();
+    let current = tokio::sync::watch::channel(Some(monitor)).1;
     let pending = Arc::new(tokio::sync::Notify::new());
     let probe = super::super::pool::ActivationProbe {
         candidate: std::cell::RefCell::new(Some(ConnectedUpstream {
@@ -115,13 +117,14 @@ async fn diagnostic(pressure: bool, close: bool, media: bool) {
                 store_factory: test_store_factory(4096, None),
                 enabled: true,
                 prefetch_pieces: 0,
+                skip_repeats: true,
                 live_recovery: policy,
                 warm_peers: WarmPeerCache::memory(),
             };
             let mut continuity = None;
             FollowPoolFixture::new(&info, 2, &tx, &seed, &store)
                 .continuity(&mut continuity)
-                .reachability(&monitor)
+                .reachability(&current)
                 .run(vec![ConnectedUpstream {
                     session: PeerSession::new(healthy_client),
                     addr: healthy_addr,

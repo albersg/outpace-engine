@@ -86,7 +86,7 @@ async fn dropping_prebuilt_runtime_cancels_maintenance_tasks() {
         .iter()
         .map(|task| task.abort_handle())
         .collect();
-    assert_eq!(maintenance.len(), 2, "seed reaper and rechoke");
+    assert_eq!(maintenance.len(), 1, "seed reaper");
     tokio::task::yield_now().await;
     assert!(maintenance.iter().all(|task| !task.is_finished()));
     drop(runtime);

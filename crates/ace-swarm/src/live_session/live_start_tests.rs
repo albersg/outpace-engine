@@ -43,6 +43,7 @@ fn fixture(max_active: usize) -> (StreamInfo, SeedConfig) {
             store_factory: test_store_factory(4096, None),
             enabled: false,
             prefetch_pieces: 1,
+            skip_repeats: true,
             live_recovery: LiveRecoveryConfig {
                 max_active_upstreams: max_active,
                 request_check_interval_ms: 10,

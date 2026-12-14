@@ -188,7 +188,7 @@ async fn meta_reports_registry_metadata() {
         json!({
             "type": "uint", "unit": "segments", "default": 8,
             "env": "OUTPACE_HLS_WINDOW_SEGMENTS", "apply": "live",
-            "effect": "new_hls_packagers", "applies": "restart", "secret": false,
+            "effect": "new_hls_packagers", "applies": "now", "secret": false,
             "local_access": false,
             "api_writable": true, "doc": "Segments kept in the live playlist.",
         })

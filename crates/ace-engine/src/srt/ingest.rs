@@ -18,7 +18,7 @@ pub(crate) async fn attach_connection(
             &name,
             &state.trackers,
             &state.seed_registry,
-            state.store_bytes,
+            state.store_bytes(),
             ProducerKind::Srt,
             incoming.retirement.clone(),
         )

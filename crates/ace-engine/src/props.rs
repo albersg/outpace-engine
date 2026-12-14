@@ -9,8 +9,8 @@
 //! takes each variable name from here, and [`annotate_env_error`] makes every configuration
 //! error name the property next to its variable. [`layers`] adds the config file, the image
 //! defaults file and `--set` beneath and above the environment; [`report`] renders the
-//! registry and the layers for `outpace config`. The apply classes are metadata for the later
-//! steps (HTTP API, reload); nothing reads them at runtime yet.
+//! registry and the layers for `outpace config`. [`store`] reads the apply classes: a live
+//! change applies when written, a reload one with `POST /engine/reload` ([`store::reload`]).
 
 pub mod api;
 pub mod layers;
@@ -434,6 +434,16 @@ props! {
         default: Fixed(Value::Unset),
         get: |c| Value::uint_option(c.prefetch_pieces),
         doc: "Pieces behind the live edge to start at; unset derives it.",
+    }
+    STREAM_SKIP_REPEATS {
+        path: "stream.skip_repeats",
+        env: "OUTPACE_SKIP_REPEATS",
+        ty: Type::Bool,
+        apply: Live(New("sessions")),
+        flags: NONE,
+        default: Fixed(Value::Bool(true)),
+        get: |c| Value::Bool(c.skip_repeats),
+        doc: "Leave out live video that the emitter sends a second time.",
     }
     STREAM_PREBUFFER_DURATION_MS {
         path: "stream.prebuffer.duration_ms",
@@ -892,7 +902,7 @@ props! {
         apply: Live(Now),
         flags: NONE,
         default: Fixed(Value::Bool(false)),
-        get: |_| Value::External,
+        get: |c| Value::Bool(c.tracker_allow_non_global),
         doc: "Allow trackers on non-global addresses (env: exact `1`).",
     }
     DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL {
@@ -902,7 +912,7 @@ props! {
         apply: Live(Now),
         flags: NONE,
         default: Fixed(Value::Bool(false)),
-        get: |_| Value::External,
+        get: |c| Value::Bool(c.transport_allow_non_global),
         doc: "Allow transport-file fetches from non-global addresses (env: exact `1`).",
     }
     DISCOVERY_BEP9_CONTENT_ID_FALLBACK {
@@ -1215,7 +1225,7 @@ props! {
         apply: Live(New("seeding sessions")),
         flags: NONE,
         default: Fixed(Value::Bool(false)),
-        get: |_| Value::External,
+        get: |c| Value::Bool(c.seed_debug),
         doc: "Log seeding sessions in detail (env: set with any value).",
     }
 }

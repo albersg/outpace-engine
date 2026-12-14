@@ -52,13 +52,24 @@ pub struct EngineRuntime {
     /// serving is enabled — with inbound off we can't be dialed, so harvesting/counting is
     /// entirely absent and the status logger never runs.
     pub reachability: Option<Arc<ace_swarm::reachability::ReachabilityMonitor>>,
+    /// What the provider harvests `yourip` into: [`Self::reachability`], until a reload of the
+    /// `peer` unit replaces it with the listener's new monitor.
+    reachability_tx:
+        tokio::sync::watch::Sender<Option<Arc<ace_swarm::reachability::ReachabilityMonitor>>>,
     announce_port_tx: tokio::sync::watch::Sender<Option<u16>>,
+    /// Publishes the `session` scope to the provider, the manager and the origin relay.
+    session_policy_tx: tokio::sync::watch::Sender<Arc<crate::session_policy::SessionPolicy>>,
     identity: Arc<ace_wire::identity::Identity>,
     source_configs: BTreeMap<String, ValidatedSourceConfig>,
 
     srt_config: Option<crate::srt::config::PreparedConfig>,
     /// The resolver relay (#614), when `OUTPACE_RESOLVER_BIND` is set.
     relay: Option<Arc<crate::relay::Relay>>,
+    relay_sources: units::RelaySources,
+    /// The playback provider's resolvers and descriptor fallback store, which
+    /// `PATCH /properties` replaces and resizes. `None` without the `ace` network.
+    playback_resolvers: Option<crate::resolvers::SharedResolvers>,
+    descriptor_fallback: Option<crate::ace_provider::descriptor_fallback::DescriptorFallback>,
 
     background: RuntimeTasks,
 }
@@ -152,9 +163,8 @@ pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
     crate::private_network::validate_private_config(&config, &bootstrap_peers_from_env())?;
     crate::outbound_proxy::validate_proxy_config(&config)?;
     crate::broadcast_options::validate_broadcast_options(&config.broadcast_options)?;
-    if config.session_buffer == 0 {
-        return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
-    }
+    crate::broadcast::validate_key_labels(&config)?;
+    validate_session_buffer(config.session_buffer)?;
     validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
     if let Some(relay) = &config.relay {
         relay.validate()?;
@@ -170,13 +180,10 @@ pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
 /// resolvers, relay, identity, private mode, catalog hosts) read their own variables.
 fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     // Read later, outside this function, by readers that cannot fail: checked here so a
-    // non-UTF-8 value stops startup instead of reading as unset. The process environment
-    // does not change after startup.
+    // non-UTF-8 value stops startup instead of reading as unset.
     for prop in [
         &props::DISCOVERY_TRACKERS,
         &props::DISCOVERY_BOOTSTRAP_PEERS,
-        &props::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL,
-        &props::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL,
     ] {
         strict_env(prop.env)?;
     }
@@ -185,6 +192,15 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         allow_non_global_broadcast_source: parse_non_global_source_opt_in(
             strict_env(props::BROADCAST_SOURCES_ALLOW_NON_GLOBAL.env)?.as_deref(),
         ),
+        // Exact `1` switches, like the broadcast-source opt-in.
+        tracker_allow_non_global: strict_env(props::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL.env)?
+            .as_deref()
+            == Some("1"),
+        transport_allow_non_global: strict_env(props::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL.env)?
+            .as_deref()
+            == Some("1"),
+        // Set with any value, even empty, means on; `0` does not turn it off.
+        seed_debug: config_env::var_os(props::DIAGNOSTICS_SEED_DEBUG.env).is_some(),
         ..defaults
     };
     config.srt = crate::srt::config::SrtConfig::from_lookup(config_env::var_os)?;
@@ -256,6 +272,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     if let Some(v) = parse_env(&props::STREAM_PREFETCH_PIECES)? {
         config.prefetch_pieces = Some(v);
     }
+    bool_env_override(&mut config.skip_repeats, &props::STREAM_SKIP_REPEATS)?;
     env_override(
         &mut config.startup_buffer.target_ms,
         &props::STREAM_PREBUFFER_DURATION_MS,
@@ -269,9 +286,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         &props::STREAM_PREBUFFER_TIMEOUT_MS,
     )?;
     if let Some(n) = parse_env::<usize>(&props::STREAM_SESSION_BUFFER)? {
-        if n == 0 {
-            return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
-        }
+        validate_session_buffer(n)?;
         config.session_buffer = n;
     }
     env_override(
@@ -495,14 +510,22 @@ fn apply_inbound_per_stream_env(
     Ok(())
 }
 
-/// Construct the actual listener domain once, including canonical admission capacity.
-fn inbound_admission_from_config(config: &Config) -> ace_swarm::listen::InboundAdmission {
+/// The inbound limits of `config`.
+pub(crate) fn inbound_policy_from_config(config: &Config) -> ace_swarm::listen::InboundPolicy {
     ace_swarm::listen::InboundPolicy {
         max_inbound: config.max_inbound_peers,
         max_per_stream: config.max_inbound_per_stream,
         max_unchoked: config.max_unchoked,
     }
-    .admission()
+}
+
+/// Construct the actual listener domain once, including canonical admission capacity. Its
+/// limits are the registry's, which `PATCH /properties` changes in place.
+fn inbound_admission_from_config(
+    registry: &ace_swarm::listen::SeedRegistry,
+    config: &Config,
+) -> ace_swarm::listen::InboundAdmission {
+    registry.admission(inbound_policy_from_config(config))
 }
 
 fn validate_descriptor_fallback_entries(entries: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -569,6 +592,18 @@ where
 {
     if let Some(value) = parse_env(prop)? {
         *slot = value;
+    }
+    Ok(())
+}
+
+/// `stream.session_buffer` bounds. A session allocates every slot of its channel when it starts,
+/// and tokio panics on a capacity it cannot hold, so the depth has a ceiling.
+fn validate_session_buffer(depth: usize) -> Result<(), String> {
+    use crate::config::MAX_SESSION_BUFFER;
+    if !(1..=MAX_SESSION_BUFFER).contains(&depth) {
+        return Err(format!(
+            "OUTPACE_SESSION_BUFFER must be >= 1 and <= {MAX_SESSION_BUFFER}"
+        ));
     }
     Ok(())
 }
@@ -951,15 +986,18 @@ fn url_host_from_ip(ip: IpAddr) -> String {
 fn ace_provider_from_config(provider: AceProvider, config: &Config) -> AceProvider {
     let resolvers = Arc::new(crate::resolvers::Resolvers::new(&config.resolvers));
     resolvers.log_configuration();
-    ace_provider_with_resolvers(provider, config, resolvers)
+    let policy = crate::session_policy::SessionPolicy::from_config(config, None).fixed();
+    ace_provider_with_resolvers(provider, config, resolvers, policy)
 }
 
 /// [`ace_provider_from_config`] with resolvers the relay (#614) shares: one down-memory, cache
 /// and replay memory per resolver for playback and relaying alike.
+/// New sessions read prefetch, repeat skipping, startup buffering and live recovery from `policy`.
 fn ace_provider_with_resolvers(
     provider: AceProvider,
     config: &Config,
     resolvers: Arc<crate::resolvers::Resolvers>,
+    policy: crate::session_policy::SessionPolicyRx,
 ) -> AceProvider {
     provider
         .with_resolvers(resolvers)
@@ -968,9 +1006,54 @@ fn ace_provider_with_resolvers(
             config.descriptor_fallback_dir(),
             config.descriptor_fallback_entries,
         )
-        .with_prefetch_pieces(config.prefetch_pieces)
-        .with_startup_buffer(config.startup_buffer)
-        .with_live_recovery(config.live_recovery)
+        .with_session_policy(policy)
+}
+
+/// Install the process-wide discovery and diagnostics settings `config` changes from the
+/// library defaults, before any lookup: the catalog hosts (never in private mode, which
+/// contacts no catalog), the tracker and transport-fetch opt-ins and detailed seeding logs. A
+/// setting left at its default is not written, so a fresh process starts from the library
+/// defaults and an embedder's own setting is kept. Each field of `config` then holds what the
+/// process uses, inherited settings included, so the property store reports them and moves
+/// from them. `PATCH /properties` replaces them later through [`publish_process_policy`].
+pub(crate) fn install_process_policy(config: &mut Config) {
+    if !config.peer_policy.is_private() {
+        if !config.catalog_hosts.is_built_in() {
+            ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+        }
+        config.catalog_hosts = ace_swarm::catalog_hosts::current();
+    }
+    if config.tracker_allow_non_global {
+        ace_swarm::discover::set_tracker_allow_non_global(true);
+    }
+    config.tracker_allow_non_global =
+        ace_swarm::discover::TrackerPolicy::current().allow_non_global;
+    if config.transport_allow_non_global {
+        ace_swarm::resolve::set_transport_allow_non_global(true);
+    }
+    config.transport_allow_non_global = ace_swarm::resolve::allow_non_global_transport();
+    if config.seed_debug {
+        ace_swarm::seed::set_seed_debug(true);
+    }
+    config.seed_debug = ace_swarm::seed::seed_debug();
+}
+
+/// Move the process-wide settings of [`install_process_policy`] from `previous` to `config`,
+/// writing only those that changed: every later announce, transport fetch and catalog lookup,
+/// and every seeding session that starts afterwards, uses them.
+pub(crate) fn publish_process_policy(previous: &Config, config: &Config) {
+    if previous.catalog_hosts != config.catalog_hosts && !config.peer_policy.is_private() {
+        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+    }
+    if previous.tracker_allow_non_global != config.tracker_allow_non_global {
+        ace_swarm::discover::set_tracker_allow_non_global(config.tracker_allow_non_global);
+    }
+    if previous.transport_allow_non_global != config.transport_allow_non_global {
+        ace_swarm::resolve::set_transport_allow_non_global(config.transport_allow_non_global);
+    }
+    if previous.seed_debug != config.seed_debug {
+        ace_swarm::seed::set_seed_debug(config.seed_debug);
+    }
 }
 
 /// The checks [`build_runtime`] runs on a [`Config`] that read a property `PATCH /properties`
@@ -981,6 +1064,33 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
     config
         .acestream_services
         .validate(config.peer_policy.is_private())?;
+    // The session scope's cross-field rules, which a value set without any layer (an
+    // embedder's `Config`) takes part in too.
+    validate_session_buffer(config.session_buffer)?;
+    config.startup_buffer.validate()?;
+    config.live_recovery.validate()?;
+    config.hls.validate()?;
+    config.hls_history.validate()?;
+    config.normalization_config().validate()?;
+    crate::broadcast::validate_key_labels(config)?;
+    validate_cache_budget(config)?;
+    crate::broadcast::validate_store_fits_profiles(config)?;
+    Ok(())
+}
+
+/// The checks [`build_runtime`] runs on a whole [`Config`] that read a property a reload
+/// applies, besides [`validate_live_fields`]. The property store runs them on the configuration
+/// a unit would reload to, so one the running `Config` could not start with is held. The SRT
+/// settings are left to their unit, which reads the passphrase file: another unit's reload must
+/// not depend on it.
+pub(crate) fn validate_unit_fields(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+    validate_live_fields(config)?;
+    config.support_sources.validate(config)?;
+    crate::private_network::validate_private_config(config, &[])?;
+    crate::outbound_proxy::validate_proxy_config(config)?;
+    if let Some(relay) = &config.relay {
+        relay.validate()?;
+    }
     Ok(())
 }
 
@@ -1001,16 +1111,7 @@ pub async fn build_runtime(
     };
     let source_configs = validate_source_map(&config.broadcast_sources, source_policy)?;
     validate_broadcast_options(&config.broadcast_options)?;
-    if config.session_buffer == 0 {
-        return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
-    }
     validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
-    config.startup_buffer.validate()?;
-    config.live_recovery.validate()?;
-    config.hls.validate()?;
-    config.hls_history.validate()?;
-    config.normalization_config().validate()?;
-    validate_cache_budget(&config)?;
     if let Some(relay) = &config.relay {
         relay.validate()?;
     }
@@ -1029,9 +1130,7 @@ pub async fn build_runtime(
     crate::engine_identity::apply(&config)?;
     // Before any provider, listener or announcer opens a socket.
     ace_swarm::proxy::install(&config.proxy);
-    if !config.peer_policy.is_private() {
-        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
-    }
+    install_process_policy(&mut config);
 
     // Fail fast on a misconfigured disk cache, and start from a clean slate: wipe the cache root
     // so per-infohash dirs orphaned by a hard crash (no `Drop` ran) don't survive a restart. The
@@ -1058,6 +1157,7 @@ pub async fn build_runtime(
 
     // Register enabled providers. Only "ace" exists today; the registry is the path for more.
     let seed_registry = ace_swarm::listen::SeedRegistry::new();
+    seed_registry.set_inbound_policy(inbound_policy_from_config(&config));
     if config.adopt_inbound {
         if config.enable_inbound {
             seed_registry.enable_inbound_adoption();
@@ -1071,6 +1171,7 @@ pub async fn build_runtime(
     let reachability = config
         .enable_inbound
         .then(|| Arc::new(ace_swarm::reachability::ReachabilityMonitor::new()));
+    let (reachability_tx, reachability_rx) = tokio::sync::watch::channel(reachability.clone());
     let mut registry = ProviderRegistry::new();
     // The single resolved external inbound endpoint. Advertise the *peer* port, never the HTTP
     // API port (issue #21); `None` when inbound serving is off (no listener to back it). Both
@@ -1097,7 +1198,17 @@ pub async fn build_runtime(
         config.cache_dir.clone(),
         config.broadcast_options.clone(),
     )?;
-    let mut key_lookup = None;
+    // The `session` scope (design 5.1): the provider, the manager and the origin relay read it
+    // when they create a session, packager or lease; `PATCH /properties` publishes to it.
+    let (session_policy_tx, session_policy) = tokio::sync::watch::channel(Arc::new(
+        crate::session_policy::SessionPolicy::from_config(&config, normalizer),
+    ));
+    // Seed store bounds, the VOD reserve and the reaper TTL: shared by the provider, the
+    // broadcasts and the reaper, and updated in place by `PATCH /properties`.
+    let store_policy = crate::store_policy::StorePolicy::from_config(&config);
+    let mut key_lookup: Option<Arc<dyn Fn() -> crate::relay::KeyLookup + Send + Sync>> = None;
+    let mut playback_resolvers = None;
+    let mut descriptor_fallback = None;
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
             .with_peer_policy(config.peer_policy.clone())
@@ -1108,54 +1219,47 @@ pub async fn build_runtime(
             .with_bootstrap_peers(bootstrap_peers)
             .with_seed_registry(seed_registry.clone())
             .with_broadcast_registry(broadcast_registry.clone())
-            .with_seed_store_bytes(config.seed_store_bytes)
-            .with_seed_store_retention(std::time::Duration::from_secs(config.seed_retention_secs))
-            .with_cache(config.cache_type, config.cache_dir.clone())
-            .with_vod_disk_reserve(config.vod_disk_reserve_bytes);
-        let provider = ace_provider_with_resolvers(provider, &config, Arc::clone(&resolvers))
-            .with_seeding_enabled(config.enable_seeding)
-            .with_inbound_announce_port_receiver(announce_port_rx.clone())
-            .with_reachability(reachability.clone());
+            .with_store_policy(store_policy.clone())
+            .with_cache(config.cache_type, config.cache_dir.clone());
+        let provider = ace_provider_with_resolvers(
+            provider,
+            &config,
+            Arc::clone(&resolvers),
+            session_policy.clone(),
+        )
+        .with_seeding_enabled(config.enable_seeding)
+        .with_inbound_announce_port_receiver(announce_port_rx.clone())
+        .with_reachability_receiver(reachability_rx);
         let provider = Arc::new(provider);
-        key_lookup = Some(crate::ace_provider::relay_key_lookup(Arc::clone(&provider)));
+        playback_resolvers = Some(provider.shared_resolvers());
+        descriptor_fallback = Some(provider.descriptor_fallback_store());
+        let relay_provider = Arc::clone(&provider);
+        key_lookup = Some(Arc::new(move || {
+            crate::ace_provider::relay_key_lookup(Arc::clone(&relay_provider))
+        }));
         registry.register(provider);
     }
     // Relay mode (#614): the open resolver API on its own listener, bound when serving starts.
     // Private mode never gets here with a relay (it is refused with the other private checks).
     // With the ace provider, the relay also looks `key:` names up in the DHT itself (#667).
+    let relay_sources = units::RelaySources {
+        playback: playback_resolvers.clone(),
+        own: resolvers.clone(),
+        key_lookup,
+        cache_dir: crate::relay::cache_dir(&config.data_dir),
+    };
     let relay = config.relay.as_ref().map(|settings| {
-        let catalog = Some(crate::relay::signed_catalog());
-        let cache = crate::relay::cache_dir(&config.data_dir);
-        let relay = match key_lookup.take() {
-            Some(lookup) => crate::relay::Relay::with_dht(
-                settings,
-                Arc::clone(&resolvers),
-                catalog,
-                lookup,
-                Some(&cache),
-            ),
-            None => {
-                crate::relay::Relay::new(settings, Arc::clone(&resolvers), catalog, Some(&cache))
-            }
-        };
-        relay.log_configuration();
-        Arc::new(relay)
+        units::RelaySources::build(
+            settings,
+            resolvers,
+            relay_sources.key_lookup.as_ref().map(|lookup| lookup()),
+            &relay_sources.cache_dir,
+            None,
+        )
     });
     let networks: Vec<String> = registry.networks().iter().map(|s| s.to_string()).collect();
 
-    let manager = StreamManager::with_history_and_audio_config(
-        registry,
-        config.session_buffer,
-        config.hls,
-        config.hls_history,
-        config
-            .hls_audio
-            .normalize
-            .then(|| normalizer.clone())
-            .flatten(),
-        config.live_audio_normalize.then_some(normalizer).flatten(),
-        config.max_sessions,
-    );
+    let manager = StreamManager::with_session_policy(registry, session_policy, config.max_sessions);
     manager.spawn_reaper();
     let broadcasts = BroadcastState {
         peer_policy: config.peer_policy.clone(),
@@ -1164,7 +1268,7 @@ pub async fn build_runtime(
         // Process trackers select fresh identities only. Resumed announcements use the
         // validated transport's own list, including an empty list.
         trackers: process_trackers,
-        store_bytes: config.seed_store_bytes,
+        store: store_policy.clone(),
         inbound_peer_port: announce_port_rx,
     };
 
@@ -1192,7 +1296,7 @@ pub async fn build_runtime(
         .registry
         .reload_persisted(
             &broadcasts.seed_registry,
-            broadcasts.store_bytes,
+            broadcasts.store_bytes(),
             &source_configs.keys().cloned().collect(),
         )
         .await
@@ -1214,34 +1318,11 @@ pub async fn build_runtime(
 
     // Start maintenance only once fallible construction has succeeded.
     let mut background = RuntimeTasks::default();
-    if config.seed_ttl_secs > 0 {
-        let seed_registry_reap = seed_registry.clone();
-        let ttl = std::time::Duration::from_secs(config.seed_ttl_secs);
-        background.spawn(async move {
-            // Sweep at a fraction of the TTL so an idle entry is reclaimed within ~1.25x the TTL.
-            let interval = (ttl / 4).max(std::time::Duration::from_secs(5));
-            loop {
-                tokio::time::sleep(interval).await;
-                let n = seed_registry_reap.reap(ttl);
-                if n > 0 {
-                    crate::alog!("[seed] reaped {n} idle leech registry entr(y/ies)");
-                }
-            }
-        });
-    }
-    if config.enable_inbound {
-        let rechoke_registry = seed_registry.clone();
-        background.spawn(async move {
-            // BitTorrent's classic rechoke cadence is ~10s; rotate the optimistic-unchoke slot on
-            // that beat so newcomers periodically get a turn even on a saturated stream.
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
-            loop {
-                ticker.tick().await;
-                rechoke_registry.rechoke_all();
-            }
-        });
-    }
-
+    // Runs even with a zero TTL (parked on the watch), so `store.seed.ttl_secs` can start it.
+    background.spawn(crate::store_policy::run_seed_reaper(
+        seed_registry.clone(),
+        store_policy.seed_ttl(),
+    ));
     Ok(EngineRuntime {
         config,
         networks,
@@ -1249,19 +1330,27 @@ pub async fn build_runtime(
         seed_registry,
         broadcasts,
         reachability,
+        reachability_tx,
         announce_port_tx,
+        session_policy_tx,
         identity,
         source_configs,
 
         srt_config,
         relay,
+        relay_sources,
+        playback_resolvers,
+        descriptor_fallback,
 
         background,
     })
 }
 
 pub async fn serve_http(runtime: EngineRuntime) -> Result<(), Box<dyn std::error::Error>> {
-    serve_http_until(runtime, shutdown_signal()).await
+    // Registered first: until then a SIGHUP ends the process, as it does by default. One during
+    // startup is a reload once the engine serves.
+    let hangup = hangup::Hangup::install();
+    serve_http_until_ready(runtime, shutdown_signal(), None, hangup).await
 }
 
 /// [`serve_http`] with a caller-supplied shutdown trigger instead of Ctrl+C/SIGTERM, for
@@ -1273,16 +1362,18 @@ pub async fn serve_http_with_shutdown(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ready: impl FnOnce() + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    serve_http_until_ready(runtime, shutdown, Some(Box::new(ready))).await
+    let ready: ReadyHook = Box::new(ready);
+    serve_http_until_ready(runtime, shutdown, Some(ready), hangup::Hangup::none()).await
 }
 
 /// The real serving/cleanup path accepts a shutdown future, allowing controlled local
 /// lifecycle tests without process-global signal/environment mutation.
+#[cfg(test)]
 pub(crate) async fn serve_http_until(
     runtime: EngineRuntime,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    serve_http_until_ready(runtime, shutdown, None).await
+    serve_http_until_ready(runtime, shutdown, None, hangup::Hangup::none()).await
 }
 
 type ReadyHook = Box<dyn FnOnce() + Send>;
@@ -1291,30 +1382,31 @@ async fn serve_http_until_ready(
     mut runtime: EngineRuntime,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ready: Option<ReadyHook>,
+    hangup: hangup::Hangup,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let manager = runtime.manager.clone();
     let broadcasts = runtime.broadcasts.clone();
     // Owned here, outside the serving future: every startup error, HTTP exit or cancellation
-    // of this future stops the listener, its connections and maintenance.
+    // of this future stops the listeners, their connections and maintenance.
     let mut background = std::mem::take(&mut runtime.background);
     let mut support = None;
-
-    let mut srt = None;
+    let mut listeners = None;
     let result = serve_http_inner(
         runtime,
         shutdown,
         ready,
+        hangup,
         &mut support,
-        &mut srt,
+        &mut listeners,
         &mut background,
     )
     .await;
     // Retain this owner outside startup/HTTP serving: every returned error joins
     // native cleanup before registry deletion can release a producer authority.
-    let srt_cleanup = if let Some(service) = &mut srt {
-        service.shutdown().await
-    } else {
-        Ok(())
+    broadcasts.close_admissions();
+    let srt_cleanup = match &listeners {
+        Some(listeners) => listeners.shutdown().await,
+        None => Ok(()),
     };
     let result = match (result, srt_cleanup) {
         (Ok(()), Err(error)) => Err(Box::new(error) as Box<dyn std::error::Error>),
@@ -1356,21 +1448,42 @@ async fn serve_http_until_ready(
     }
 }
 
+/// Resolves when `shutdown` does, or when the SRT listener running then ends by itself, which
+/// sets `failed`. `current` holds that listener's completion; a reload replaces it.
 async fn supervised_srt_shutdown(
     shutdown: impl std::future::Future<Output = ()>,
-    completed: Option<tokio::sync::watch::Receiver<bool>>,
+    mut current: tokio::sync::watch::Receiver<Option<tokio::sync::watch::Receiver<bool>>>,
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let exited = async move {
+        loop {
+            let completed = current.borrow_and_update().clone();
+            let ended = async move {
+                let Some(mut completed) = completed else {
+                    return std::future::pending::<()>().await;
+                };
+                // A dropped sender is an end too.
+                let _ = completed.wait_for(|completed| *completed).await;
+            };
+            tokio::select! { biased;
+                changed = current.changed() => {
+                    if changed.is_err() {
+                        return std::future::pending::<()>().await;
+                    }
+                    continue;
+                }
+                () = ended => {}
+            }
+            // A reload retires the listener in `current` before it stops it, so an end that came
+            // after that is expected, also when it was seen first.
+            if !current.has_changed().unwrap_or(true) {
+                return;
+            }
+        }
+    };
     tokio::select! { biased;
         () = shutdown => {},
-        () = async move {
-            let Some(mut completed) = completed else {
-                return std::future::pending::<()>().await;
-            };
-            while !*completed.borrow_and_update() {
-                if completed.changed().await.is_err() { break; }
-            }
-        } => { failed.store(true, std::sync::atomic::Ordering::Release); },
+        () = exited => { failed.store(true, std::sync::atomic::Ordering::Release); },
     }
 }
 
@@ -1378,10 +1491,9 @@ async fn serve_http_inner(
     runtime: EngineRuntime,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ready: Option<ReadyHook>,
+    hangup: hangup::Hangup,
     support_owner: &mut Option<Arc<crate::support::SupportService>>,
-
-    srt_owner: &mut Option<crate::srt::SrtService>,
-
+    listeners_owner: &mut Option<Arc<units::ListenerUnits>>,
     background: &mut RuntimeTasks,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let EngineRuntime {
@@ -1390,13 +1502,18 @@ async fn serve_http_inner(
         manager,
         seed_registry,
         broadcasts,
-        reachability,
+        reachability: _,
+        reachability_tx,
         announce_port_tx,
+        session_policy_tx,
         identity,
         source_configs,
 
         srt_config,
         relay,
+        relay_sources,
+        playback_resolvers,
+        descriptor_fallback,
 
         background: _,
     } = runtime;
@@ -1415,15 +1532,17 @@ async fn serve_http_inner(
     if let Some(count) = config.peer_policy.endpoint_count() {
         eprintln!("outpace: private peer mode ({count} allowed outbound endpoints; inbound peers and public discovery/advertising disabled)");
     }
-    let rtmp_bind = config.rtmp_bind;
     // The relay always applies the public-destination policy; there is no opt-out. Its
     // retained replay shares the native packagers' history configuration and budget.
     // The relay, HLS-as-TS, search and cast services always exist (none starts a task until
     // used), so `PATCH /properties` can switch them for new requests through their gates.
     let origin_hls = {
         let (history, budget) = manager.history_context();
-        let relay =
-            crate::origin_hls::OriginHls::new_with_history(FetchPolicy::default(), history, budget);
+        let relay = crate::origin_hls::OriginHls::new_with_session_policy(
+            FetchPolicy::default(),
+            history,
+            budget,
+        );
         relay.set_accepting(config.managed_hls);
         relay
     };
@@ -1457,6 +1576,13 @@ async fn serve_http_inner(
             origin_hls: Some(origin_hls.clone()),
             hls_as_ts: Some(hls_as_ts.clone()),
             ace_sessions: Some(ace_sessions.clone()),
+            session: Some(session_policy_tx),
+            seeds: Some(seed_registry.clone()),
+            store: Some(broadcasts.store.clone()),
+            broadcasts: Some(broadcasts.registry.clone()),
+            resolvers: playback_resolvers,
+            descriptor_fallback,
+            process: true,
         },
     );
     let state = AppState {
@@ -1472,142 +1598,59 @@ async fn serve_http_inner(
         broadcasts: Some(broadcasts.clone()),
     };
 
-    // Held for the process lifetime so the gateway port-mapping renewal task keeps running and
-    // the mapping is torn down on shutdown (handle drop). `None` unless port mapping is enabled
-    // and succeeds. The `_` prefix marks it as a lifetime guard rather than a read value.
-    let mut _port_map_handle: Option<ace_swarm::portmap::PortMapHandle> = None;
-    // The bound inbound listener, for the `/engine` network status.
-    let mut inbound_listener: Option<crate::engine_summary::InboundListener> = None;
+    let summary = crate::engine_summary::EngineSummary::from_config(&config, networks.clone());
+    let cast = Arc::new(crate::cast::CastService::new());
+    let listeners = units::ListenerUnits::new(
+        units::Shared {
+            broadcasts: broadcasts.clone(),
+            seed_registry: seed_registry.clone(),
+            identity,
+            announce_port: announce_port_tx,
+            reachability: reachability_tx,
+            relay_sources,
+            network: summary.network(),
+            cast: cast.clone(),
+            data_dir: config.data_dir.clone(),
+        },
+        &config,
+    );
+    *listeners_owner = Some(listeners.clone());
 
     // Inbound seeding (S2): ON by default, matching the Acestream engine's out-of-the-box
     // behavior as a full P2P participant (bind the peer port, accept inbound peers, seed,
     // self-announce). Piece headers are preserved/generated and official-consumer piece
-    // acceptance is live-proven (note 33). Opt out with `OUTPACE_ENABLE_INBOUND=0`.
-    if config.enable_inbound {
-        let peer_listener = tokio::net::TcpListener::bind(config.peer_listen).await?;
-        let bound_peer_port = peer_listener.local_addr()?.port();
-        ace_swarm::engine_profile::set_listen_port(bound_peer_port);
-        eprintln!(
-            "outpace: inbound seeding ENABLED on {} (max {} peers)",
-            config.peer_listen, config.max_inbound_peers
-        );
-        let listener_peer_id = ace_wire::handshake::random_peer_id();
-        let inbound_registry = seed_registry.clone();
-        let inbound_admission = inbound_admission_from_config(&config);
-        let listener_identity = identity.clone();
-        let listener_reachability = reachability.clone();
-        let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        inbound_listener = Some(crate::engine_summary::InboundListener {
-            bound: peer_listener.local_addr()?,
-            accepting: accepting.clone(),
-        });
-        background.spawn_until(move |cancel| async move {
-            // Clears `accepting` however the accept loop ends, including cancellation.
-            let _accepting = AcceptingGuard(accepting);
-            ace_swarm::listen::PeerListener::serve_with_policy_until(
-                peer_listener,
-                inbound_registry,
-                listener_peer_id,
-                [0u8; 8],
-                inbound_admission,
-                listener_identity,
-                listener_reachability,
-                cancel,
-            )
-            .await;
-        });
-
-        // NAT reachability (issue #20): map the peer port on the home gateway so peers behind
-        // NAT can dial us. Gated behind the new `enable_port_mapping` (default off) in addition
-        // to `enable_inbound`; best-effort and non-fatal — a failure logs and the daemon
-        // continues. `spawn_port_mapping` returns immediately and does ALL gateway discovery in
-        // a background task, so startup never blocks on slow SSDP / NAT-PMP retries. The task
-        // logs and publishes the resolved endpoint (for the announce path, #21, via
-        // `PortMapHandle::endpoint_receiver`) once established. The handle is held for the
-        // process lifetime so its renewal task runs and the mapping is deleted on shutdown
-        // (handle drop).
-        if config.enable_port_mapping {
-            let pm_cfg = ace_swarm::portmap::PortMapConfig {
-                backend: config.port_map_backend,
-                internal_port: config.peer_listen.port(),
-                external_port: config.port_map_external_port,
-                lease_seconds: ace_swarm::portmap::DEFAULT_LEASE_SECONDS,
-            };
-            eprintln!(
-                "outpace: port mapping ENABLED (backend={}, internal port {}); resolving gateway in background",
-                config.port_map_backend,
-                config.peer_listen.port()
-            );
-            _port_map_handle = ace_swarm::portmap::spawn_port_mapping(pm_cfg);
-            if let Some(handle) = &_port_map_handle {
-                let mapped_rx = handle.endpoint_receiver();
-                background.spawn(propagate_mapped_announce_port(
-                    mapped_rx,
-                    announce_port_tx,
-                    config.peer_listen.port(),
-                ));
-            }
-        }
-
-        // Public-reachability status (issue #22): turn note 24's open "nothing proven to dial us
-        // back" question into an observable answer. We hold a monitor only when inbound serving
-        // is on, so this runs exactly when there is a listener that could actually be reached.
-        // The port-mapping endpoint receiver (when mapping is enabled) feeds the `yourip` vs
-        // mapped-external-IP cross-check that flags double-NAT / CGNAT.
-        if let Some(monitor) = reachability.clone() {
-            let endpoint_rx = _port_map_handle.as_ref().map(|h| h.endpoint_receiver());
-            background.spawn(reachability_status_loop(
-                monitor,
-                endpoint_rx,
-                bound_peer_port,
-            ));
-        }
-    }
+    // acceptance is live-proven (note 33). Opt out with `OUTPACE_ENABLE_INBOUND=0`. With
+    // `OUTPACE_ENABLE_PORT_MAPPING` the peer port is also mapped on the home gateway (#20).
+    listeners.start_peer(&config).await?;
 
     // Bind HTTP before starting broadcast-owned network work. RTMP keeps its existing
     // dependency listener/bind behavior; its owned handle is stopped on every exit path.
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     if let Some(relay) = relay {
-        let relay_listener = tokio::net::TcpListener::bind(relay.bind()).await?;
+        let bound = listeners.start_relay(relay).await?;
         eprintln!(
-            "outpace: resolver relay listening on http://{}/v1 ({}; put HTTPS in front with a reverse proxy)",
-            relay_listener.local_addr().unwrap_or(relay.bind()),
+            "outpace: resolver relay listening on http://{bound}/v1 ({}; put HTTPS in front with a reverse proxy)",
             if config.relay.as_ref().is_some_and(|relay| relay.token_count() > 0) {
                 "bearer tokens required"
             } else {
                 "loopback, no tokens"
             }
         );
-        background.spawn_until(move |cancel| relay.serve(relay_listener, cancel));
     }
-    let cast = {
-        let cast = Arc::new(crate::cast::CastService::new());
-        cast.set_http_bind(listener.local_addr().unwrap_or(config.bind));
-        Some(cast)
-    };
-    *srt_owner = if srt_config.is_some() {
-        crate::srt::SrtService::start(srt_config, broadcasts.clone()).await?
-    } else {
-        None
-    };
+    if let Some(srt) = srt_config {
+        if let Some(address) = listeners.start_srt(srt).await? {
+            eprintln!("outpace: encrypted SRT ingest listening on {address}");
+        }
+    }
     let srt_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let completed = srt_owner
-        .as_ref()
-        .and_then(|service| service.completion_receiver());
     let mut shutdown = Box::pin(supervised_srt_shutdown(
         shutdown,
-        completed,
+        listeners.srt_completion().await,
         srt_failed.clone(),
     ));
-    let cancel_srt = srt_owner.as_ref().map(|service| service.stop_signal());
-    if let Some(address) = srt_owner.as_ref().and_then(|service| service.local_addr()) {
-        eprintln!("outpace: encrypted SRT ingest listening on {address}");
-    }
-    let mut rtmp = if config.support_sources.is_empty() {
-        OwnedRtmpListener::start(rtmp_bind, broadcasts.clone())
-    } else {
-        OwnedRtmpListener::start_checked(rtmp_bind, broadcasts.clone()).await?
-    };
+    listeners
+        .start_rtmp(config.rtmp_bind, !config.support_sources.is_empty())
+        .await?;
     eprintln!(
         "outpace: RTMP ingest listening on rtmp://{}/live/<name>",
         config.rtmp_bind
@@ -1629,13 +1672,10 @@ async fn serve_http_inner(
     if config.metrics {
         eprintln!("  metrics: http://{}/metrics", config.bind);
     }
-    if cast.is_some() {
-        eprintln!("  cast:    http://{}/cast/targets", config.bind);
-        if config.bind.ip().is_loopback() {
-            eprintln!("outpace: casting is enabled but OUTPACE_BIND is loopback; renderers cannot fetch streams until it is a LAN address");
-        }
+    eprintln!("  cast:    http://{}/cast/targets", config.bind);
+    if config.bind.ip().is_loopback() {
+        eprintln!("outpace: casting is enabled but OUTPACE_BIND is loopback; renderers cannot fetch streams until it is a LAN address");
     }
-    let cancel_rtmp = rtmp.cancel.clone();
     let cancel_background = background.cancel.clone();
     let mut background_cancelled = background.cancel.subscribe();
     let draining_broadcasts = broadcasts.clone();
@@ -1675,25 +1715,18 @@ async fn serve_http_inner(
         let draining_support = support.clone();
         let manager = state.manager.clone();
         let networks = state.networks.clone();
-        let mut app = crate::http::router_with_gates(state, support, cast, true);
+        let mut app = crate::http::router_with_gates(state, support, Some(cast), true);
         app = crate::engine_summary::mount_with_properties(
             app,
-            crate::engine_summary::EngineSummary::from_config(&config, networks.clone())
-                .with_network(|network| {
-                    let network = network.reachability(reachability.clone()).port_mapping(
-                        _port_map_handle
-                            .as_ref()
-                            .map(ace_swarm::portmap::PortMapHandle::status_receiver),
-                    );
-                    match inbound_listener {
-                        Some(listener) => network.inbound(listener),
-                        None => network,
-                    }
-                }),
+            summary,
             manager.clone(),
             Some(properties.clone()),
         );
         app = crate::http::events::mount(app, manager.clone());
+        // Weak, like the drain below: only the serving future keeps the listeners running.
+        let reloadable = Arc::downgrade(&listeners);
+        properties.attach_units(reloadable.clone());
+        let reloads = hangup::Reloads::new(Arc::downgrade(&properties), hangup);
         app = crate::props::api::mount_store(app, properties);
         // The Host guard, media CORS, the route gates and the metrics switch, read live from
         // the properties store.
@@ -1705,18 +1738,13 @@ async fn serve_http_inner(
         if let Some(ready) = ready {
             ready();
         }
-        // Connect info gives `/streams` each subscription's TCP peer address.
-        axum::serve(
-            listener,
-            axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<
-                std::net::SocketAddr,
-            >(app),
-        )
-        .with_graceful_shutdown(async move {
-            // Axum runs this future in its own task. Cancelling the outer serving future
-            // drops the runtime tasks owner, which must wake it to release its state too.
+        let _serving = listeners.start_http(listener, app).await;
+        // A task of its own: cancelling the outer serving future drops the runtime tasks owner,
+        // which must wake it to release its state too.
+        let drained = tokio::spawn(async move {
             tokio::select! {
                 () = shutdown => {}
+                () = reloads.run() => {}
                 () = async {
                     while !*background_cancelled.borrow_and_update() {
                         if background_cancelled.changed().await.is_err() {
@@ -1727,10 +1755,9 @@ async fn serve_http_inner(
             }
             // Close/cancel before HTTP graceful drain can wait on a live request body.
             draining_broadcasts.close_admissions();
-            if let Some(cancel) = cancel_srt {
-                cancel.cancel();
+            if let Some(listeners) = reloadable.upgrade() {
+                listeners.begin_stop().await;
             }
-            cancel_rtmp.send_replace(true);
             cancel_background.send_replace(true);
             if let Some(service) = draining_support {
                 if !service.shutdown().await {
@@ -1746,13 +1773,12 @@ async fn serve_http_inner(
             if let Err(error) = draining_broadcasts.shutdown().await {
                 crate::alog!("[broadcast] shutdown: {}", error.code());
             }
-        })
-        .await?;
+        });
+        let _ = drained.await;
+        listeners.drain_http().await;
         Ok(())
     }
     .await;
-    broadcasts.close_admissions();
-    rtmp.stop(broadcasts.registry.cleanup_deadline()).await;
     if srt_failed.load(std::sync::atomic::Ordering::Acquire) {
         return Err(std::io::Error::other("srt_listener_exited_unexpectedly").into());
     }
@@ -1822,6 +1848,9 @@ impl Drop for OwnedRtmpListener {
         }
     }
 }
+
+mod hangup;
+mod units;
 
 async fn shutdown_signal() {
     let ctrl_c = async {

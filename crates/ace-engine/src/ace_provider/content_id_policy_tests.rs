@@ -588,7 +588,7 @@ async fn disk_vod_start_is_refused_with_no_space_when_the_reserve_cannot_fit() {
         p.cache_type = cache_type;
         p.cache_dir = cache.clone();
         // No filesystem has u64::MAX bytes free; a memory store never asks.
-        p.vod_disk_reserve = u64::MAX;
+        p.store_policy.set_vod_disk_reserve(u64::MAX);
         let result = p
             .resolve_vod_inner_with_catalog(&format!("cid:{CID}"), ready(Ok(bytes)))
             .await;
@@ -781,14 +781,11 @@ fn lookup_trackers_apply_publicly_and_never_in_private_mode() {
     assert!(private.default_trackers.is_empty());
 }
 
-/// Restores `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` on drop (even on panic).
-struct TrackerPolicyEnv(Option<std::ffi::OsString>);
-impl Drop for TrackerPolicyEnv {
+/// Restores the default tracker policy on drop (even on panic).
+struct TrackerPolicyRestore;
+impl Drop for TrackerPolicyRestore {
     fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", value),
-            None => std::env::remove_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL"),
-        }
+        ace_swarm::discover::set_tracker_allow_non_global(false);
     }
 }
 
@@ -800,9 +797,9 @@ async fn production_metadata_discovery_never_announces_the_inbound_port() {
         build_announce_response, build_connect_response, parse_announce_request,
         parse_connect_request,
     };
-    let _restore = TrackerPolicyEnv(std::env::var_os("OUTPACE_TRACKER_ALLOW_NON_GLOBAL"));
+    let _restore = TrackerPolicyRestore;
     // The tracker below is on loopback, which the default tracker policy refuses.
-    std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", "1");
+    ace_swarm::discover::set_tracker_allow_non_global(true);
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let tracker = format!("udp://{}/announce", socket.local_addr().unwrap());
     let serving = SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 9), 8621);
@@ -831,7 +828,7 @@ async fn production_metadata_discovery_never_announces_the_inbound_port() {
         .with_bep9_content_id_fallback(true)
         .with_inbound_announce_port(Some(6881))
         .with_trackers(vec![tracker]);
-    assert_eq!(p.discovery_announce_port(), 6881);
+    assert_eq!(discovery_port(&p.announce_peer_port), 6881);
     let discovery = p.metadata_discovery(key);
     let (sender, mut receiver) = mpsc::channel(16);
     let run = tokio::spawn(discovery(
@@ -876,7 +873,7 @@ async fn multi_file_disk_preflight_runs_per_selected_file_not_for_the_torrent() 
         let mut p = provider().with_bep9_content_id_fallback(true);
         p.cache_type = cache_type;
         p.cache_dir = cache.clone();
-        p.vod_disk_reserve = u64::MAX;
+        p.store_policy.set_vod_disk_reserve(u64::MAX);
         // Resolution itself never refuses a multi-file torrent for its aggregate size.
         let vod = p
             .resolve_vod_inner_with_catalog(
@@ -900,6 +897,10 @@ async fn multi_file_disk_preflight_runs_per_selected_file_not_for_the_torrent() 
                     ProviderError::NoSpace(_)
                 ))
             ));
+            // The resolved handle follows a live change: the file was not started yet.
+            p.store_policy.set_vod_disk_reserve(0);
+            let selected = crate::vod_select::select(vod.clone(), Some(2)).await;
+            assert_eq!(selected.unwrap().content_length(), 16_385);
         } else {
             assert_eq!(selected.unwrap().content_length(), 16_385);
         }
