@@ -93,6 +93,7 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
         warm_peers: WarmPeerCache::memory(),
     };
@@ -335,6 +336,7 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
         warm_peers: WarmPeerCache::memory(),
     };
@@ -647,6 +649,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
         store_factory: test_store_factory(4096, None),
         enabled: true,
         prefetch_pieces: 0,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig::default(),
         warm_peers: WarmPeerCache::new(std::path::Path::new(""), true),
     };
@@ -1058,6 +1061,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
     let credit = actor
         .continuity
         .resync_credit
+        .spans
         .first()
         .expect("retained final packet provenance")
         .1

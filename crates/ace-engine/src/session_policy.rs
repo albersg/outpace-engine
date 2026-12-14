@@ -15,13 +15,15 @@ use tokio::sync::watch;
 pub type SessionPolicyRx = watch::Receiver<Arc<SessionPolicy>>;
 
 /// The `stream.*` values applied to new sessions (`stream.session_buffer`, `prefetch_pieces`,
-/// `prebuffer.*`, `recovery.*`, `hls.*` except the shared history total, and `audio.*`).
+/// `skip_repeats`, `prebuffer.*`, `recovery.*`, `hls.*` except the shared history total, and `audio.*`).
 #[derive(Clone, Debug)]
 pub struct SessionPolicy {
     /// Depth of each session's fan-out channel.
     pub session_buffer: usize,
     /// Exact live prefetch depth; `None` derives it per stream.
     pub prefetch_pieces: Option<u64>,
+    /// Leave out stretches of a live stream that its emitter sent before (#826).
+    pub skip_repeats: bool,
     pub startup_buffer: StartupBufferConfig,
     pub live_recovery: LiveRecoveryConfig,
     /// HLS packaging geometry and startup timeout.
@@ -41,6 +43,7 @@ impl Default for SessionPolicy {
         Self {
             session_buffer: DEFAULT_SESSION_BUFFER,
             prefetch_pieces: None,
+            skip_repeats: true,
             startup_buffer: StartupBufferConfig::default(),
             live_recovery: LiveRecoveryConfig::default(),
             hls: HlsConfig::default(),
@@ -63,6 +66,7 @@ impl SessionPolicy {
         Self {
             session_buffer: config.session_buffer,
             prefetch_pieces: config.prefetch_pieces,
+            skip_repeats: config.skip_repeats,
             startup_buffer: config.startup_buffer,
             live_recovery: config.live_recovery,
             hls: config.hls,
@@ -103,6 +107,7 @@ mod tests {
         let default = SessionPolicy::default();
         assert_eq!(from_config.session_buffer, default.session_buffer);
         assert_eq!(from_config.prefetch_pieces, default.prefetch_pieces);
+        assert_eq!(from_config.skip_repeats, default.skip_repeats);
         assert_eq!(from_config.startup_buffer, default.startup_buffer);
         assert_eq!(from_config.live_recovery, default.live_recovery);
         assert_eq!(from_config.hls, default.hls);

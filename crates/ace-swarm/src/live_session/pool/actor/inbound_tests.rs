@@ -61,6 +61,7 @@ impl Fixture {
                 store_factory: test_store_factory(4096, None),
                 enabled: false,
                 prefetch_pieces: 0,
+                skip_repeats: true,
                 live_recovery: policy,
                 warm_peers: WarmPeerCache::memory(),
             },

@@ -830,6 +830,8 @@ async fn run_http_reconnect_case(
         max_reasm_pieces_ahead: 64,
     };
     let source = AceProvider::new(Arc::new(Identity::generate()), 0)
+        // The pieces loop one clip with the same timestamps.
+        .with_skip_repeats(false)
         .with_seed_registry(producer_registry.clone())
         .with_prefetch_pieces(Some(HTTP_RECOVERY_PREFETCH))
         .with_startup_buffer(StartupBufferConfig {

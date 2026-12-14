@@ -98,7 +98,7 @@ fn registry_defaults_equal_config_default() {
 
 #[test]
 fn registry_paths_follow_the_naming_rules() {
-    assert_eq!(PROPS.len(), 91);
+    assert_eq!(PROPS.len(), 92);
     let mut paths = BTreeSet::new();
     let mut envs = BTreeSet::new();
     for prop in PROPS {

@@ -222,6 +222,7 @@ fn wired_properties_are_live_and_applied() {
         (&super::super::DIAGNOSTICS_METRICS_ENABLED, "1"),
         (&super::super::STREAM_SESSION_BUFFER, "512"),
         (&super::super::STREAM_PREFETCH_PIECES, "17"),
+        (&super::super::STREAM_SKIP_REPEATS, "0"),
         (&super::super::STREAM_PREBUFFER_DURATION_MS, "10000"),
         (&super::super::STREAM_PREBUFFER_MAX_BYTES, "1000000"),
         (&super::super::STREAM_PREBUFFER_TIMEOUT_MS, "5000"),
@@ -1580,6 +1581,7 @@ async fn session_properties_publish_a_new_session_policy() {
         json!({"set": {
             "stream.session_buffer": 64,
             "stream.prefetch_pieces": 9,
+            "stream.skip_repeats": false,
             "stream.prebuffer.duration_ms": 0,
             "stream.recovery.max_active_upstreams": 6,
             "stream.hls.window_segments": 10,
@@ -1589,12 +1591,13 @@ async fn session_properties_publish_a_new_session_policy() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["applied"].as_array().unwrap().len(), 7, "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 8, "{body}");
     assert!(body["pending"].as_array().unwrap().is_empty(), "{body}");
     let policy = fx.session.borrow().clone();
     assert!(!Arc::ptr_eq(&before, &policy));
     assert_eq!(policy.session_buffer, 64);
     assert_eq!(policy.prefetch_pieces, Some(9));
+    assert!(before.skip_repeats && !policy.skip_repeats);
     assert_eq!(policy.startup_buffer.target_ms, 0);
     assert_eq!(policy.live_recovery.max_active_upstreams, 6);
     assert_eq!(policy.hls.window_segments, 10);

@@ -4,6 +4,7 @@
 
 use ace_media::audio::{AudioCodec, LayoutDecision, LiveAudioSelection};
 use ace_media::mpegts::{self, KeyframeGate, SelectedPcrClock, TsResync, TS_PACKET_LEN};
+use ace_media::repeat::RepeatFilter;
 use ace_wire::bencode::Bencode;
 use ace_wire::handshake::{Handshake, HandshakeProtocol};
 use ace_wire::message::PeerMessage;
@@ -197,6 +198,48 @@ fn gate(data: &[u8], chunk_size: usize) -> Vec<u8> {
     output
 }
 
+/// Whatever the packets say, the filter only removes whole runs of them: what it keeps is in
+/// order, accounted for, and nothing disappears unless it reports a repeat.
+fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
+    let (mut parser, mut filter) = (TsResync::new(), RepeatFilter::new());
+    let now = std::time::Instant::now();
+    let mut pending = Vec::new();
+    for (index, chunk) in data.chunks(chunk_size).enumerate() {
+        if jump == Some(index) {
+            // A piece skip: alignment starts again and held data is gone.
+            parser = TsResync::new();
+            filter.reset();
+            pending.clear();
+        }
+        let report = parser.push_report(chunk);
+        pending.extend_from_slice(&report.bytes);
+        let was_skipping = filter.skipping();
+        let output = filter.push(report, now);
+        assert!(output.consumed <= pending.len());
+        let (mut last, mut kept) = (0, Vec::new());
+        for range in &output.selected {
+            assert!(range.start >= last && range.end <= output.consumed);
+            assert!(range.start.is_multiple_of(TS_PACKET_LEN));
+            kept.extend_from_slice(&pending[range.clone()]);
+            last = range.end;
+        }
+        assert_eq!(kept, output.bytes);
+        if let Some(at) = output.rejoined {
+            assert!(jump.is_some_and(|jump| index >= jump));
+            assert!(at <= kept.len() && at.is_multiple_of(TS_PACKET_LEN));
+        }
+        let mut last = 0;
+        for boundary in &output.boundaries {
+            assert!(boundary.output_offset >= last && boundary.output_offset <= kept.len());
+            assert!(boundary.output_offset.is_multiple_of(TS_PACKET_LEN));
+            last = boundary.output_offset;
+        }
+        let skipped = was_skipping || filter.skipping() || !output.skipped.is_empty();
+        assert!(skipped || kept.len() == output.consumed);
+        pending.drain(..output.consumed);
+    }
+}
+
 pub fn media_resync(data: &[u8]) {
     if data.len() > MAX_INPUT {
         return;
@@ -206,6 +249,14 @@ pub fn media_resync(data: &[u8]) {
     let chunk_size = 1 + usize::from(data.first().copied().unwrap_or(0));
     assert_eq!(whole, resync(data, chunk_size));
     assert_eq!(whole, resync(data, TS_PACKET_LEN));
+    repeats(data, MAX_INPUT, None);
+    repeats(data, chunk_size, None);
+    repeats(data, TS_PACKET_LEN, None);
+    repeats(
+        data,
+        TS_PACKET_LEN,
+        Some(usize::from(data.last().copied().unwrap_or(0))),
+    );
     let mut clock = SelectedPcrClock::new();
     let mut selection = LiveAudioSelection::default();
     for packet in data.as_chunks::<TS_PACKET_LEN>().0 {

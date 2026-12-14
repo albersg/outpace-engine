@@ -26,6 +26,8 @@ mod reciprocal;
 pub(in crate::live_session) mod refresh;
 #[cfg(test)]
 mod refresh_tests;
+#[cfg(test)]
+mod repeat_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod scheduling_bench;
 #[cfg(test)]
@@ -1620,6 +1622,12 @@ fn finish_output_step(
         if continuity.pending_output.is_empty() {
             // Nothing of this piece is left to send.
             continuity.note_output_sent();
+            if continuity.repeats.as_ref().is_some_and(|r| r.skipping()) {
+                // The upstreams delivered; the emitter only sent again what already played.
+                let now = continuity.output_clock.now(Instant::now());
+                continuity.last_progress = now;
+                continuity.next_needed_since = now;
+            }
             continuity.output_ceiling = None;
             continuity.output_clock.end(Instant::now());
             return None;

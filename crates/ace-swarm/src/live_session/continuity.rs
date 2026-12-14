@@ -182,8 +182,8 @@ impl Continuity {
                 pending_credit: Default::default(),
                 output_piece: None,
                 delivered: None,
-                resync_credit: Vec::new(),
-                resync_tail: 0,
+                resync_credit: CreditTrack::default(),
+                repeat_credit: CreditTrack::default(),
                 output_ceiling: None,
                 last_progress: output_clock.now(now),
                 first_output: FirstOutput::AwaitCorroboration,
@@ -199,7 +199,9 @@ impl Continuity {
                 live_recovery,
                 reasm,
                 resync: ace_media::mpegts::TsResync::new(),
+                repeats: None,
                 output_gate: ace_media::mpegts::KeyframeGate::new_passthrough(),
+                interrupted_gate: None,
                 transport_recovery: None,
                 discontinuity_pending: false,
                 scheduler: Scheduler::new(live_recovery.max_piece_advance as usize),
@@ -554,9 +556,7 @@ impl Continuity {
             self.arm_output_gate();
         } else {
             // No published stream exists to mark discontinuous at provisional startup.
-            self.resync = ace_media::mpegts::TsResync::new();
-            self.resync_credit.clear();
-            self.resync_tail = 0;
+            self.reset_alignment();
         }
         self.active_peers.prune_below(target);
         self.requested_at.retain(|&p, _| p >= target);
@@ -577,11 +577,37 @@ impl Continuity {
                 recovery.loss_events
             );
         }
-        self.output_gate = ace_media::mpegts::KeyframeGate::new();
-        self.resync = ace_media::mpegts::TsResync::new();
-        self.resync_credit.clear();
-        self.resync_tail = 0;
+        let gate = std::mem::replace(
+            &mut self.output_gate,
+            ace_media::mpegts::KeyframeGate::new(),
+        );
+        if gate.is_locked() {
+            self.interrupted_gate = self
+                .repeats
+                .is_some()
+                .then_some((gate, self.discontinuity_pending));
+        } else if !self.repeats.as_ref().is_some_and(|r| r.interrupted()) {
+            // Video that never got out has passed the filter since.
+            self.interrupted_gate = None;
+        }
+        self.reset_alignment();
         self.discontinuity_pending = true;
+    }
+
+    /// Leave out what the emitter sends again (#826).
+    pub(super) fn skip_repeats(&mut self) {
+        let timeout = self.live_recovery.stale_upstream_timeout();
+        self.repeats = Some(ace_media::repeat::RepeatFilter::with_stale_timeout(timeout));
+    }
+
+    /// Drop partial packets and held media: the next piece does not follow the last one.
+    fn reset_alignment(&mut self) {
+        self.resync = ace_media::mpegts::TsResync::new();
+        self.resync_credit = CreditTrack::default();
+        if let Some(repeats) = &mut self.repeats {
+            repeats.reset();
+        }
+        self.repeat_credit = CreditTrack::default();
     }
 
     fn filter_output_after_discontinuity(
@@ -594,6 +620,7 @@ impl Continuity {
             recovery.withheld_bytes += output.withheld_bytes;
         }
         if let Some(reason) = output.resumed {
+            self.interrupted_gate = None;
             if let Some(recovery) = self.transport_recovery.take() {
                 crate::alog!(
                     "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={}",
@@ -639,50 +666,50 @@ impl Continuity {
         bytes: &[u8],
         credit: Option<Arc<OutputCredit>>,
     ) -> Vec<LiveOutput> {
-        if let Some(credit) = credit.filter(|_| !bytes.is_empty()) {
-            self.resync_credit
-                .push((self.resync_tail..self.resync_tail + bytes.len(), credit));
-        }
-        let total = self.resync_tail + bytes.len();
-        let output = self.resync.push_report(bytes);
-        let mut spans = Vec::new();
-        let mut at = 0;
-        let mut offset = 0;
-        for range in &output.selected {
-            while at < self.resync_credit.len() && self.resync_credit[at].0.end <= range.start {
-                at += 1;
-            }
-            let mut j = at;
-            while j < self.resync_credit.len() && self.resync_credit[j].0.start < range.end {
-                let (source, credit) = &self.resync_credit[j];
-                let start = source.start.max(range.start);
-                let end = source.end.min(range.end);
-                spans.push((
-                    offset + start - range.start..offset + end - range.start,
-                    credit.clone(),
-                ));
-                j += 1;
-            }
-            offset += range.len();
-        }
-        self.resync_credit.retain_mut(|(range, _)| {
-            if range.end <= output.consumed {
-                return false;
-            }
-            *range = range.start.saturating_sub(output.consumed)..range.end - output.consumed;
-            true
-        });
-        self.resync_tail = total - output.consumed;
-        let mut chunks = Vec::new();
+        self.resync_credit.add(bytes.len(), credit);
+        let report = self.resync.push_report(bytes);
+        let spans = self.resync_credit.settle(&report.selected, report.consumed);
         let mut start = 0;
+        let (bytes, mut boundaries, spans) = match &mut self.repeats {
+            None => (report.bytes, report.boundaries, spans),
+            Some(repeats) => {
+                self.repeat_credit.add_spans(report.bytes.len(), spans);
+                let output = repeats.push(report, Instant::now());
+                for repeat in &output.skipped {
+                    crate::alog!(
+                        "[ace] left out a repeat by the emitter: back_ms={} frames={}",
+                        repeat.duration.as_millis(),
+                        repeat.frames
+                    );
+                }
+                let spans = self.repeat_credit.settle(&output.selected, output.consumed);
+                let gate = output.rejoined.and_then(|_| self.interrupted_gate.take());
+                if let Some((at, gate)) = output.rejoined.zip(gate) {
+                    // What came between the piece skip and the copy belongs to the copy.
+                    (self.output_gate, self.discontinuity_pending) = gate;
+                    self.transport_recovery = None;
+                    start = at;
+                }
+                (output.bytes, output.boundaries, spans)
+            }
+        };
+        boundaries.retain(|boundary| start == 0 || boundary.output_offset > start);
+        let mut chunks = Vec::new();
         let mut emitted = self.emitted;
-        for boundary in output.boundaries {
+        for boundary in boundaries {
             if let Some(prefix) = self.filter_output_after_discontinuity(
-                &output.bytes[start..boundary.output_offset],
+                &bytes[start..boundary.output_offset],
                 &slice_credit(&spans, start..boundary.output_offset),
             ) {
                 emitted += prefix.bytes.len() as u64;
                 chunks.push(prefix);
+            }
+            self.output_gate.rearm_for_discontinuity();
+            self.discontinuity_pending = true;
+            start = boundary.output_offset;
+            if boundary.discarded_bytes == 0 {
+                // Media goes on elsewhere after a repeat; no bytes were lost.
+                continue;
             }
             crate::alog!(
                 "[mpegts] transport resync discarded boundary bytes: discarded_bytes={} batch_aligned_offset={} stream_output_offset={}",
@@ -700,13 +727,10 @@ impl Continuity {
                 });
             recovery.discarded_bytes += boundary.discarded_bytes;
             recovery.loss_events += 1;
-            self.output_gate.rearm_for_discontinuity();
-            self.discontinuity_pending = true;
-            start = boundary.output_offset;
         }
         if let Some(suffix) = self.filter_output_after_discontinuity(
-            &output.bytes[start..],
-            &slice_credit(&spans, start..output.bytes.len()),
+            &bytes[start..],
+            &slice_credit(&spans, start..bytes.len()),
         ) {
             chunks.push(suffix);
         }
@@ -771,6 +795,69 @@ impl Continuity {
 
     pub(super) fn update_peer_window(&mut self, id: u64, min_piece: u64, max_piece: u64) {
         self.active_peers.update_window(id, min_piece, max_piece);
+    }
+}
+
+type CreditSpan = (std::ops::Range<usize>, Arc<OutputCredit>);
+
+/// Which producer each undecided byte of a filtering stage came from.
+#[derive(Default)]
+pub(super) struct CreditTrack {
+    pub(super) spans: Vec<CreditSpan>,
+    /// Undecided bytes, credited or not.
+    len: usize,
+}
+
+impl CreditTrack {
+    fn add(&mut self, len: usize, credit: Option<Arc<OutputCredit>>) {
+        if let Some(credit) = credit.filter(|_| len > 0) {
+            self.spans.push((self.len..self.len + len, credit));
+        }
+        self.len += len;
+    }
+
+    fn add_spans(&mut self, len: usize, spans: Vec<CreditSpan>) {
+        let base = self.len;
+        self.spans.extend(
+            spans
+                .into_iter()
+                .map(|(range, credit)| (base + range.start..base + range.end, credit)),
+        );
+        self.len += len;
+    }
+
+    /// The credit of the `selected` ranges, positioned in their concatenation. Drops what
+    /// belongs to the `consumed` prefix.
+    fn settle(&mut self, selected: &[std::ops::Range<usize>], consumed: usize) -> Vec<CreditSpan> {
+        let mut spans = Vec::new();
+        let mut at = 0;
+        let mut offset = 0;
+        for range in selected {
+            while at < self.spans.len() && self.spans[at].0.end <= range.start {
+                at += 1;
+            }
+            let mut j = at;
+            while j < self.spans.len() && self.spans[j].0.start < range.end {
+                let (source, credit) = &self.spans[j];
+                let start = source.start.max(range.start);
+                let end = source.end.min(range.end);
+                spans.push((
+                    offset + start - range.start..offset + end - range.start,
+                    credit.clone(),
+                ));
+                j += 1;
+            }
+            offset += range.len();
+        }
+        self.spans.retain_mut(|(range, _)| {
+            if range.end <= consumed {
+                return false;
+            }
+            *range = range.start.saturating_sub(consumed)..range.end - consumed;
+            true
+        });
+        self.len -= consumed;
+        spans
     }
 }
 

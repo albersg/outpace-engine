@@ -503,6 +503,7 @@ async fn retained_signed_resume_credit_control(mode: ResumeCredit) {
         store_factory: test_store_factory(16384, None),
         enabled: false,
         prefetch_pieces: 1,
+        skip_repeats: true,
         live_recovery: LiveRecoveryConfig {
             max_active_upstreams: 2,
             max_parallel_connect: 2,
@@ -708,6 +709,7 @@ async fn open_cached_session(
         }),
         enabled: true,
         prefetch_pieces: 1,
+        skip_repeats: true,
         live_recovery: LiveRecoveryOptions::default(),
         warm_peers: cache,
     };
