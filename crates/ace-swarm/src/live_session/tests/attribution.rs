@@ -3,8 +3,6 @@ use super::*;
 
 const PIECE: u32 = 7;
 const CHUNKS: u16 = 2;
-/// Scripted command telling a peer to close its connection without reporting it.
-const CLOSE: u16 = u16::MAX;
 
 enum Seen {
     /// The peer was asked for every chunk of a piece.
@@ -71,7 +69,7 @@ impl SignedPiece {
 /// disconnect, and sends exactly the chunks the test hands it.
 struct Swarm {
     addrs: Vec<SocketAddrV4>,
-    send: Vec<mpsc::UnboundedSender<(u16, Vec<u8>)>>,
+    send: Vec<mpsc::UnboundedSender<Option<PeerMessage>>>,
     seen: mpsc::UnboundedReceiver<Seen>,
     servers: Vec<tokio::task::JoinHandle<()>>,
     rx: mpsc::Receiver<LiveOutput>,
@@ -94,7 +92,7 @@ impl Swarm {
             };
             let client = TcpStream::connect(addr).await.unwrap();
             let (server, _) = listener.accept().await.unwrap();
-            let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<(u16, Vec<u8>)>();
+            let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Option<PeerMessage>>();
             let seen_tx = seen_tx.clone();
             servers.push(tokio::spawn(async move {
                 let mut session = PeerSession::new(server);
@@ -114,13 +112,11 @@ impl Swarm {
                                 return;
                             }
                         },
-                        Some((chunk, bytes)) = chunk_rx.recv() => {
-                            if chunk == CLOSE {
+                        command = chunk_rx.recv() => {
+                            let Some(Some(message)) = command else {
                                 return;
-                            }
-                            let _ = session
-                                .send(&build_piece(0, PIECE, chunk, [0; 8], &bytes))
-                                .await;
+                            };
+                            let _ = session.send(&message).await;
                         }
                     }
                 }
@@ -191,9 +187,13 @@ impl Swarm {
     }
 
     async fn next_request(&mut self) -> usize {
+        self.next_request_for(PIECE).await
+    }
+
+    async fn next_request_for(&mut self, expected: u32) -> usize {
         match self.next().await {
             Seen::Request(peer, piece) => {
-                assert_eq!(piece, PIECE);
+                assert_eq!(piece, expected);
                 peer
             }
             Seen::Closed(peer) => panic!("peer {peer} was disconnected unexpectedly"),
@@ -201,11 +201,13 @@ impl Swarm {
     }
 
     fn send(&self, peer: usize, chunk: u16, bytes: Vec<u8>) {
-        self.send[peer].send((chunk, bytes)).unwrap();
+        self.send[peer]
+            .send(Some(build_piece(0, PIECE, chunk, [0; 8], &bytes)))
+            .unwrap();
     }
 
     fn close(&self, peer: usize) {
-        self.send(peer, CLOSE, Vec::new());
+        self.send[peer].send(None).unwrap();
     }
 
     async fn output(&mut self) -> Vec<u8> {
@@ -219,11 +221,23 @@ impl Swarm {
 
     /// Bytes of `peer`'s late copy that the pool did not publish again.
     async fn late_copy_rejected(&mut self, peer: usize, piece: &SignedPiece) -> u64 {
+        self.late_copy_rejected_for(peer, PIECE, piece).await
+    }
+
+    async fn late_copy_rejected_for(
+        &mut self,
+        peer: usize,
+        index: u32,
+        piece: &SignedPiece,
+    ) -> u64 {
         let first = piece.authentic_chunk(0);
         let second = piece.authentic_chunk(1);
         let bytes = (first.len() + second.len()) as u64;
-        self.send(peer, 0, first);
-        self.send(peer, 1, second);
+        for (chunk, data) in [(0, first), (1, second)] {
+            self.send[peer]
+                .send(Some(build_piece(0, index, chunk, [0; 8], &data)))
+                .unwrap();
+        }
         match tokio::time::timeout(Duration::from_millis(200), self.rx.recv()).await {
             Err(_) | Ok(None) => bytes,
             Ok(Some(output)) => panic!(
@@ -465,6 +479,11 @@ async fn live_cursor_hedge_measurement() {
         "hedge=true rounds={ROUNDS} slow_answer_ms={SLOW_ANSWER_MS} fast_answer_ms={FAST_ANSWER_MS} measured_backup_request_ms={} measured_output_gap_ms={} duplicate_payload_bytes={} startup_ms={STARTUP_MS} modeled_playback_gap_ms={with_model}",
         with.backup_request_ms, with.output_gap_ms, with.duplicate_bytes
     );
+    let trained = measured_backup_gap().await;
+    println!(
+        "hedge=measured measured_backup_request_ms={} measured_output_gap_ms={} duplicate_payload_bytes={}",
+        trained.backup_request_ms, trained.output_gap_ms, trained.duplicate_bytes
+    );
 }
 
 struct ActorGap {
@@ -528,6 +547,60 @@ async fn measure_actor_gap(
         output_gap_ms = output_gap_ms.max(gap);
         swarm.finish().await;
     }
+    ActorGap {
+        backup_request_ms,
+        output_gap_ms,
+        duplicate_bytes,
+    }
+}
+
+/// Train both real socket peers with complete signed pieces before stalling a
+/// single cursor owner. The first HAVE bypasses initial peer ranking on purpose.
+async fn measured_backup_gap() -> ActorGap {
+    let piece = SignedPiece::new();
+    let policy = LiveRecoveryConfig {
+        max_active_upstreams: 2,
+        max_piece_advance: 1,
+        request_timeout_ms: 1500,
+        request_check_interval_ms: 1500,
+        ..default_live_recovery()
+    };
+    let mut swarm = Swarm::start(&piece, 2, policy).await;
+    let slow = swarm.next_request().await;
+    let fast = 1 - slow;
+    let have = |swarm: &Swarm, peer: usize, index| {
+        swarm.send[peer]
+            .send(Some(PeerMessage::Have(index)))
+            .unwrap();
+    };
+    let answer = |swarm: &Swarm, peer: usize, index| {
+        for chunk in 0..CHUNKS {
+            let msg = build_piece(0, index, chunk, [0; 8], &piece.authentic_chunk(chunk));
+            swarm.send[peer].send(Some(msg)).unwrap();
+        }
+    };
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    answer(&swarm, slow, PIECE);
+    let _ = swarm.output().await;
+
+    have(&swarm, fast, PIECE + 1);
+    assert_eq!(swarm.next_request_for(PIECE + 1).await, fast);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    answer(&swarm, fast, PIECE + 1);
+    let _ = swarm.output().await;
+
+    have(&swarm, slow, PIECE + 2);
+    assert_eq!(swarm.next_request_for(PIECE + 2).await, slow);
+    let started = Instant::now();
+    have(&swarm, fast, PIECE + 2);
+    assert_eq!(swarm.next_request_for(PIECE + 2).await, fast);
+    let backup_request_ms = started.elapsed().as_millis() as u64;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    answer(&swarm, fast, PIECE + 2);
+    let _ = swarm.output().await;
+    let output_gap_ms = started.elapsed().as_millis() as u64;
+    let duplicate_bytes = swarm.late_copy_rejected_for(slow, PIECE + 2, &piece).await;
+    swarm.finish().await;
     ActorGap {
         backup_request_ms,
         output_gap_ms,

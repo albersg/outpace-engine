@@ -972,6 +972,7 @@ impl PoolActor<'_> {
                         replacing: replacement.map(|id| (&mut self.peers, id)),
                     },
                     permit,
+                    None,
                 );
                 Some((runtime, corroborates))
             },
@@ -1309,8 +1310,8 @@ impl PoolActor<'_> {
         let made_output = false;
 
         if let Some(lc) = LiveChunk::borrow_from_message(&m) {
-            self.continuity
-                .skip_far_behind_live(self.continuity.output_clock.now(Instant::now()));
+            let received_at = self.continuity.output_clock.now(Instant::now());
+            self.continuity.skip_far_behind_live(received_at);
             let piece = lc.piece as u64;
             if self
                 .continuity
@@ -1388,6 +1389,17 @@ impl PoolActor<'_> {
                         ace_wire::reassembly::LiveAcceptance::SourceVerified
                             | ace_wire::reassembly::LiveAcceptance::UnsignedAssemblyAccepted
                     ) {
+                        if self.continuity.hedged_cursor != Some(piece)
+                            && self.continuity.single_source(piece, addr)
+                        {
+                            if let Some(&started) = self.continuity.requested_at.get(&piece) {
+                                self.continuity.active_peers.note_delivery(
+                                    peer_id,
+                                    piece,
+                                    received_at.duration_since(started),
+                                );
+                            }
+                        }
                         self.continuity
                             .publication
                             .entry(piece)

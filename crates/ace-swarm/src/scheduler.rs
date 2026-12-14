@@ -10,6 +10,10 @@
 use ace_wire::extended::LivePosition;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::time::Duration;
+
+const NEAR_CURSOR_PIECES: u64 = 3;
+const UNKNOWN_DELIVERY_MS: u16 = 400;
 
 /// A peer as the scheduler sees it this tick.
 #[derive(Debug, Clone, Copy)]
@@ -26,10 +30,13 @@ pub struct PeerView {
     pub in_flight: usize,
 }
 
-impl PeerView {
-    fn covers(&self, piece: u64) -> bool {
-        self.min_piece <= piece && piece <= self.max_piece
-    }
+struct AssignmentCapacity {
+    id: u64,
+    min_piece: u64,
+    max_piece: u64,
+    spare: usize,
+    slots: usize,
+    delivery_ms: u16,
 }
 
 /// Tracks outstanding piece requests and assigns new ones across peers.
@@ -62,6 +69,7 @@ struct ActivePeer {
     max_piece: u64,
     unchoked: bool,
     in_flight: BTreeSet<u64>,
+    delivery_ms: u16,
 }
 
 impl ActivePeer {
@@ -120,6 +128,7 @@ impl ActivePeers {
                 max_piece: window.max_piece.max(0) as u64,
                 unchoked: false,
                 in_flight: BTreeSet::new(),
+                delivery_ms: 0,
             },
         );
         if replaced.is_some() && self.holds_top_edge(id) {
@@ -127,6 +136,62 @@ impl ActivePeers {
             self.rebuild_top_edges();
         } else {
             self.note_edge(HostEdge { host, id, edge });
+        }
+    }
+
+    /// One clean, unhedged completion of a whole piece. Equal-sized live pieces make
+    /// request-to-completion time a useful proxy for both latency and delivery rate.
+    pub(crate) fn note_delivery(&mut self, id: u64, piece: u64, elapsed: Duration) {
+        // A timed-out owner may still have a copy in flight after reassignment.
+        // Its late reply cannot be timed against the replacement's request.
+        if self
+            .peers
+            .iter()
+            .any(|(&other, peer)| other != id && peer.in_flight.contains(&piece))
+        {
+            return;
+        }
+        if let Some(peer) = self.peers.get_mut(&id) {
+            if peer.in_flight.contains(&piece) {
+                let sample = elapsed.as_millis().clamp(25, 2_000) as u16;
+                peer.delivery_ms = if peer.delivery_ms == 0 {
+                    sample
+                } else {
+                    (peer.delivery_ms * 3 + sample) / 4
+                };
+            }
+        }
+    }
+
+    /// Keep the half-timeout for an unmeasured pool. When a measured backup could
+    /// deliver quickly, allow it to cover a late primary after a grace period.
+    pub(crate) fn hedge_delay(
+        &self,
+        piece: u64,
+        scheduler: &Scheduler,
+        timeout: Duration,
+    ) -> Duration {
+        let half = timeout / 2;
+        let mut primary = None;
+        let mut backup = u16::MAX;
+        for peer in self.peers.values() {
+            if peer.in_flight.contains(&piece) {
+                primary = Some(peer.delivery_ms);
+            } else if peer.delivery_ms != 0 && peer.has_request_room(piece, scheduler.max_in_flight)
+            {
+                backup = backup.min(peer.delivery_ms);
+            }
+        }
+        let Some(primary) = primary.filter(|&ms| ms != 0) else {
+            return half;
+        };
+        // Give a normally quick owner twice its observed delivery time. A much
+        // quicker backup can justify spending the spare slot before a slow owner.
+        let grace = primary.min(backup).max(125) as u64 * 2;
+        if backup <= 200 {
+            half.min(Duration::from_millis(grace))
+        } else {
+            half
         }
     }
 
@@ -300,21 +365,19 @@ impl ActivePeers {
         head: u64,
         queue_slots: Option<&BTreeMap<u64, usize>>,
     ) -> Vec<PeerAssignment> {
-        let views: Vec<PeerView> = self
-            .peers
-            .iter()
-            .map(|(&id, peer)| PeerView {
-                id,
-                min_piece: peer.min_piece,
-                max_piece: peer.max_piece,
-                unchoked: peer.unchoked,
-                in_flight: peer.in_flight.len(),
-            })
-            .collect();
-        let assigned = match queue_slots {
-            Some(slots) => scheduler.assign_with_queue_slots(next_needed, head, &views, slots),
-            None => scheduler.assign(next_needed, head, &views),
-        };
+        let views = self.peers.iter().map(|(&id, peer)| {
+            (
+                PeerView {
+                    id,
+                    min_piece: peer.min_piece,
+                    max_piece: peer.max_piece,
+                    unchoked: peer.unchoked,
+                    in_flight: peer.in_flight.len(),
+                },
+                peer.delivery_ms,
+            )
+        });
+        let assigned = scheduler.assign_inner::<true>(next_needed, head, views, queue_slots);
         let mut out = Vec::with_capacity(assigned.len());
         for (peer_id, piece) in assigned {
             if let Some(peer) = self.peers.get_mut(&peer_id) {
@@ -328,7 +391,7 @@ impl ActivePeers {
     }
 
     /// Give each reissued piece to the best covering peer that has not gone silent on it,
-    /// using the scheduler's preference (most spare slots, then the earliest window end).
+    /// using the scheduler's delivery, capacity and window preferences.
     /// A piece with no such peer is left to the scheduler, which may ask a silent peer
     /// again as a last resort. Only runs while a timed-out piece is pending, so it is
     /// kept out of line; it copies the queue credits only when it places a piece.
@@ -368,6 +431,11 @@ impl ActivePeers {
                 })
                 .max_by_key(|(_, peer)| {
                     (
+                        std::cmp::Reverse(delivery_cost(
+                            peer.delivery_ms,
+                            peer.in_flight.len(),
+                            piece - next_needed,
+                        )),
                         scheduler.max_in_flight - peer.in_flight.len(),
                         std::cmp::Reverse(peer.max_piece.min(head)),
                     )
@@ -457,8 +525,9 @@ impl ActivePeers {
                 }
                 has_owner = true;
             } else if peer.has_request_room(piece, scheduler.max_in_flight) && has_queue_room(id) {
-                // Minimise load, then the window end. Exact ties favour the last view.
+                // Prefer expected delivery, then available capacity and the earlier window end.
                 let rank = (
+                    delivery_cost(peer.delivery_ms, peer.in_flight.len(), 0),
                     peer.in_flight.len(),
                     peer.max_piece.min(head),
                     std::cmp::Reverse(id),
@@ -468,7 +537,7 @@ impl ActivePeers {
                 }
             }
         }
-        best.filter(|_| has_owner).map(|(_, _, id)| id.0)
+        best.filter(|_| has_owner).map(|(_, _, _, id)| id.0)
     }
 
     /// Give `piece` to `id` when that peer can request it and has a free slot.
@@ -612,6 +681,18 @@ impl ActivePeers {
     }
 }
 
+fn delivery_cost(delivery_ms: u16, occupied: usize, distance: u64) -> usize {
+    if distance >= NEAR_CURSOR_PIECES {
+        return 0;
+    }
+    let estimate = if delivery_ms == 0 {
+        UNKNOWN_DELIVERY_MS
+    } else {
+        delivery_ms
+    };
+    usize::from(estimate) * (occupied.min(7) + 1)
+}
+
 impl Scheduler {
     /// `max_in_flight` is the per-peer cap on outstanding requests.
     pub fn new(max_in_flight: usize) -> Self {
@@ -628,10 +709,16 @@ impl Scheduler {
     /// has spare in-flight capacity. Returns `(peer_id, piece)` pairs and records them as
     /// in-flight.
     pub fn assign(&mut self, next_needed: u64, head: u64, peers: &[PeerView]) -> Vec<(u64, u64)> {
-        self.assign_inner(next_needed, head, peers, None)
+        self.assign_inner::<false>(
+            next_needed,
+            head,
+            peers.iter().copied().map(|peer| (peer, 0)),
+            None,
+        )
     }
 
     /// Queue credits constrain admission; reserved pieces do not consume its bounded scan.
+    #[cfg(test)]
     pub(crate) fn assign_with_queue_slots(
         &mut self,
         next_needed: u64,
@@ -639,14 +726,19 @@ impl Scheduler {
         peers: &[PeerView],
         queue_slots: &BTreeMap<u64, usize>,
     ) -> Vec<(u64, u64)> {
-        self.assign_inner(next_needed, head, peers, Some(queue_slots))
+        self.assign_inner::<false>(
+            next_needed,
+            head,
+            peers.iter().copied().map(|peer| (peer, 0)),
+            Some(queue_slots),
+        )
     }
 
-    fn assign_inner(
+    fn assign_inner<const WEIGHTED: bool>(
         &mut self,
         next_needed: u64,
         head: u64,
-        peers: &[PeerView],
+        peers: impl Iterator<Item = (PeerView, u16)>,
         queue_slots: Option<&BTreeMap<u64, usize>>,
     ) -> Vec<(u64, u64)> {
         // Drop bookkeeping for pieces we've moved past.
@@ -667,24 +759,36 @@ impl Scheduler {
             self.completed.drain(..passed);
         }
 
+        // At the live edge many turns have no new piece. Prune above, then
+        // avoid building the capacity table until there is something to assign.
+        if next_needed > head {
+            return Vec::new();
+        }
+
         // Remaining capacity per peer for this tick (only unchoked peers can serve).
-        let mut cap: Vec<(PeerView, usize, usize)> = peers
-            .iter()
-            .filter(|p| p.unchoked)
-            .map(|p| {
+        let mut cap: Vec<_> = peers
+            .filter(|(p, _)| p.unchoked)
+            .map(|(p, delivery)| {
                 let spare = self.max_in_flight.saturating_sub(p.in_flight);
                 let slots = match queue_slots {
                     Some(slots) => slots.get(&p.id).copied().unwrap_or(0),
                     None => spare,
                 };
-                (*p, spare, slots)
+                AssignmentCapacity {
+                    id: p.id,
+                    min_piece: p.min_piece,
+                    max_piece: p.max_piece,
+                    spare,
+                    slots,
+                    delivery_ms: delivery,
+                }
             })
             .collect();
 
         // Keep the original remaining-spare scan for unconstrained calls. Credited
         // turns must also pass reservations made on earlier worker turns, without
         // letting an untrusted head or reserved piece extend the scan indefinitely.
-        let total_spare: u64 = cap.iter().map(|(_, c, _)| *c as u64).sum();
+        let total_spare: u64 = cap.iter().map(|peer| peer.spare as u64).sum();
         let scan_slots = if queue_slots.is_some() {
             // The original empty-batch policy horizon, independent of queue slots.
             cap.iter().fold(0_u64, |total, _| {
@@ -706,20 +810,39 @@ impl Scheduler {
                 // For unconstrained calls scan_ceiling equals the original ceiling.
                 ceiling = ceiling.saturating_add(1).min(scan_ceiling);
             } else {
-                // Prefer the peer with the most spare capacity that covers this piece, to
-                // spread load. Break ties by the earliest window end within this pass: use
-                // the less flexible peer now rather than strand its slot, keeping broader
-                // peers for later pieces. Differences beyond the ceiling cannot help this
-                // pass, so those (and exact) ties keep the last-view order.
+                // Near the cursor, favor expected delivery time accounting for queued
+                // work. Spare capacity spreads the remaining load. Earliest window end
+                // breaks ties so narrower peers contribute while they still cover a piece.
                 let horizon = ceiling;
+                let distance = piece - next_needed;
                 if let Some(slot) = cap
                     .iter_mut()
-                    .filter(|(p, c, slots)| *c > 0 && *slots > 0 && p.covers(piece))
-                    .max_by_key(|(p, c, _)| (*c, std::cmp::Reverse(p.max_piece.min(horizon))))
+                    .filter(|peer| {
+                        peer.spare > 0
+                            && peer.slots > 0
+                            && peer.min_piece <= piece
+                            && piece <= peer.max_piece
+                    })
+                    .max_by_key(|peer| {
+                        let time = if WEIGHTED {
+                            delivery_cost(
+                                peer.delivery_ms,
+                                self.max_in_flight - peer.spare,
+                                distance,
+                            )
+                        } else {
+                            0
+                        };
+                        (
+                            std::cmp::Reverse(time),
+                            peer.spare,
+                            std::cmp::Reverse(peer.max_piece.min(horizon)),
+                        )
+                    })
                 {
-                    out.push((slot.0.id, piece));
-                    slot.1 -= 1;
-                    slot.2 -= 1;
+                    out.push((slot.id, piece));
+                    slot.spare -= 1;
+                    slot.slots -= 1;
                     self.requested.insert(piece);
                 }
             }
@@ -796,6 +919,14 @@ mod tests {
             unchoked,
             in_flight,
         }
+    }
+
+    #[test]
+    fn measured_delivery_wins_urgent_pieces_without_stranding_narrow_peers() {
+        let peers = [(peer(1, 0, 3, true, 0), 800), (peer(2, 0, 10, true, 0), 80)];
+        let assigned = Scheduler::new(4).assign_inner::<true>(0, 10, peers.into_iter(), None);
+        assert_eq!(assigned[0], (2, 0));
+        assert!(assigned.iter().any(|&(id, _)| id == 1));
     }
 
     /// Bounded synthetic measurement of the steady-state scheduling turn: assign up to the

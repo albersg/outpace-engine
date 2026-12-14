@@ -16,6 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 /// would block a session task indefinitely — a real hazard once swarm orchestration
 /// fans out across many flaky peers.
 pub const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum wire size, including the length prefix, of a probe control frame.
+pub const PROBE_CONTROL_FRAME_BYTES: usize = 16 * 1024;
 const INBOUND_PEER_ID_GRACE: Duration = Duration::from_millis(20);
 
 /// Outgoing basic-handshake progress, retained by the caller if it cancels the exchange.
@@ -537,19 +539,18 @@ impl PeerSession<TcpStream> {
         &mut self,
         wait_when_idle: bool,
     ) -> Result<Option<PeerMessage>> {
-        const FRAME_BUDGET: usize = 16 * 1024;
         loop {
             let settled = !self.late_peer_id_possible || self.skip_late_peer_id();
             if settled {
                 if let Some((message, consumed)) = PeerMessage::decode(&self.buf)? {
-                    if consumed > FRAME_BUDGET {
+                    if consumed > PROBE_CONTROL_FRAME_BYTES {
                         return Err(PeerError::Protocol("probe frame exceeds read budget"));
                     }
                     self.buf.advance(consumed);
                     return Ok(Some(message));
                 }
             }
-            let room = FRAME_BUDGET.saturating_sub(self.buf.len());
+            let room = PROBE_CONTROL_FRAME_BYTES.saturating_sub(self.buf.len());
             if room == 0 {
                 return Err(PeerError::Protocol("probe frame exceeds read budget"));
             }

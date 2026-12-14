@@ -90,12 +90,14 @@ pub(super) async fn activate_upstream_peer_with_policy(
             replacing,
         },
         permit,
+        None,
     ))
 }
 
 fn commit_upstream_peer(
     inputs: ActivationInputs<'_>,
     permit: WorkerPermit,
+    proven_head: Option<u64>,
 ) -> (PeerRuntime, Option<SocketAddrV4>) {
     let ActivationInputs {
         peer_id,
@@ -113,7 +115,13 @@ fn commit_upstream_peer(
     let replaced =
         replacing.and_then(|(peers, id)| pool_support::retire_peer_runtime(id, peers, continuity));
     continuity.register_active_peer(peer_id, upstream.addr, upstream.window);
+    let prior_head = continuity.head;
     continuity.refresh_trusted_head();
+    if let Some(proven_head) = proven_head {
+        // Keep the advertised window for scheduling. Admission alone must not
+        // advance playback past the piece that justified this replacement.
+        continuity.head = continuity.head.min(prior_head.max(proven_head));
+    }
     continuity.set_peer_unchoked(peer_id, upstream.unchoked);
     if continuity.reconnect_pool {
         continuity.recovery_event(RecoveryEvent::UpstreamReconnect);

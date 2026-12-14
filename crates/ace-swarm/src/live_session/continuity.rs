@@ -476,11 +476,16 @@ impl Continuity {
             .map(|&started| (piece, started))
     }
 
-    /// Wake at the half-timeout even when no peer is sending. After the deadline
+    /// Wake at the hedge deadline even when no peer is sending. After the deadline
     /// the regular wake or a peer event can retry admission if no slot was free.
     pub(super) fn cursor_hedge_wait(&self, now: Instant) -> Option<Duration> {
-        let (_, started) = self.cursor_hedge_request()?;
-        let deadline = started + self.live_recovery.request_timeout() / 2;
+        let (piece, started) = self.cursor_hedge_request()?;
+        let deadline = started
+            + self.active_peers.hedge_delay(
+                piece,
+                &self.scheduler,
+                self.live_recovery.request_timeout(),
+            );
         let remaining = deadline.duration_since(self.output_clock.now(now));
         (!remaining.is_zero() && !self.playback_hold()).then_some(remaining)
     }
@@ -516,6 +521,11 @@ impl Continuity {
         if floor <= next {
             return None;
         }
+        self.skip_evicted_gap_to(floor, now);
+        Some(floor)
+    }
+
+    pub(super) fn skip_evicted_gap_to(&mut self, floor: u64, now: EffectiveInstant) {
         self.recovery_event(RecoveryEvent::SkippedEvictedGap);
         // Workers may still hold queued whole-piece requests below the new cursor; stop
         // their remaining chunks, as a live-head skip does.
@@ -530,7 +540,6 @@ impl Continuity {
         self.piece_producers.retain(|&p, _| p >= floor);
         self.solo.prune_below(floor);
         self.next_needed_since = now;
-        Some(floor)
     }
 
     /// Enforce the configured live cushion immediately, before requests or publication.

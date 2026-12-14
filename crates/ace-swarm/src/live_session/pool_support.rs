@@ -617,7 +617,12 @@ fn hedge_cursor_request(
     };
     let elapsed = now.duration_since(started);
     let timeout = continuity.live_recovery.request_timeout();
-    if elapsed < timeout / 2 || elapsed >= timeout {
+    if elapsed >= timeout
+        || elapsed
+            < continuity
+                .active_peers
+                .hedge_delay(piece, &continuity.scheduler, timeout)
+    {
         return;
     }
     let Some(id) = continuity.active_peers.backup_peer(
