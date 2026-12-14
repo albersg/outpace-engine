@@ -21,13 +21,15 @@ Columns:
   [Pending changes](Properties#pending-changes). `now (new …)` means the change takes effect at
   once, but only for what the parentheses name: a stream, HLS packager or request that is already
   running keeps the values it started with (see
-  [What takes effect at once](Properties#what-takes-effect-at-once)). `restart` means the change is kept as
+  [What takes effect at once](Properties#what-takes-effect-at-once)). `reload` means the change is
+  pending until a [reload](Properties#reloading) succeeds in replacing the listener it belongs to.
+  `restart` means the change is kept as
   pending until the next start. A value set over HTTP is not kept across a restart: the
   restarted engine builds its values from the built-in and image defaults, the config file,
   the environment and `--set`. The change survives only when it was saved to the config file
   and no environment variable or `--set` overrides it (a saved `http.bind` stays overridden while
   `OUTPACE_BIND` is set). `GET /properties?meta=true` and `outpace config schema`
-  report `now` or `restart` as `applies`, and what a change affects as `effect`.
+  report `now`, `reload` or `restart` as `applies`, and what a change affects as `effect`.
 - **Planned apply**: the registry's apply class, which says how later versions will apply a
   change: `live` (with what it affects), `reload` (with the part of the engine restarted) or
   `restart`. It is the `apply` field of `GET /properties?meta=true` and `outpace config schema`.
@@ -39,7 +41,7 @@ Columns:
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `engine.data_dir` | `OUTPACE_DATA_DIR` | `path` | the platform data directory joined with `outpace` | restart | restart | local-access | Directory for the identity seed, persisted broadcasts and other engine state. |
 | `engine.max_sessions` | `OUTPACE_MAX_SESSIONS` | `uint (sources)` | `0` | now | live (now) |  | Most provider sessions admitted at once; 0 is unlimited. |
-| `http.bind` | `OUTPACE_BIND` | `addr` | `"127.0.0.1:6878"` | restart | reload (http) |  | Address the HTTP API listens on. |
+| `http.bind` | `OUTPACE_BIND` | `addr` | `"127.0.0.1:6878"` | reload | reload (http) |  | Address the HTTP API listens on. |
 | `http.allowed_hosts` | `OUTPACE_ALLOWED_HOSTS` | `list<string>` | `[]` | now | live (now) |  | Extra Host names the HTTP API answers; `*` disables the check. |
 | `http.host_check` | `OUTPACE_HOST_CHECK` | `enum(default, strict)` | `"default"` | now | live (now) |  | `strict` stops trusting single-label and local-suffix Host names. |
 | `http.media_cors_origins` | `OUTPACE_MEDIA_CORS_ORIGINS` | `list<origin>` | `[]` | now | live (now) |  | Browser origins allowed to read the native media routes cross-origin. |
@@ -80,16 +82,16 @@ Columns:
 | `stream.audio.ffmpeg_path` | `OUTPACE_FFMPEG_PATH` | `path` | `"ffmpeg"` | now (new sessions) | live (new sessions) | local-access | FFmpeg executable used for audio conversion. |
 | `stream.origin_hls.managed` | `OUTPACE_MANAGED_HLS` | `bool` | `false` | now (new resolutions) | live (new resolutions) |  | Serve origin HLS through a bounded local relay. |
 | `stream.origin_hls.as_ts` | `OUTPACE_HLS_AS_TS` | `bool` | `false` | now (new requests) | live (new requests) |  | Serve origin HLS from `/ace/getstream` as one MPEG-TS body. |
-| `peer.listen` | `OUTPACE_PEER_LISTEN` | `addr` | `"0.0.0.0:8621"` | restart | reload (peer) |  | Address the peer-protocol listener binds to. |
+| `peer.listen` | `OUTPACE_PEER_LISTEN` | `addr` | `"0.0.0.0:8621"` | reload | reload (peer) |  | Address the peer-protocol listener binds to. |
 | `peer.seeding.enabled` | `OUTPACE_ENABLE_SEEDING` | `bool` | `true` | restart | live (new sessions) |  | Upload to peers over connections the engine opens. |
-| `peer.inbound.enabled` | `OUTPACE_ENABLE_INBOUND` | `bool` | `true` | restart | reload (peer) |  | Accept inbound peer connections and seed them. |
+| `peer.inbound.enabled` | `OUTPACE_ENABLE_INBOUND` | `bool` | `true` | reload | reload (peer) |  | Accept inbound peer connections and seed them. |
 | `peer.inbound.adopt` | `OUTPACE_ADOPT_INBOUND` | `bool` | `false` | restart | live (new inbound connections) |  | Offer inbound peers to the live pool as download sources. |
 | `peer.inbound.max_connections` | `OUTPACE_MAX_INBOUND` | `uint (connections)` | `64` | now | live (now) |  | Most inbound peer connections retained; 0 acts as 1. |
 | `peer.inbound.max_per_stream` | `OUTPACE_MAX_INBOUND_PER_STREAM` | `uint (connections)` | `16` | now | live (now) |  | Most inbound connections per stream; 0 disables the per-stream cap. |
 | `peer.inbound.max_unchoked` | `OUTPACE_MAX_UNCHOKED` | `uint (peers)` | `8` | now | live (now) |  | Stable unchoked peers per served stream, plus one optimistic slot. |
-| `peer.port_mapping.enabled` | `OUTPACE_ENABLE_PORT_MAPPING` | `bool` | `false` | restart | reload (peer) |  | Map the peer port on the home gateway. |
-| `peer.port_mapping.backend` | `OUTPACE_PORT_MAP_BACKEND` | `enum(auto, upnp, natpmp, none)` | `"auto"` | restart | reload (peer) |  | Gateway protocol used for port mapping. |
-| `peer.port_mapping.external_port` | `OUTPACE_PORT_MAP_EXTERNAL_PORT` | `uint (port)` | `(unset)` | restart | reload (peer) |  | External port requested on the gateway; unset uses the peer port. |
+| `peer.port_mapping.enabled` | `OUTPACE_ENABLE_PORT_MAPPING` | `bool` | `false` | reload | reload (peer) |  | Map the peer port on the home gateway. |
+| `peer.port_mapping.backend` | `OUTPACE_PORT_MAP_BACKEND` | `enum(auto, upnp, natpmp, none)` | `"auto"` | reload | reload (peer) |  | Gateway protocol used for port mapping. |
+| `peer.port_mapping.external_port` | `OUTPACE_PORT_MAP_EXTERNAL_PORT` | `uint (port)` | `(unset)` | reload | reload (peer) |  | External port requested on the gateway; unset uses the peer port. |
 | `store.seed.max_bytes` | `OUTPACE_SEED_STORE_BYTES` | `uint (bytes)` | `134217728` | now (new stores) | live (new stores) |  | Byte ceiling of each shared reseed store. |
 | `store.seed.retention_secs` | `OUTPACE_SEED_RETENTION_SECS` | `uint (s)` | `45` | now (new stores) | live (new stores) |  | Recent live data kept for reseeding; 0 keeps the byte bound only. |
 | `store.seed.ttl_secs` | `OUTPACE_SEED_TTL_SECS` | `uint (s)` | `300` | now | live (now) |  | Idle time after which an ownerless seed entry is evicted; 0 disables the reaper. |
@@ -105,17 +107,17 @@ Columns:
 | `discovery.descriptor_fallback_entries` | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `uint (descriptors)` | `64` | now | live (now) |  | Last-known-good descriptors kept for catalog outages; 0 disables. |
 | `discovery.resolvers` | `OUTPACE_RESOLVERS` | `list<resolver spec>` | `[]` | now (new lookups) | live (new lookups) | secret, local-access | Open resolvers asked for names. |
 | `discovery.resolver_attesters` | `OUTPACE_RESOLVER_ATTESTERS` | `list<64-hex ed25519 key>` | `[]` | now (new lookups) | live (new lookups) |  | Trusted resolver attestation keys. |
-| `relay.bind` | `OUTPACE_RESOLVER_BIND` | `addr` | `(unset)` | restart | reload (relay) |  | Address the resolver relay listens on; unset turns the relay off. |
-| `relay.tokens` | `OUTPACE_RESOLVER_TOKENS` | `list<string>` | `[]` | restart | reload (relay) | secret | Bearer tokens the relay accepts. |
-| `relay.tokens_file` | `OUTPACE_RESOLVER_TOKENS_FILE` | `path` | `(unset)` | restart | reload (relay) | local-access | File of relay bearer tokens, one per line. |
-| `relay.rate_per_minute` | `OUTPACE_RESOLVER_RATE` | `uint (names per minute per token)` | `120` | restart | reload (relay) |  | Names each token may resolve per minute. |
-| `relay.cache_entries` | `OUTPACE_RESOLVER_CACHE_ENTRIES` | `uint (entries)` | `1024` | restart | reload (relay) |  | Cached relay answers; 0 disables the cache. |
-| `relay.attestation_key_file` | `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | `path` | `(unset)` | restart | reload (relay) | local-access | File holding the relay's ed25519 attestation seed. |
-| `broadcast.ingest.rtmp.bind` | `OUTPACE_RTMP_BIND` | `addr` | `"127.0.0.1:1935"` | restart | reload (rtmp) |  | Address the RTMP ingest listener binds to. |
-| `broadcast.ingest.srt.bind` | `OUTPACE_SRT_BIND` | `addr` | `(unset)` | restart | reload (srt) |  | Address the SRT ingest listener binds to; unset turns it off. |
-| `broadcast.ingest.srt.passphrase_file` | `OUTPACE_SRT_PASSPHRASE_FILE` | `path` | `(unset)` | restart | reload (srt) | local-access | File holding the SRT passphrase. |
-| `broadcast.ingest.srt.latency_ms` | `OUTPACE_SRT_LATENCY_MS` | `uint (ms)` | `120` | restart | reload (srt) |  | SRT receive latency. |
-| `broadcast.ingest.srt.max_connections` | `OUTPACE_SRT_MAX_CONNECTIONS` | `uint (connections)` | `4` | restart | reload (srt) |  | Concurrent SRT publishers. |
+| `relay.bind` | `OUTPACE_RESOLVER_BIND` | `addr` | `(unset)` | reload | reload (relay) |  | Address the resolver relay listens on; unset turns the relay off. |
+| `relay.tokens` | `OUTPACE_RESOLVER_TOKENS` | `list<string>` | `[]` | reload | reload (relay) | secret | Bearer tokens the relay accepts. |
+| `relay.tokens_file` | `OUTPACE_RESOLVER_TOKENS_FILE` | `path` | `(unset)` | reload | reload (relay) | local-access | File of relay bearer tokens, one per line. |
+| `relay.rate_per_minute` | `OUTPACE_RESOLVER_RATE` | `uint (names per minute per token)` | `120` | reload | reload (relay) |  | Names each token may resolve per minute. |
+| `relay.cache_entries` | `OUTPACE_RESOLVER_CACHE_ENTRIES` | `uint (entries)` | `1024` | reload | reload (relay) |  | Cached relay answers; 0 disables the cache. |
+| `relay.attestation_key_file` | `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | `path` | `(unset)` | reload | reload (relay) | local-access | File holding the relay's ed25519 attestation seed. |
+| `broadcast.ingest.rtmp.bind` | `OUTPACE_RTMP_BIND` | `addr` | `"127.0.0.1:1935"` | reload | reload (rtmp) |  | Address the RTMP ingest listener binds to. |
+| `broadcast.ingest.srt.bind` | `OUTPACE_SRT_BIND` | `addr` | `(unset)` | reload | reload (srt) |  | Address the SRT ingest listener binds to; unset turns it off. |
+| `broadcast.ingest.srt.passphrase_file` | `OUTPACE_SRT_PASSPHRASE_FILE` | `path` | `(unset)` | reload | reload (srt) | local-access | File holding the SRT passphrase. |
+| `broadcast.ingest.srt.latency_ms` | `OUTPACE_SRT_LATENCY_MS` | `uint (ms)` | `120` | reload | reload (srt) |  | SRT receive latency. |
+| `broadcast.ingest.srt.max_connections` | `OUTPACE_SRT_MAX_CONNECTIONS` | `uint (connections)` | `4` | reload | reload (srt) |  | Concurrent SRT publishers. |
 | `broadcast.sources` | `OUTPACE_BROADCAST_SOURCES` | `map` | `{}` | restart | reload (broadcast_sources) | secret | Declared pull sources, by broadcast name. |
 | `broadcast.sources_allow_non_global` | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE` | `bool` | `false` | now (new source attachments and reconnects) | live (new source attachments and reconnects) |  | Allow pull sources on non-global addresses (env: exact `1`). |
 | `broadcast.options` | `OUTPACE_BROADCAST_OPTIONS` | `map` | `{}` | now (new identity admissions) | live (new identity admissions) |  | Origination profiles, by broadcast name. |

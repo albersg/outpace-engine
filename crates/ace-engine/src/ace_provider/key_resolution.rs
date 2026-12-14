@@ -520,7 +520,8 @@ impl AceProvider {
 
 /// The relay's DHT source for `key:` names, backed by `provider`'s lookup. It keeps the
 /// resolvers `provider` has now, the ones the relay itself starts with: a later
-/// `discovery.resolvers` change reaches playback only.
+/// `discovery.resolvers` change reaches playback at once, and the relay when a reload of it
+/// calls this again.
 pub fn relay_key_lookup(provider: Arc<AceProvider>) -> crate::relay::KeyLookup {
     let resolvers = provider.resolvers.current();
     Arc::new(move |name, forward| {

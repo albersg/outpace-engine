@@ -217,7 +217,7 @@ impl AceProvider {
         let announce_info = info.clone();
         let metadata = info.metadata.clone();
         let announce_port = self.announce_peer_port.clone();
-        let reachability = self.reachability.clone();
+        let reachability = Some(self.reachability.clone());
         let private = self.peer_policy.is_private();
         // `OUTPACE_PROXY_MODE=fallback`: candidates were found, but if no peer of this start
         // connects at all within the window (a peer that connected and dropped still counts),

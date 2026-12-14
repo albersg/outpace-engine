@@ -1,6 +1,7 @@
 //! The properties API (design sections 4.2, 4.3 and 4.5): `GET /properties`,
-//! `GET /properties/{path}`, `GET /properties/defaults`, `PATCH /properties`, and the
-//! `properties` object of `GET /engine`.
+//! `GET /properties/{path}`, `GET /properties/defaults`, `PATCH /properties`,
+//! `POST /properties/save`, `POST /engine/reload`, and the `properties` object of
+//! `GET /engine`.
 //!
 //! Every entry is built when a revision is committed ([`super::store::PropertyStore`]), from
 //! the layers, the environment and the configured [`Config`]. A read only filters the
@@ -15,6 +16,7 @@
 
 use super::layers::{api_setting, display_json, env_toml, Layers, Setting, Source};
 use super::report::{default_json, matches_prefix, unit_name};
+use super::store::reload::ReloadError;
 use super::store::save::{Mode, SaveError, SaveRequest};
 use super::store::{PatchError, PatchRequest, PropertyStore};
 use super::{by_path, Apply, DefaultValue, Effect, Prop, Type, Value, PROPS};
@@ -53,15 +55,21 @@ pub fn engine_json(snapshot: Option<&Snapshot>) -> JsonValue {
     }
 }
 
-/// The top-level `pending` lists. Nothing applies a pending change before the next start in
-/// this build, so every pending path is listed under `restart`.
+/// The top-level `pending` lists: each pending path under what applies it, the entry's
+/// `needs`.
 fn pending_json(pending: &BTreeMap<&'static str, JsonValue>) -> JsonValue {
-    let restart: Vec<&str> = PROPS
-        .iter()
-        .map(|prop| prop.path)
-        .filter(|path| pending.contains_key(path))
-        .collect();
-    json!({ "reload": [], "restart": restart })
+    let needing = |needs: &str| -> Vec<&str> {
+        PROPS
+            .iter()
+            .map(|prop| prop.path)
+            .filter(|path| {
+                pending
+                    .get(path)
+                    .is_some_and(|entry| entry["needs"] == needs)
+            })
+            .collect()
+    };
+    json!({ "reload": needing("reload"), "restart": needing("restart") })
 }
 
 /// Everything the read routes report for one revision, built when it is committed.
@@ -168,6 +176,11 @@ impl Snapshot {
             config_file,
             entries,
         }
+    }
+
+    /// The top-level `pending` lists of this revision.
+    pub(super) fn pending_lists(&self) -> &JsonValue {
+        &self.pending_lists
     }
 
     fn entry(&self, path: &str) -> Option<&Entry> {
@@ -580,11 +593,13 @@ pub fn mount(app: Router, snapshot: Snapshot) -> Router {
     routes(app, Reads::Fixed(Arc::new(snapshot)))
 }
 
-/// Add the read routes, `PATCH /properties` and `POST /properties/save` over `store` to
-/// `app`, mounted like [`mount`].
+/// Add the read routes, `PATCH /properties`, `POST /properties/save` and
+/// `POST /engine/reload` over `store` to `app`, mounted like [`mount`].
 pub fn mount_store(app: Router, store: Arc<PropertyStore>) -> Router {
     let reads = Reads::Store(store);
-    routes(app, reads.clone()).route("/properties/save", post(save).with_state(reads))
+    routes(app, reads.clone())
+        .route("/properties/save", post(save).with_state(reads.clone()))
+        .route("/engine/reload", post(reload).with_state(reads))
 }
 
 fn routes(app: Router, reads: Reads) -> Router {
@@ -852,6 +867,7 @@ async fn patch(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Re
         )
             .into_response(),
         Err(PatchError::Validation(errors)) => validation_failed(errors),
+        Err(PatchError::ReloadInProgress) => error(StatusCode::CONFLICT, "reload_in_progress"),
         Err(PatchError::Internal) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
@@ -946,12 +962,9 @@ async fn save(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Res
     match store.save(request).await {
         Ok(outcome) => (StatusCode::OK, Json(outcome.to_json())).into_response(),
         Err(SaveError::Disabled) => error(StatusCode::CONFLICT, "config_file_disabled"),
+        Err(SaveError::ReloadInProgress) => error(StatusCode::CONFLICT, "reload_in_progress"),
         Err(SaveError::Changed) => error(StatusCode::CONFLICT, "config_file_changed"),
-        Err(SaveError::FileInvalid(message)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": { "code": "config_file_invalid", "message": message } })),
-        )
-            .into_response(),
+        Err(SaveError::FileInvalid(message)) => config_file_invalid(&message),
         Err(SaveError::Validation(errors)) => validation_failed(errors),
         Err(SaveError::WriteFailed) => {
             error(StatusCode::INTERNAL_SERVER_ERROR, "config_write_failed")
@@ -963,6 +976,54 @@ async fn save(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Res
             .into_response(),
         Err(SaveError::Internal) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
+}
+
+fn config_file_invalid(message: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "error": { "code": "config_file_invalid", "message": message } })),
+    )
+        .into_response()
+}
+
+/// `POST /engine/reload` (design section 4.4). The body is optional; after [`write_body`], a
+/// malformed shape is `400`. `500 reload_failed` still lists the units that did reload.
+async fn reload(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Response {
+    let Reads::Store(store) = reads else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let reread_file = match write_body(&store, &headers, body, true).await {
+        Ok(value) => reload_request(value),
+        Err(response) => return *response,
+    };
+    let Some(reread_file) = reread_file else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    match store.reload(reread_file).await {
+        Ok(outcome) if outcome.failed.is_empty() => {
+            (StatusCode::OK, Json(outcome.to_json())).into_response()
+        }
+        Ok(outcome) => (StatusCode::INTERNAL_SERVER_ERROR, Json(outcome.to_json())).into_response(),
+        Err(ReloadError::InProgress) => error(StatusCode::CONFLICT, "reload_in_progress"),
+        Err(ReloadError::FileInvalid(message)) => config_file_invalid(&message),
+        Err(ReloadError::Validation(errors)) => validation_failed(errors),
+        Err(ReloadError::Internal) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+/// `reread_file` of a `POST /engine/reload` body, `None` when the body is not valid.
+fn reload_request(body: Option<JsonValue>) -> Option<bool> {
+    let Some(body) = body else {
+        return Some(false);
+    };
+    let mut reread_file = false;
+    for (key, value) in body.as_object()? {
+        match (key.as_str(), value) {
+            ("reread_file", JsonValue::Bool(reread)) => reread_file = *reread,
+            _ => return None,
+        }
+    }
+    Some(reread_file)
 }
 
 /// Parse a `POST /properties/save` body: `mode`, `paths` (paths or prefixes), `remove`

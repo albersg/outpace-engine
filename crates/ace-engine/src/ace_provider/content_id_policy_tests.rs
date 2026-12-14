@@ -828,7 +828,7 @@ async fn production_metadata_discovery_never_announces_the_inbound_port() {
         .with_bep9_content_id_fallback(true)
         .with_inbound_announce_port(Some(6881))
         .with_trackers(vec![tracker]);
-    assert_eq!(p.discovery_announce_port(), 6881);
+    assert_eq!(discovery_port(&p.announce_peer_port), 6881);
     let discovery = p.metadata_discovery(key);
     let (sender, mut receiver) = mpsc::channel(16);
     let run = tokio::spawn(discovery(

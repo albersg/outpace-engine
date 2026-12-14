@@ -5,8 +5,8 @@ same settings as dotted [properties](Properties) in a TOML config file or `--set
 line. This page lists every setting the daemon reads by topic: each **Setting** cell names the
 variable and, under it, the property. The [Environment Variables](Environment-Variables) page
 lists the same settings A to Z, and the [Property Reference](Property-Reference) lists every
-property with its type, default and whether a change over HTTP applies at once or at the next
-start.
+property with its type, default and whether a change over HTTP applies at once, with a reload or
+at the next start.
 
 ## How settings are applied
 
@@ -18,16 +18,20 @@ start.
   [Properties](Properties#where-a-value-comes-from). `outpace config show` prints where each
   value comes from.
 - **Read at startup.** The config file, the environment and `--set` are read once; restart the
-  daemon after changing them. With Docker Compose, recreate the container
+  daemon after changing them. (edge) For the config file a
+  [reload](Properties#reloading) can be enough: `POST /engine/reload` with `reread_file`, or
+  `SIGHUP`, reads it again. With Docker Compose, recreate the container
   (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
   (edge) `PATCH /properties` changes some settings while the daemon runs (the `Host` check,
   media CORS, the compat, search, cast and metrics routes, managed HLS origins,
   `OUTPACE_MAX_SESSIONS`, the buffering, recovery, HLS, timeshift and audio settings of streams
   started afterwards, the inbound peer limits, the seed store bounds and reaper, the shared
   timeshift budget, the VOD disk reserve, the discovery and broadcast policy such as catalog
-  hosts, resolvers and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`) and keeps every other
-  change until the next start. [Properties](Properties#what-takes-effect-at-once) lists them. The
-  [Property Reference](Property-Reference) marks each property `now` or `restart`.
+  hosts, resolvers and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`).
+  Changes to the listeners (the HTTP, RTMP, SRT, peer and relay addresses and their settings, and
+  port mapping) wait for [`POST /engine/reload`](Properties#reloading), and every other change for
+  the next start. [Properties](Properties#what-takes-effect-at-once) lists them. The
+  [Property Reference](Property-Reference) marks each property `now`, `reload` or `restart`.
   `POST /properties/save` writes those changes to the config file, so they apply after a
   restart too, unless an environment variable or `--set` still sets them: those win over the
   file at the next start, and the save response lists them under `shadowed`. See

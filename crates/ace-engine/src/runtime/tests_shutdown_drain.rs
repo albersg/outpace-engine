@@ -7,7 +7,7 @@ use bytes::Bytes;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::{timeout, Duration};
 
@@ -61,6 +61,21 @@ impl Drop for TestDirectory {
     }
 }
 
+/// Connect to the HTTP listener of the engine of `data_dir`, once it recorded where that is. The
+/// system picks the port: one reserved here first could be taken by a parallel test.
+async fn connect(data_dir: &std::path::Path) -> (std::net::SocketAddr, TcpStream) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(address) = crate::healthcheck::recorded_address(data_dir) {
+                break (address, TcpStream::connect(address).await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the runtime must start its HTTP listener")
+}
+
 async fn shutdown_with_open_stream(path: &str) {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -68,11 +83,9 @@ async fn shutdown_with_open_stream(path: &str) {
                 std::env::temp_dir()
                     .join(format!("outpace-http-shutdown-{}", rand::random::<u64>())),
             );
-            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = probe.local_addr().unwrap();
             let mut runtime = build_runtime(
                 Config {
-                    bind: address,
+                    bind: "127.0.0.1:0".parse().unwrap(),
                     rtmp_bind: "127.0.0.1:0".parse().unwrap(),
                     data_dir: dir.0.clone(),
                     networks: vec![],
@@ -98,7 +111,6 @@ async fn shutdown_with_open_stream(path: &str) {
             runtime.manager = manager.clone();
             runtime.networks = vec!["shutdown-test".into()];
             let (stop, stopped) = oneshot::channel();
-            drop(probe);
             let serving = tokio::task::spawn_local(async move {
                 serve_http_until(runtime, async move {
                     let _ = stopped.await;
@@ -106,19 +118,7 @@ async fn shutdown_with_open_stream(path: &str) {
                 .await
                 .map_err(|error| error.to_string())
             });
-            let mut client = timeout(Duration::from_secs(5), async {
-                loop {
-                    match TcpStream::connect(address).await {
-                        Ok(client) => break client,
-                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                        Err(error) => panic!("local HTTP connection failed: {error}"),
-                    }
-                }
-            })
-            .await
-            .expect("the runtime must start its HTTP listener");
+            let (address, mut client) = connect(&dir.0).await;
             client
                 .write_all(
                     format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
@@ -174,11 +174,9 @@ async fn shutdown_finishes_with_an_open_unread_event_feed() {
                 std::env::temp_dir()
                     .join(format!("outpace-feed-shutdown-{}", rand::random::<u64>())),
             );
-            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = probe.local_addr().unwrap();
             let runtime = build_runtime(
                 Config {
-                    bind: address,
+                    bind: "127.0.0.1:0".parse().unwrap(),
                     rtmp_bind: "127.0.0.1:0".parse().unwrap(),
                     data_dir: dir.0.clone(),
                     networks: vec![],
@@ -191,7 +189,6 @@ async fn shutdown_finishes_with_an_open_unread_event_feed() {
             .await
             .unwrap();
             let (stop, stopped) = oneshot::channel();
-            drop(probe);
             let serving = tokio::task::spawn_local(async move {
                 serve_http_until(runtime, async move {
                     let _ = stopped.await;
@@ -199,19 +196,7 @@ async fn shutdown_finishes_with_an_open_unread_event_feed() {
                 .await
                 .map_err(|error| error.to_string())
             });
-            let mut client = timeout(Duration::from_secs(5), async {
-                loop {
-                    match TcpStream::connect(address).await {
-                        Ok(client) => break client,
-                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                        Err(error) => panic!("local HTTP connection failed: {error}"),
-                    }
-                }
-            })
-            .await
-            .expect("the runtime must start its HTTP listener");
+            let (address, mut client) = connect(&dir.0).await;
             client
                 .write_all(format!("GET /events HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
                 .await

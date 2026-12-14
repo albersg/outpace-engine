@@ -31,15 +31,15 @@ unsafe extern "C" {
     fn op_srt_policy(socket: i32, out: *mut RawPolicy) -> i32;
     fn op_srt_close(socket: i32) -> i32;
     fn op_srt_retired(socket: i32) -> i32;
-    fn op_srt_listen(
+    fn op_srt_bind(
         socket: i32,
         ip: *const std::ffi::c_char,
         port: u16,
         scope: u32,
         flow: u32,
-        backlog: i32,
         bound_port: *mut u16,
     ) -> i32;
+    fn op_srt_listen(socket: i32, backlog: i32) -> i32;
     fn op_srt_accept(listener: i32, accepted: *mut i32) -> i32;
     fn op_srt_stream_id(socket: i32, buffer: *mut u8, capacity: i32, length: *mut i32) -> i32;
     fn op_srt_encrypted(socket: i32) -> i32;
@@ -150,14 +150,12 @@ impl Drop for NativeLibrary {
     }
 }
 impl<'a> NativeSocket<'a> {
-    pub fn listen(
+    /// Bind without listening: the address may be one another socket of this process still
+    /// listens on.
+    pub fn bind(
         &mut self,
         mut address: std::net::SocketAddr,
-        backlog: usize,
     ) -> Result<std::net::SocketAddr, NativeError> {
-        if !(1..=16).contains(&backlog) {
-            return Err(NativeError::Listen);
-        }
         let ip =
             std::ffi::CString::new(address.ip().to_string()).map_err(|_| NativeError::Listen)?;
         let (scope, flow) = match address {
@@ -166,13 +164,12 @@ impl<'a> NativeSocket<'a> {
         };
         let mut port = 0;
         if unsafe {
-            op_srt_listen(
+            op_srt_bind(
                 self.socket.ok_or(NativeError::Close)?,
                 ip.as_ptr(),
                 address.port(),
                 scope,
                 flow,
-                backlog as i32,
                 &mut port,
             )
         } != 0
@@ -181,6 +178,16 @@ impl<'a> NativeSocket<'a> {
         }
         address.set_port(port);
         Ok(address)
+    }
+    /// Listen on the address [`Self::bind`] bound.
+    pub fn listen(&mut self, backlog: usize) -> Result<(), NativeError> {
+        if !(1..=16).contains(&backlog) {
+            return Err(NativeError::Listen);
+        }
+        if unsafe { op_srt_listen(self.socket.ok_or(NativeError::Close)?, backlog as i32) } != 0 {
+            return Err(NativeError::Listen);
+        }
+        Ok(())
     }
     pub fn accept(&self) -> Result<Option<NativeSocket<'a>>, NativeError> {
         let mut socket = -1;
@@ -390,7 +397,8 @@ mod tests {
         std::thread::spawn(|| {
             let library = NativeLibrary::acquire().unwrap();
             let mut listener = library.receiver(120, b"synthetic-test-passphrase").unwrap();
-            let address = listener.listen("127.0.0.1:0".parse().unwrap(), 4).unwrap();
+            let address = listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            listener.listen(4).unwrap();
             for (secret, key_bytes, should_connect) in [
                 (None, 16, false),
                 (Some("synthetic-wrong-passphrase"), 16, false),
@@ -467,7 +475,8 @@ mod tests {
         if std::env::var_os("OUTPACE_TEST_SRT_QUIET_CHILD").is_some() {
             let library = NativeLibrary::acquire().unwrap();
             let mut listener = library.receiver(120, b"synthetic-test-passphrase").unwrap();
-            listener.listen("127.0.0.1:0".parse().unwrap(), 4).unwrap();
+            listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            listener.listen(4).unwrap();
             for _ in 0..32 {
                 assert!(listener.accept().unwrap().is_none());
             }

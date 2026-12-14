@@ -71,7 +71,7 @@ async fn stopped(cancel: &mut watch::Receiver<bool>) {
 
 /// Serve `router` on `listener` within `limits` until `cancel` turns true.
 pub(crate) async fn serve(
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     router: axum::Router,
     limits: Limits,
     mut cancel: watch::Receiver<bool>,

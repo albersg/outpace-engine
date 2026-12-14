@@ -366,12 +366,12 @@ fn schema_lists_every_property() {
     assert_eq!(bind["default"], "127.0.0.1:6878");
     assert_eq!(bind["apply"], "reload");
     assert_eq!(bind["reload_unit"], "http");
-    assert_eq!(bind["applies"], "restart");
+    assert_eq!(bind["applies"], "reload");
     let (ok, markdown, _) = run(outpace(&dir).args(["config", "schema", "--format", "markdown"]));
     assert!(ok);
     assert!(
         markdown.contains(
-            "| `http.bind` | `OUTPACE_BIND` | `addr` | `\"127.0.0.1:6878\"` | restart | reload (http) |"
+            "| `http.bind` | `OUTPACE_BIND` | `addr` | `\"127.0.0.1:6878\"` | reload | reload (http) |"
         ),
         "{markdown}"
     );

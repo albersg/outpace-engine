@@ -64,7 +64,8 @@ Each entry is a URL followed by optional space-separated options:
   (after [saving](Properties#saving-to-the-config-file) it), because it would otherwise send a
   local file or variable to a server the caller picked. The property then shows as pending with
   `"reason": "token_source"`. A [relay](#running-a-relay) keeps the resolvers
-  it started with until the next start.
+  it started with until a [reload](Properties#reloading) replaces it, which a change to a
+  `relay.*` property needs, or the next start.
 
 ## What is asked, and when
 

@@ -539,6 +539,8 @@ struct EntryData {
     closed: bool,
     producer: Option<Arc<ProducerAuthority>>,
     announcing: bool,
+    /// Announcing was asked for while there was no inbound port to announce.
+    announce_waiting: bool,
     source: Option<SourceAttachment>,
     source_detach: Option<(Completion, tokio::time::Instant)>,
 }
@@ -585,6 +587,7 @@ impl BroadcastEntry {
                     closed: false,
                     producer: None,
                     announcing: false,
+                    announce_waiting: false,
                     source: None,
                     source_detach: None,
                 }),
@@ -1868,6 +1871,24 @@ impl BroadcastRegistry {
         Ok(observer)
     }
 
+    /// Start announcing the broadcasts that could not before: a reload gave `port` a value.
+    pub(crate) async fn announce_waiting(&self, port: &watch::Receiver<Option<u16>>) {
+        let entries: Vec<_> = self
+            .by_name
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        for (name, entry) in entries {
+            let waiting = entry.state.data.lock().unwrap().announce_waiting;
+            if waiting {
+                // One that ended meanwhile refuses, and has nothing to announce.
+                let _ = self.ensure_announcing(&name, port.clone()).await;
+            }
+        }
+    }
+
     pub async fn ensure_announcing(
         &self,
         name: &str,
@@ -1882,7 +1903,11 @@ impl BroadcastRegistry {
             .ok_or(BroadcastError::StateInvalid)?;
         let mut data = entry.state.data.lock().unwrap();
         Self::check_entry(&entry.state, &data)?;
-        if data.announcing || port.borrow().is_none() {
+        if data.announcing {
+            return Ok(());
+        }
+        if port.borrow().is_none() {
+            data.announce_waiting = true;
             return Ok(());
         }
         let bc = data
@@ -1923,6 +1948,7 @@ impl BroadcastRegistry {
         }
         self.start_key_name(&entry, &mut tasks, name, bc);
         data.announcing = true;
+        data.announce_waiting = false;
         Ok(())
     }
 
@@ -2095,6 +2121,12 @@ impl BroadcastRegistry {
             .lock()
             .unwrap()
             .get_or_insert_with(|| tokio::time::Instant::now() + CLEANUP_GRACE)
+    }
+
+    /// Whether [`Self::cleanup_deadline`] started the one shutdown grace of this registry.
+    #[cfg(test)]
+    pub(crate) fn grace_started(&self) -> bool {
+        self.shutdown_deadline.lock().unwrap().is_some()
     }
 
     pub fn close_admissions(&self) {

@@ -273,35 +273,20 @@ impl Relay {
         clock: fn() -> u64,
     ) -> Self {
         let key = settings.attestation.clone();
-        let own_key = key.as_ref().map(|key| key.public());
-        let restore_resolvers = Arc::clone(&resolvers);
-        let has_catalog = catalog.is_some();
-        let has_dht = key_lookup.is_some();
-        let restore = move |set: &RecordSet, fetched: u64, ttl: u64, source: u64, limit: u64| {
-            let kept = Kept {
-                fetched,
-                ttl,
-                source,
-                stale_limit: limit,
-            };
-            // With an attestation key, a content-id answer is served only as this relay
-            // attests it now: one kept without (or under a rotated key) is dropped and fetched
-            // again, rather than served without the current key's attestation.
-            if let (Some(public), Name::AceStream(_)) = (own_key, &set.name) {
-                let attested = set.chain.iter().any(|record| {
-                    matches!(record, ChainRecord::Attestation(attestation) if attestation.key == public)
-                });
-                if !attested && set.chain.len() < MAX_ATTESTATIONS {
-                    return None;
-                }
-            }
-            restorable(&restore_resolvers, has_catalog, has_dht, set, kept, clock())
-        };
         let cache = Cache::open(
             cache_dir,
             settings.cache_entries,
             cache::MAX_BYTES,
-            &restore,
+            &|set, fetched, ttl, source, stale_limit| {
+                let kept = Kept {
+                    fetched,
+                    ttl,
+                    source,
+                    stale_limit,
+                };
+                let (catalog, dht) = (catalog.is_some(), key_lookup.is_some());
+                keeps(key.as_deref(), &resolvers, catalog, dht, set, kept, clock())
+            },
         );
         Self {
             bind: settings.bind,
@@ -370,6 +355,16 @@ impl Relay {
         listener: tokio::net::TcpListener,
         cancel: tokio::sync::watch::Receiver<bool>,
     ) {
+        self.serve_shared(Arc::new(listener), cancel).await
+    }
+
+    /// [`Self::serve`] on a listener the caller keeps open, so that another relay can take the
+    /// address over without closing it.
+    pub(crate) async fn serve_shared(
+        self: Arc<Self>,
+        listener: Arc<tokio::net::TcpListener>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) {
         // Learn what each upstream serves, so `/v1/info` lists only what can be answered.
         for resolver in self.resolvers.iter() {
             if !resolver.is_bundle() {
@@ -379,6 +374,38 @@ impl Relay {
         listen::serve(listener, self.router(), self.limits, cancel).await;
         let cache = self.cache.clone();
         let _ = tokio::task::spawn_blocking(move || cache.flush()).await;
+    }
+
+    /// Release the cache directory, which one relay at a time may hold. [`Self::serve`] wrote the
+    /// file when it ended. Blocks while a write runs.
+    pub(crate) fn close_cache(&self) {
+        self.cache.close();
+    }
+
+    /// Hold what `old`, which this relay replaces, held in memory instead of what its file
+    /// restored: there may be no file, or not the last state of it, and a published record has no
+    /// other source. Each entry passes the same checks as a restored one.
+    pub(crate) fn adopt_cache(&self, old: &Relay) {
+        self.cache
+            .adopt(&old.cache, &|set, fetched, ttl, source, stale_limit| {
+                let kept = Kept {
+                    fetched,
+                    ttl,
+                    source,
+                    stale_limit,
+                };
+                let (catalog, dht) = (self.catalog.is_some(), self.key_lookup.is_some());
+                let key = self.key.as_deref();
+                keeps(
+                    key,
+                    &self.resolvers,
+                    catalog,
+                    dht,
+                    set,
+                    kept,
+                    (self.clock)(),
+                )
+            });
     }
 
     /// The `/v1` service.
@@ -844,6 +871,30 @@ struct Kept {
     ttl: u64,
     source: u64,
     stale_limit: u64,
+}
+
+/// [`restorable`], under the relay's own attestation `key`: with one, a content-id answer is
+/// served only as this relay attests it now, so an entry kept without it (or under a rotated
+/// key) is dropped and fetched again.
+fn keeps(
+    key: Option<&AttestationKey>,
+    resolvers: &Resolvers,
+    has_catalog: bool,
+    has_dht: bool,
+    set: &RecordSet,
+    kept: Kept,
+    now: u64,
+) -> Option<Option<u64>> {
+    if let (Some(key), Name::AceStream(_)) = (key, &set.name) {
+        let public = key.public();
+        let attested = set.chain.iter().any(|record| {
+            matches!(record, ChainRecord::Attestation(attestation) if attestation.key == public)
+        });
+        if !attested && set.chain.len() < MAX_ATTESTATIONS {
+            return None;
+        }
+    }
+    restorable(resolvers, has_catalog, has_dht, set, kept, now)
 }
 
 /// Whether a restored cache entry is kept, and its expiry: its source is still configured and

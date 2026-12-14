@@ -26,16 +26,16 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Facts about the engine that do not change after startup.
+/// Facts about the engine that do not change after startup, and the live network handles.
 #[derive(Debug, Clone)]
 pub struct EngineSummary {
     networks: Vec<String>,
     features: Value,
     config: Value,
-    network: NetworkHandles,
+    network: NetworkCell,
 }
 
 /// Live handles the runtime already owns, read on each request for the `network` object.
@@ -56,7 +56,41 @@ pub struct InboundListener {
     pub accepting: Arc<AtomicBool>,
 }
 
+/// The `network` handles of a running engine, which a reload of the `peer` unit replaces.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkCell(Arc<RwLock<NetworkHandles>>);
+
+impl NetworkCell {
+    pub(crate) fn update(&self, change: impl FnOnce(&mut NetworkHandles)) {
+        change(&mut self.0.write().unwrap_or_else(|poison| poison.into_inner()));
+    }
+
+    fn current(&self) -> NetworkHandles {
+        self.0
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+}
+
 impl NetworkHandles {
+    pub(crate) fn set_inbound(&mut self, listener: Option<InboundListener>) {
+        self.inbound = listener;
+    }
+
+    pub(crate) fn set_reachability(&mut self, monitor: Option<Arc<ReachabilityMonitor>>) {
+        self.reachability = monitor;
+    }
+
+    pub(crate) fn set_port_mapping(
+        &mut self,
+        backend: ace_swarm::portmap::PortMapBackend,
+        status: Option<tokio::sync::watch::Receiver<PortMapStatus>>,
+    ) {
+        self.port_map_backend = backend.to_string();
+        self.port_mapping = status;
+    }
+
     /// Record the bound inbound listener; `accepting` is true while its accept loop runs.
     pub fn inbound(mut self, listener: InboundListener) -> Self {
         self.inbound = Some(listener);
@@ -87,22 +121,25 @@ impl EngineSummary {
             networks,
             features,
             config: summary,
-            network: NetworkHandles {
+            network: NetworkCell(Arc::new(RwLock::new(NetworkHandles {
                 private: config.peer_policy.is_private(),
                 port_map_backend: config.port_map_backend.to_string(),
                 ..NetworkHandles::default()
-            },
+            }))),
         }
     }
 
     /// Attach the runtime's live network handles. Without them every subsystem reports
     /// disabled.
-    pub fn with_network(
-        mut self,
-        configure: impl FnOnce(NetworkHandles) -> NetworkHandles,
-    ) -> Self {
-        self.network = configure(std::mem::take(&mut self.network));
+    pub fn with_network(self, configure: impl FnOnce(NetworkHandles) -> NetworkHandles) -> Self {
+        self.network
+            .update(|network| *network = configure(std::mem::take(network)));
         self
+    }
+
+    /// The cell the `network` object is read from, for replacing handles while serving.
+    pub fn network(&self) -> NetworkCell {
+        self.network.clone()
     }
 }
 
@@ -309,7 +346,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
         },
         "features": features,
         "config": config,
-        "network": network_json(&summary.network),
+        "network": network_json(&summary.network.current()),
         "traffic": traffic.to_json(),
         "properties": properties,
     }))

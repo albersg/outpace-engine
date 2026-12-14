@@ -588,7 +588,7 @@ impl Resolvers {
 
     /// Resolvers for `settings` that take over from `previous`: their caches and down-memory
     /// start empty, but the checker shares `previous`'s replay and sequence memory (and so the
-    /// relay's, which runs on the startup resolvers), and bundle reads share one bound. A
+    /// relay's, which keeps the resolvers it was last built with), and bundle reads share one bound. A
     /// configuration change never lets an older `key:` pointer or attestation through.
     pub fn replacing(settings: &ResolverSettings, previous: &Resolvers) -> Self {
         let mut resolvers = Self::new(settings);

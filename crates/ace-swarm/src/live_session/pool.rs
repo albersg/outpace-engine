@@ -40,7 +40,7 @@ pub(super) struct ActivationInputs<'a> {
     pub(super) identity: &'a Identity,
     pub(super) continuity: &'a mut Continuity,
     pub(super) event_tx: &'a mpsc::Sender<PeerEvent>,
-    pub(super) reachability: Option<&'a Arc<ReachabilityMonitor>>,
+    pub(super) reachability: Option<&'a MonitorReceiver>,
     pub(super) replacing: Option<(&'a mut BTreeMap<u64, PeerRuntime>, u64)>,
 }
 
@@ -205,7 +205,7 @@ pub(super) struct FollowPoolFixture<'a> {
     discovery: PeerDiscovery,
     candidates: Option<&'a mut SessionCandidates>,
     peer_count: Option<&'a Arc<AtomicU32>>,
-    reachability: Option<&'a Arc<ReachabilityMonitor>>,
+    reachability: Option<&'a MonitorReceiver>,
     underfilled_discovery_output: Option<&'a mut Option<u64>>,
 }
 
@@ -289,7 +289,7 @@ impl<'a> FollowPoolFixture<'a> {
         self
     }
 
-    pub(super) fn reachability(mut self, reachability: &'a Arc<ReachabilityMonitor>) -> Self {
+    pub(super) fn reachability(mut self, reachability: &'a MonitorReceiver) -> Self {
         self.reachability = Some(reachability);
         self
     }
@@ -357,7 +357,7 @@ pub(super) struct PoolContext<'a> {
     pub(super) discovery: PeerDiscovery,
     pub(super) candidates: &'a mut SessionCandidates,
     pub(super) peer_count: &'a Arc<AtomicU32>,
-    pub(super) reachability: Option<&'a Arc<ReachabilityMonitor>>,
+    pub(super) reachability: Option<&'a MonitorReceiver>,
     pub(super) discovery_run: &'a mut Option<DiscoveryRun>,
     /// Output already covered by an under-filled discovery pass. `None` means this
     /// session has not started one. Another pass waits for media past this value, so a

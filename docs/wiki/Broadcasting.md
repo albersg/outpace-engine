@@ -159,7 +159,7 @@ OUTPACE_SRT_PASSPHRASE_FILE="$HOME/.config/outpace/srt.key" \
 | Setting | Default | Notes |
 | --- | --- | --- |
 | `OUTPACE_SRT_BIND` | unset (off) | Numeric UDP address. Setting it in a non-SRT build fails startup. |
-| `OUTPACE_SRT_PASSPHRASE_FILE` | none (required) | Passphrase of 10–79 bytes, without NUL or line breaks (one trailing newline is fine). The file must be a regular file (not a symlink), owned by the daemon user, with no group or other access. It is read once, so restart to change the key. |
+| `OUTPACE_SRT_PASSPHRASE_FILE` | none (required) | Passphrase of 10–79 bytes, without NUL or line breaks (one trailing newline is fine). The file must be a regular file (not a symlink), owned by the daemon user, with no group or other access. It is read when the listener starts, so restart to change the key, or (edge) set `broadcast.ingest.srt.passphrase_file` to a file with another name and [reload](Properties#reloading). |
 | `OUTPACE_SRT_LATENCY_MS` | `120` | 20–2000. SRT receive latency, not an end-to-end guarantee. |
 | `OUTPACE_SRT_MAX_CONNECTIONS` | `4` | 1–16, counting connections that are still opening or closing. |
 

@@ -18,12 +18,16 @@
 //! catalog hosts, resolvers and attesters, the descriptor fallback bound), the broadcast policy
 //! (source destinations, profiles, catalog registration, key names) and
 //! `diagnostics.seed_debug`. A change to audio conversion runs the FFmpeg preflight as part of
-//! validation, so a broken `stream.audio.ffmpeg_path` is refused, never half applied. Every
-//! other change is stored and reported as pending until the next start. Before wired changes are published, the
-//! configuration the engine would then run (its effective values with those changes) is
-//! checked too. If that fails, the wired changes are added one at a time, greedily in
-//! [`WIRED`] order, and the ones that cannot run yet are held as pending with `blocked_by`
-//! naming the pending properties they need ([`blockers`]); the others still apply.
+//! validation, so a broken `stream.audio.ffmpeg_path` is refused, never half applied.
+//!
+//! A change to a property of a listener unit ([`reload::UNITS`]) is stored and stays pending
+//! until `POST /engine/reload` or `SIGHUP` applies it ([`reload`]); every other change waits for
+//! the next start. Before wired changes are published, the configuration the engine would then
+//! run (its effective values with those changes) is checked too. If that fails, the wired changes
+//! are added one at a time, greedily in [`WIRED`] order, and the ones that cannot run yet are
+//! held as pending with `blocked_by` naming the pending properties they need ([`blockers`]); the
+//! others still apply. A reload unit whose pending values cannot run yet is held the same way, as
+//! a whole.
 //!
 //! Reads never wait for the writer: they clone the `Arc` of the last committed state.
 
@@ -36,7 +40,7 @@ use crate::http::guards::HttpGuards;
 use crate::session_policy::SessionPolicy;
 use ace_swarm::config_env::{self, Overlay};
 use serde_json::{json, Map, Value as JsonValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -146,24 +150,27 @@ fn applies_now(prop: &Prop, held: bool) -> bool {
     is_wired(prop) && !(held && prop.path == super::DISCOVERY_RESOLVERS.path)
 }
 
-/// How a change to `prop` applies in this build, derived from [`WIRED`]: `"now"` for a
-/// property a `PATCH /properties` applies to the running engine, `"restart"` for one whose
-/// change stays pending until the next start. The registry's `apply` class is the planned
-/// behaviour; this is the current one. One value of a `"now"` property can still wait for a
-/// restart: a `discovery.resolvers` value set through the API that names a token source
-/// ([`token_held`]).
+/// How a change to `prop` applies in this build: `"now"` for a property a `PATCH /properties`
+/// applies to the running engine ([`WIRED`]), `"reload"` for one `POST /engine/reload` applies
+/// ([`reload::unit_of`]), `"restart"` for one whose change stays pending until the next start.
+/// The registry's `apply` class is the planned behaviour; this is the current one. One value of
+/// a `"now"` property can still wait for a restart: a `discovery.resolvers` value set through the
+/// API that names a token source ([`token_held`]).
 pub fn applies(prop: &Prop) -> &'static str {
     if is_wired(prop) {
         "now"
+    } else if reload::unit_of(prop).is_some() {
+        "reload"
     } else {
         "restart"
     }
 }
 
-/// Whether the API layer sets wired property `prop` while `effective` runs a value the layers do
-/// not describe (an embedder's [`Config`], or a process-wide setting it installed). The
-/// environment forms can be equal then, `false` and unset for one, so they alone would miss that
-/// the explicit value still has to be applied.
+/// Whether the API layer sets `prop`, which is wired or belongs to a reload unit, while
+/// `effective` runs a value the layers do not describe (an embedder's [`Config`], or a
+/// process-wide setting it installed). The environment forms can be equal then, `false` and
+/// unset for one, so they alone would miss that the explicit value still has to be applied. A
+/// reload secret is never compared ([`State::unapplied`] marks it).
 fn overrides_inherited(
     prop: &Prop,
     held: bool,
@@ -171,13 +178,16 @@ fn overrides_inherited(
     configured: &Config,
     effective: &Config,
 ) -> bool {
-    applies_now(prop, held)
+    (applies_now(prop, held) || (reload::unit_of(prop).is_some() && !prop.flags.secret()))
         && layers.api.contains_key(prop.path)
         && differs(prop, configured, effective)
 }
 
-/// Whether wired property `prop` differs between `a` and `b`. The registry's `get` reports a
-/// non-empty list or map only as set, so those compare the fields [`apply_wired`] copies.
+/// Whether `prop` differs between `a` and `b`. The registry's `get` reports a non-empty list or
+/// map only as set, so those compare the fields [`apply_wired`] copies, and the relay's
+/// attestation key is compared by its public half. `relay.tokens_file` never differs here: the
+/// tokens it adds are kept together with `relay.tokens`, and comparing those would confirm a
+/// guessed token.
 fn differs(prop: &Prop, a: &Config, b: &Config) -> bool {
     use super::*;
     match prop.path {
@@ -191,6 +201,13 @@ fn differs(prop: &Prop, a: &Config, b: &Config) -> bool {
             a.resolvers.attesters != b.resolvers.attesters
         }
         path if path == BROADCAST_OPTIONS.path => a.broadcast_options != b.broadcast_options,
+        path if path == RELAY_ATTESTATION_KEY_FILE.path => {
+            let key = |c: &Config| {
+                let relay = c.relay.as_ref()?;
+                Some(relay.attestation.as_ref()?.public())
+            };
+            key(a) != key(b)
+        }
         _ => (prop.get)(a) != (prop.get)(b),
     }
 }
@@ -490,6 +507,8 @@ pub enum PatchError {
     RevisionConflict(u64),
     /// The candidate configuration is invalid: `{"path", "code", "message"}` entries.
     Validation(Vec<JsonValue>),
+    /// A reload is running.
+    ReloadInProgress,
     /// Validation could not run (its task panicked).
     Internal,
 }
@@ -501,6 +520,12 @@ pub struct PropertyStore {
     env: Env,
     targets: Targets,
     file_io: save::FileIo,
+    /// True from an accepted reload to its end; writes, saves and reloads are refused meanwhile.
+    reloading: watch::Sender<bool>,
+    /// The running listener units, attached when serving starts.
+    units: std::sync::OnceLock<std::sync::Weak<dyn reload::Units>>,
+    /// The units a failed reload left without a listener. Every reload tries them again.
+    stopped: std::sync::Mutex<BTreeSet<&'static str>>,
 }
 
 /// One committed revision.
@@ -515,7 +540,8 @@ struct State {
     configured: Arc<Config>,
     effective: Arc<Config>,
     snapshot: Arc<Snapshot>,
-    /// Each held wired property and the pending properties it waits for ([`blockers`]).
+    /// Each held wired property, and each property of a held reload unit, with the pending
+    /// properties it waits for ([`blockers`], [`reload::held_units`]).
     blocked: BTreeMap<&'static str, Vec<&'static str>>,
     /// The API-layer value each property was last saved with ([`save`]). Cleared by any
     /// write to the property, so a secret reads `saved` only for a value this process saved.
@@ -524,6 +550,10 @@ struct State {
     startup_resolvers: Option<OsString>,
     /// Whether [`token_held`] holds the configured `discovery.resolvers` value.
     token_held: bool,
+    /// Secrets of reload units set or unset through the API since their unit last reloaded. They are
+    /// pending whatever their value, so the pending lists never tell whether a guess matched the
+    /// running secret.
+    unapplied: BTreeSet<&'static str>,
 }
 
 /// One consistent view of a committed revision.
@@ -554,20 +584,50 @@ impl State {
             )
             || (prop.flags.secret()
                 && !applies_now(prop, self.token_held)
-                && self.layers.api.contains_key(prop.path))
+                && match reload::unit_of(prop) {
+                    Some(_) => self.unapplied.contains(prop.path),
+                    None => self.layers.api.contains_key(prop.path),
+                })
     }
 
     /// The pending fields of `prop` ([`pending_fields`]), with `"reason": "token_source"` for a
     /// value held by [`token_held`].
     fn pending_fields(&self, prop: &Prop) -> Map<String, JsonValue> {
-        let mut entry = pending_fields(prop, self.blocked_by(prop));
+        let mut entry = Map::new();
+        entry.insert("needs".into(), self.needs(prop).into());
+        apply_fields(prop, &mut entry, "unit");
+        let blocked_by = self.blocked_by(prop);
+        if !blocked_by.is_empty() {
+            entry.insert("blocked_by".into(), json!(blocked_by));
+        }
         if !applies_now(prop, self.token_held) && is_wired(prop) {
             entry.insert("reason".into(), "token_source".into());
         }
         entry
     }
 
-    /// What held wired property `prop` waits for: empty when it is not held.
+    /// What applies pending property `prop`: `"reload"` when the next reload does, else
+    /// `"restart"`. A held property waits for a reload only when everything it waits for does.
+    fn needs(&self, prop: &Prop) -> &'static str {
+        let reloads = |path: &'static str| {
+            super::by_path(path).is_some_and(|prop| {
+                reload::unit_of(prop).is_some() && !self.blocked.contains_key(prop.path)
+            })
+        };
+        let by_reload = match self.blocked.get(prop.path) {
+            Some(blocked_by) => {
+                !blocked_by.is_empty() && blocked_by.iter().all(|path| reloads(path))
+            }
+            None => reload::unit_of(prop).is_some(),
+        };
+        if by_reload {
+            "reload"
+        } else {
+            "restart"
+        }
+    }
+
+    /// What held property `prop` waits for: empty when it is not held.
     fn blocked_by(&self, prop: &Prop) -> &[&'static str] {
         self.blocked.get(prop.path).map_or(&[], Vec::as_slice)
     }
@@ -616,19 +676,6 @@ impl State {
     }
 }
 
-/// `needs`, the registry's apply class (with `unit` for a reload property, as in design
-/// section 4.3) and, when held, `blocked_by`. Nothing applies a pending change before the next
-/// start in this build: there is no reload yet.
-fn pending_fields(prop: &Prop, blocked_by: &[&'static str]) -> Map<String, JsonValue> {
-    let mut entry = Map::new();
-    entry.insert("needs".into(), "restart".into());
-    apply_fields(prop, &mut entry, "unit");
-    if !blocked_by.is_empty() {
-        entry.insert("blocked_by".into(), json!(blocked_by));
-    }
-    entry
-}
-
 impl PropertyStore {
     /// A store over `layers` (whose API layer should be empty), the running `config`, the
     /// environment `env` and the publish `targets`.
@@ -659,6 +706,7 @@ impl PropertyStore {
             saved: BTreeMap::new(),
             startup_resolvers,
             token_held: false,
+            unapplied: BTreeSet::new(),
         };
         state.build_snapshot(&env);
         Arc::new(Self {
@@ -667,6 +715,9 @@ impl PropertyStore {
             env,
             targets,
             file_io,
+            reloading: watch::channel(false).0,
+            units: std::sync::OnceLock::new(),
+            stopped: std::sync::Mutex::default(),
         })
     }
 
@@ -715,15 +766,15 @@ impl PropertyStore {
     }
 
     /// The configuration `current`'s layers describe, parsed only when `set` repeats a wired
-    /// value they already give: the one case that needs it to tell an unchanged value from an
-    /// inherited one.
+    /// or reload value they already give: the one case that needs it to tell an unchanged value
+    /// from an inherited one.
     async fn described(
         &self,
         current: &State,
         set: &[(&'static Prop, Setting)],
     ) -> Result<Option<Config>, PatchError> {
         let repeats = set.iter().any(|(prop, setting)| {
-            is_wired(prop)
+            applies(prop) != "restart"
                 && !prop.flags.secret()
                 && !current.layers.api.contains_key(prop.path)
                 && setting.raw == current.configured_raw[index_of(prop)]
@@ -740,7 +791,7 @@ impl PropertyStore {
     /// Apply `request` to the API layer: validate the whole candidate, then commit all of it
     /// or nothing. With `dry_run`, report without committing.
     pub async fn patch(&self, request: PatchRequest) -> Result<PatchOutcome, PatchError> {
-        let _writer = self.writer.lock().await;
+        let _writer = self.acquire().await.ok_or(PatchError::ReloadInProgress)?;
         let current = self.state();
         if let Some(expected) = request.if_revision {
             if expected != current.revision {
@@ -756,7 +807,7 @@ impl PropertyStore {
         // another one, inherited from its embedder.
         let inherited = |prop: &Prop| {
             described.as_ref().is_some_and(|described| {
-                is_wired(prop)
+                applies(prop) != "restart"
                     && !current.layers.api.contains_key(prop.path)
                     && differs(prop, described, &current.effective)
             })
@@ -792,12 +843,20 @@ impl PropertyStore {
             });
         }
 
+        let mut unapplied = current.unapplied.clone();
+        for prop in &changed {
+            // An unset one too: whether the value it uncovers is the running one is as telling.
+            if prop.flags.secret() && reload::unit_of(prop).is_some() {
+                unapplied.insert(prop.path);
+            }
+        }
         let env = self.env.clone();
         let base = current.clone();
-        let evaluated =
-            tokio::task::spawn_blocking(move || evaluate(layers, &base, &env, &supplied))
-                .await
-                .map_err(|_| PatchError::Internal)?;
+        let evaluated = tokio::task::spawn_blocking(move || {
+            evaluate(layers, unapplied, &base, &env, &supplied)
+        })
+        .await
+        .map_err(|_| PatchError::Internal)?;
         let mut next = match evaluated {
             Ok(next) => next,
             Err(error) => {
@@ -945,17 +1004,28 @@ fn log_commit(
     blocked: &BTreeMap<&'static str, Vec<&'static str>>,
 ) {
     let paths: Vec<&str> = changed.iter().map(|prop| prop.path).collect();
+    let needs = |what: &str| {
+        pending
+            .iter()
+            .filter(|entry| entry["needs"] == what)
+            .count()
+    };
     crate::alog!(
-        "[props] revision {revision}: changed {} from api; {} pending until restart",
+        "[props] revision {revision}: changed {} from api; {} pending until reload, {} until restart",
         paths.join(", "),
-        pending.len()
+        needs("reload"),
+        needs("restart")
     );
     for prop in changed.iter().filter(|prop| prop.flags.local_access()) {
         crate::alog!("[props] set {} from api (local-access)", prop.path);
     }
     for (held, blocked_by) in blocked {
+        if blocked_by.is_empty() {
+            crate::alog!("[props] change to {held} held: the running configuration refuses it");
+            continue;
+        }
         crate::alog!(
-            "[props] live change to {held} held until restart: it needs {}",
+            "[props] change to {held} held: it needs {}",
             blocked_by.join(", ")
         );
     }
@@ -1002,6 +1072,7 @@ fn check(raw: &[Option<OsString>]) -> Result<Config, Box<dyn std::error::Error>>
 /// must wait for a restart never holds back the others.
 fn evaluate(
     layers: Layers,
+    unapplied: BTreeSet<&'static str>,
     current: &State,
     env: &Env,
     supplied: &[OsString],
@@ -1020,6 +1091,7 @@ fn evaluate(
     let inherited: Vec<&Prop> = WIRED
         .iter()
         .copied()
+        .filter(|prop| applies_now(prop, held))
         .filter(|prop| overrides_inherited(prop, held, &layers, &configured, &current.effective))
         .collect();
     let applied = if next_raw == current.effective_raw && inherited.is_empty() {
@@ -1033,7 +1105,7 @@ fn evaluate(
         None => (current.effective_raw.clone(), current.effective.clone()),
     };
     let blocked = blockers(held, &configured_raw, &effective_raw);
-    Ok(State {
+    let mut next = State {
         revision: current.revision,
         layers: Arc::new(layers),
         configured_raw,
@@ -1045,7 +1117,10 @@ fn evaluate(
         saved: current.saved.clone(),
         startup_resolvers: current.startup_resolvers.clone(),
         token_held: held,
-    })
+        unapplied,
+    };
+    next.blocked.extend(reload::held_units(&next));
+    Ok(next)
 }
 
 /// Every value of a secret that a validation message must never repeat: the values this
@@ -1266,6 +1341,7 @@ fn strip_assignments(message: &str) -> String {
     out
 }
 
+pub mod reload;
 pub mod save;
 
 #[cfg(test)]

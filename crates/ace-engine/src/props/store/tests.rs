@@ -181,7 +181,12 @@ fn applies_reports_now_for_exactly_the_wired_properties() {
         assert!(now.contains(path), "{path} is wired but does not apply now");
     }
     for prop in super::super::PROPS {
-        assert!(matches!(applies(prop), "now" | "restart"), "{}", prop.path);
+        let expected = match reload::unit_of(prop) {
+            Some(_) => "reload",
+            None if wired.contains(&prop.path) => "now",
+            None => "restart",
+        };
+        assert_eq!(applies(prop), expected, "{}", prop.path);
     }
 }
 
@@ -882,7 +887,7 @@ async fn other_changes_are_accepted_and_reported_pending() {
     assert_eq!(
         body["pending"],
         json!([
-            {"path": "http.bind", "needs": "restart", "apply": "reload", "unit": "http"},
+            {"path": "http.bind", "needs": "reload", "apply": "reload", "unit": "http"},
             {"path": "peer.inbound.adopt", "needs": "restart", "apply": "live", "effect": "new_inbound_connections"},
         ])
     );
@@ -890,7 +895,7 @@ async fn other_changes_are_accepted_and_reported_pending() {
     assert_eq!(read["revision"], 1);
     assert_eq!(
         read["pending"],
-        json!({"reload": [], "restart": ["http.bind", "peer.inbound.adopt"]})
+        json!({"reload": ["http.bind"], "restart": ["peer.inbound.adopt"]})
     );
     let adopt = &read["properties"]["peer.inbound.adopt"];
     assert_eq!(adopt["value"], false);
@@ -901,7 +906,7 @@ async fn other_changes_are_accepted_and_reported_pending() {
     );
     assert_eq!(
         crate::props::api::engine_json(Some(&fx.store.current().snapshot)),
-        json!({"revision": 1, "pending": {"reload": [], "restart": ["http.bind", "peer.inbound.adopt"]}})
+        json!({"revision": 1, "pending": {"reload": ["http.bind"], "restart": ["peer.inbound.adopt"]}})
     );
     // Unsetting restores the running value: nothing is pending any more.
     let (status, body) = patch(
@@ -1009,7 +1014,8 @@ async fn live_changes_wait_for_the_pending_values_they_need() {
     layers
         .api
         .insert(super::super::PEER_INBOUND_ADOPT.path, adopt);
-    let mut next = evaluate(layers, &current, &fx.store.env, &[]).expect("valid as configured");
+    let mut next = evaluate(layers, BTreeSet::new(), &current, &fx.store.env, &[])
+        .expect("valid as configured");
     assert!(!next.effective.acestream_services.enabled);
     assert!(next.pending(index_of(&super::super::PEER_INBOUND_ADOPT)));
     assert_eq!(
@@ -1440,8 +1446,8 @@ async fn pending_reports_the_running_value_and_derived_changes() {
     );
     let read = get_json(fx.app(), "/properties?prefix=store.cache.dir").await;
     assert_eq!(
-        read["pending"]["restart"],
-        json!(["engine.data_dir", "http.bind", "store.cache.dir"])
+        read["pending"],
+        json!({"reload": ["http.bind"], "restart": ["engine.data_dir", "store.cache.dir"]})
     );
 }
 

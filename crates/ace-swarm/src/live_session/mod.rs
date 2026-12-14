@@ -38,7 +38,7 @@ pub type StoreFactory = std::sync::Arc<dyn Fn([u8; 20]) -> crate::store::PieceSt
 
 use crate::discover::{DiscoveryOptions, MAX_DISCOVERY_PEERS};
 use crate::listen::SeedRegistry;
-use crate::reachability::ReachabilityMonitor;
+use crate::reachability::MonitorReceiver;
 #[cfg(test)]
 use crate::scheduler::PeerAssignment;
 use crate::scheduler::{ActivePeers, Scheduler};
@@ -381,7 +381,7 @@ pub struct LiveSessionInputs {
     pub counters: LiveCounters,
     pub seed: LiveSeedOptions,
     pub discovery: PeerDiscovery,
-    pub reachability: Option<Arc<ReachabilityMonitor>>,
+    pub reachability: Option<MonitorReceiver>,
     pub initial_run: Option<DiscoveryRun>,
 }
 
@@ -403,7 +403,7 @@ pub(super) async fn follow_live_session(
     peers_served: Arc<AtomicU32>,
     seed: SeedConfig,
     discovery: PeerDiscovery,
-    reachability: Option<Arc<ReachabilityMonitor>>,
+    reachability: Option<MonitorReceiver>,
 ) {
     follow_live_session_with_run(LiveSessionInputs {
         info,

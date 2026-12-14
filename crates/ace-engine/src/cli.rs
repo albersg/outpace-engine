@@ -180,9 +180,10 @@ pub struct ConfigSchemaArgs {
 
 #[derive(Debug, Args)]
 pub struct HealthcheckArgs {
-    /// Address of the HTTP API to probe. Defaults to http.bind from the startup layers
-    /// (defaults file, config file, OUTPACE_BIND, --set; a wildcard bind is probed on
-    /// loopback), else 127.0.0.1:6878.
+    /// Address of the HTTP API to probe. Defaults to the address the engine recorded in
+    /// http-addr in its data directory (a wildcard bind is probed on loopback), else http.bind
+    /// from the startup layers (defaults file, config file, OUTPACE_BIND, --set), else
+    /// 127.0.0.1:6878.
     #[arg(long)]
     pub addr: Option<std::net::SocketAddr>,
     /// Seconds to wait for the connection and the response.
@@ -536,8 +537,13 @@ pub(crate) fn run_descriptors(
 fn run_healthcheck(args: HealthcheckArgs) -> Result<(), Box<dyn std::error::Error>> {
     // Through the startup layers, so a bind set in the config or defaults file is found.
     let bind_env = crate::runtime::strict_env(crate::props::HTTP_BIND.env)?;
+    let recorded = match args.addr {
+        Some(_) => None,
+        None => crate::healthcheck::recorded_address(&crate::runtime::data_dir_from_env()),
+    };
     let addr = crate::healthcheck::target(
         args.addr,
+        recorded,
         bind_env.as_deref(),
         crate::config::Config::default().bind,
     )?;
