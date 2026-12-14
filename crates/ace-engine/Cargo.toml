@@ -68,8 +68,8 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse", "
 # thread on where it is supported; do not force the `background_threads` feature, which compiles
 # `background_thread:true` in on every target and makes Apple builds print a startup warning.
 # `tikv-jemalloc-ctl` powers the allocator counters.
-tikv-jemallocator = { version = "0.7", optional = true }
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"], optional = true }
 # `allocator-mimalloc`: mimalloc v3 (the crate's default major). `libmimalloc-sys` is named directly
 # for `mi_is_in_heap_region`, which main.rs's test uses to prove the global allocator is mimalloc;
 # `extended` exposes it.
@@ -91,7 +91,7 @@ windows-sys = { version = "0.101", features = [
 # Unprefixed symbols let jemalloc back plain `malloc` too. tikv-jemalloc-sys refuses them on Apple,
 # Android and DragonFly (allocator-mixing crashes), so main.rs exports `_rjem_malloc_conf` there.
 [target.'cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "dragonfly")))'.dependencies]
-tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
+tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

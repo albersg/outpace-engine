@@ -20,7 +20,7 @@ tokio = { version = "1", features = ["rt", "macros", "time", "net"], optional = 
 futures-lite = { version = "2", optional = true }
 
 libc = { version = "0.2", optional = true }
-serde_json = { version = "=1.0.154", optional = true }
+serde_json = { version = "=1.0.157", optional = true }
 
 [dev-dependencies]
 serde_bencode = "=0.2.4"
