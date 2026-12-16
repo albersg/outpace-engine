@@ -577,14 +577,21 @@ impl Continuity {
         let next = self.reasm.next_needed();
         self.requested_at.retain(|&p, _| p >= next);
         let timeout = self.live_recovery.request_timeout();
-        self.chunk_at
-            .retain(|&(_, _, at)| now.duration_since(at) < timeout);
-        self.requested_at
+        let due: Vec<u64> = self
+            .requested_at
             .iter()
-            .filter(|(_, &at)| now.duration_since(at) >= self.live_recovery.request_timeout())
+            .filter(|(_, &at)| now.duration_since(at) >= timeout)
             .map(|(&p, _)| p)
             .filter(|&p| self.solo.is_empty() || !self.solo.owned(p))
-            .collect()
+            .collect();
+        // This runs on every turn of the pool, but only a due piece reads the chunk times, and
+        // each read checks the age itself. Pruning the list only when a piece is due keeps it
+        // off the hot path.
+        if !due.is_empty() {
+            self.chunk_at
+                .retain(|&(_, _, at)| now.duration_since(at) < timeout);
+        }
+        due
     }
 
     /// If the cursor has been stuck past the configured request timeout on a piece no unchoked
