@@ -15,8 +15,8 @@ fn addr(host: u8) -> SocketAddrV4 {
     SocketAddrV4::new(std::net::Ipv4Addr::new(10, 0, 0, host), 1)
 }
 
-fn peer(host: u8, max_piece: u64) -> (PeerRuntime, mpsc::Receiver<PeerCommand>) {
-    let (commands, requests) = mpsc::channel(64);
+fn peer(host: u8, max_piece: u64, queue: usize) -> (PeerRuntime, mpsc::Receiver<PeerCommand>) {
+    let (commands, requests) = mpsc::channel(queue);
     (
         PeerRuntime {
             addr: addr(host),
@@ -56,6 +56,19 @@ fn chunk_message(piece: u32, chunk: u16) -> PeerMessage {
     }
 }
 
+/// A chunk that carries one byte, not the 2 the stream's chunk length says: the reassembler
+/// takes it and the piece never fills from such chunks.
+fn short_chunk_message(piece: u32, chunk: u16) -> PeerMessage {
+    let mut block = [0u8; 8].to_vec();
+    block.extend(chunk.to_be_bytes());
+    block.push(chunk as u8);
+    PeerMessage::Piece {
+        index: 0,
+        begin: piece,
+        block,
+    }
+}
+
 fn has_chunk(continuity: &Continuity, piece: u64, peer: u64) -> bool {
     continuity
         .chunk_at
@@ -75,6 +88,16 @@ fn ago(continuity: &Continuity, age: Duration) -> EffectiveInstant {
 async fn with_peers<R>(
     peers: u64,
     max_piece: u64,
+    f: impl AsyncFnOnce(&mut PoolActor<'_>, &mut [mpsc::Receiver<PeerCommand>]) -> R,
+) -> R {
+    with_queues(peers, max_piece, 64, f).await
+}
+
+/// [`with_peers`] with `queue` command slots per peer.
+async fn with_queues<R>(
+    peers: u64,
+    max_piece: u64,
+    queue: usize,
     f: impl AsyncFnOnce(&mut PoolActor<'_>, &mut [mpsc::Receiver<PeerCommand>]) -> R,
 ) -> R {
     let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(8, 2, 4096)));
@@ -115,7 +138,7 @@ async fn with_peers<R>(
     let mut runtimes = BTreeMap::new();
     let mut requests = Vec::new();
     for id in 1..=peers {
-        let (runtime, request_rx) = peer(id as u8, max_piece);
+        let (runtime, request_rx) = peer(id as u8, max_piece, queue);
         continuity.register_active_peer(
             id,
             runtime.addr,
@@ -454,6 +477,105 @@ async fn only_the_owner_of_a_solo_piece_counts_as_delivering_it() {
         actor.on_message(1, addr(1), chunk_message(0, 0)).await;
         assert!(has_chunk(actor.continuity, 0, 1));
         assert!(!has_chunk(actor.continuity, 0, 2));
+    })
+    .await;
+}
+
+/// Peer 1 holds pieces 0 to 2 and delivers piece 0; peer 2 has room for one more request only.
+/// One of the three due pieces can go to peer 2; the other two must not come back to peer 1.
+#[tokio::test]
+async fn backup_room_is_counted_once_for_all_the_due_pieces() {
+    with_queues(2, LAST_PIECE, 3, async |actor, requests| {
+        let (first, rest) = requests.split_at_mut(1);
+        let (slow, other) = (&mut first[0], &mut rest[0]);
+        assert_eq!(take_requests(slow), vec![0, 1, 2]);
+        // Two commands already queued for peer 2 (pieces far above the window): one slot is left.
+        for piece in [100, 101] {
+            actor.peers[&2]
+                .commands
+                .try_send(PeerCommand::RequestPiece {
+                    piece,
+                    chunks_per_piece: CHUNKS,
+                })
+                .unwrap();
+        }
+        age_requests(actor.continuity, Duration::from_secs(10));
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+
+        let when = Instant::now() + Duration::from_secs(1);
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+        let backups: Vec<u64> = take_requests(other)
+            .into_iter()
+            .filter(|piece| *piece < 100)
+            .collect();
+        assert_eq!(backups, vec![0], "the one free slot takes the lowest piece");
+        assert!(
+            take_requests(slow).is_empty(),
+            "the pieces no backup took stay protected, not asked of the peer that delivers"
+        );
+    })
+    .await;
+}
+
+/// The peer completes piece 0 while 1 and 2 wait behind it, and output moves the cursor on
+/// before the next sweep: the chunk still shows the peer is working through its queue.
+#[tokio::test]
+async fn a_chunk_still_protects_the_pieces_above_it_after_the_cursor_passes_its_piece() {
+    with_peers(1, LAST_PIECE, async |actor, requests| {
+        assert_eq!(take_requests(&mut requests[0]), vec![0, 1, 2]);
+        age_requests(actor.continuity, Duration::from_secs(10));
+        for chunk in 0..CHUNKS {
+            actor.on_message(1, addr(1), chunk_message(0, chunk)).await;
+        }
+        // Output takes the piece; nothing is left to publish, so the pool is not on hold.
+        assert!(actor.continuity.reasm.take_ready_piece().is_some());
+        actor.publication = None;
+        actor.continuity.publication.clear();
+        assert_eq!(actor.continuity.reasm.next_needed(), 1);
+
+        let when = Instant::now() + Duration::from_secs(1);
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+        assert!(
+            take_requests(&mut requests[0]).is_empty(),
+            "pieces 1 and 2 are on their way within one request timeout of the last chunk"
+        );
+
+        // Once the request timeout has passed without another chunk they are asked again.
+        let when = Instant::now() + Duration::from_secs(2);
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+        assert_eq!(take_requests(&mut requests[0]), vec![1, 2]);
+    })
+    .await;
+}
+
+/// Four one-byte chunks never fill the piece. Sent over and over they are the same bytes
+/// again, however many times the pool's chunk bookkeeping is cleared.
+#[tokio::test]
+async fn short_chunks_sent_again_and_again_do_not_keep_the_pool_from_going_stale() {
+    with_peers(1, LAST_PIECE, async |actor, _requests| {
+        for chunk in 0..CHUNKS {
+            actor
+                .on_message(1, addr(1), short_chunk_message(0, chunk))
+                .await;
+        }
+        assert!(
+            actor.continuity.reasm.ready_piece(0).is_none(),
+            "four bytes of eight"
+        );
+        assert!(has_chunk(actor.continuity, 0, 1), "the first cycle is new");
+        actor.continuity.chunk_at.clear();
+        actor.continuity.last_chunk = Some(ago(actor.continuity, Duration::from_secs(5)));
+        let before = actor.continuity.last_chunk;
+
+        for _ in 0..3 {
+            for chunk in 0..CHUNKS {
+                actor
+                    .on_message(1, addr(1), short_chunk_message(0, chunk))
+                    .await;
+            }
+        }
+        assert!(actor.continuity.chunk_at.is_empty());
+        assert_eq!(actor.continuity.last_chunk, before);
     })
     .await;
 }

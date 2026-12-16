@@ -487,7 +487,7 @@ props! {
         flags: NONE,
         default: Fixed(Value::Uint(1_500)),
         get: |c| Value::Uint(c.live_recovery.request_timeout_ms),
-        doc: "Time without a chunk after which an unanswered piece request is retried.",
+        doc: "Time a piece can go without a new chunk of it, or of a lower piece from the same peer, before it is asked again.",
     }
     STREAM_RECOVERY_STALE_UPSTREAM_TIMEOUT_MS {
         path: "stream.recovery.stale_upstream_timeout_ms",
@@ -498,7 +498,7 @@ props! {
         flags: NONE,
         default: Fixed(Value::Uint(12_000)),
         get: |c| Value::Uint(c.live_recovery.stale_upstream_timeout_ms),
-        doc: "Time without output or a new chunk after which the peer pool is rebuilt.",
+        doc: "After first output, time without output or a new chunk after which the peer pool is rebuilt. Before first output, a new chunk does not extend the first-output deadline.",
     }
     STREAM_RECOVERY_REQUEST_CHECK_INTERVAL_MS {
         path: "stream.recovery.request_check_interval_ms",

@@ -439,22 +439,10 @@ impl Continuity {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn note_chunk(&mut self, piece: u64, chunk: u16, chunks_per_piece: u16) -> bool {
-        self.record_chunk(piece, chunk, chunks_per_piece).1
-    }
-
-    /// [`note_chunk`](Self::note_chunk), also saying whether the chunk is new for its piece
-    /// (`false` for a repeat): returns `(new, piece complete)`.
-    pub(super) fn record_chunk(
-        &mut self,
-        piece: u64,
-        chunk: u16,
-        chunks_per_piece: u16,
-    ) -> (bool, bool) {
         let chunks_per_piece = chunks_per_piece.max(1) as usize;
         let chunks = self.received_chunks.entry(piece).or_default();
-        let new = chunks.insert(chunk);
+        chunks.insert(chunk);
         if chunks.len() >= chunks_per_piece {
             self.received_chunks.remove(&piece);
             // Cold path (once per piece, usually the #521 not-assembled case): check here.
@@ -464,9 +452,9 @@ impl Continuity {
             // clear it from every peer's slot and stop its retransmit timer.
             self.active_peers.complete_everywhere(piece);
             self.requested_at.remove(&piece);
-            (new, true)
+            true
         } else {
-            (new, false)
+            false
         }
     }
 
@@ -546,23 +534,37 @@ impl Continuity {
 
     /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
     /// again for the whole piece only repeats the transfer (#824). Leave such a piece alone,
-    /// unless another peer can take it, which keeps the cross-peer retry.
+    /// unless another peer can take it, which keeps the cross-peer retry. `queue_room` is how
+    /// many more requests a peer can be sent. The scheduler places the due pieces lowest
+    /// first, and each placement uses one slot of its peer, so the pieces are taken in that
+    /// order and a peer's room is spent across the whole batch: a piece no other peer has
+    /// room for stays with its holder, and the scheduler's last-resort request to the holder
+    /// does not come.
     pub(super) fn leave_arriving_pieces(
         &self,
         due: &mut Vec<u64>,
         now: EffectiveInstant,
-        has_queue_room: impl Fn(u64) -> bool,
+        queue_room: impl Fn(u64) -> usize,
     ) {
-        if due.is_empty() || self.chunk_at.is_empty() {
+        if self.chunk_at.is_empty() || !due.iter().any(|&piece| self.piece_is_arriving(piece, now))
+        {
             return;
         }
         let head = self.request_head();
+        due.sort_unstable();
+        let mut reserved = BTreeMap::new();
         due.retain(|&piece| {
-            !self.piece_is_arriving(piece, now)
-                || self
-                    .active_peers
-                    .backup_peer(piece, &self.scheduler, head, &has_queue_room)
-                    .is_some()
+            let backup = self.active_peers.backup_peer_reserving(
+                piece,
+                &self.scheduler,
+                head,
+                &reserved,
+                |id, taken| queue_room(id) > taken,
+            );
+            if let Some(id) = backup {
+                *reserved.entry(id).or_insert(0) += 1;
+            }
+            backup.is_some() || !self.piece_is_arriving(piece, now)
         });
     }
 
@@ -573,7 +575,7 @@ impl Continuity {
         self.requested_at.retain(|&p, _| p >= next);
         let timeout = self.live_recovery.request_timeout();
         self.chunk_at
-            .retain(|&(p, _, at)| p >= next && now.duration_since(at) < timeout);
+            .retain(|&(_, _, at)| now.duration_since(at) < timeout);
         self.requested_at
             .iter()
             .filter(|(_, &at)| now.duration_since(at) >= self.live_recovery.request_timeout())

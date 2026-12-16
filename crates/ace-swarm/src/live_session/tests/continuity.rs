@@ -1138,19 +1138,19 @@ fn a_due_piece_is_left_alone_only_while_its_holder_delivers_it_or_a_piece_below(
         c.requested_at.insert(piece, old);
     }
     let timeout = c.live_recovery.request_timeout();
-    let due = |c: &mut Continuity, at, room: bool| {
+    let due = |c: &mut Continuity, at, room: usize| {
         let mut pieces = c.timed_out_requests(at);
         c.leave_arriving_pieces(&mut pieces, at, |_| room);
         pieces.sort();
         pieces
     };
     let at = old + timeout;
-    assert_eq!(due(&mut c, at, false), held, "nobody delivered");
+    assert_eq!(due(&mut c, at, 0), held, "nobody delivered");
 
     c.note_peer_chunk(1, delivered, old + timeout / 2);
     let expected: Vec<u64> = held.iter().copied().filter(|&p| p < delivered).collect();
     assert_eq!(
-        due(&mut c, at, false),
+        due(&mut c, at, 0),
         expected,
         "the delivered piece and those above it are protected, those below are not"
     );
@@ -1158,7 +1158,7 @@ fn a_due_piece_is_left_alone_only_while_its_holder_delivers_it_or_a_piece_below(
     assert!(c.chunk_at.iter().any(|e| e.0 == delivered && e.1 == 1));
 
     assert_eq!(
-        due(&mut c, old + timeout / 2 + timeout, false),
+        due(&mut c, old + timeout / 2 + timeout, 0),
         held,
         "a whole timeout after its last chunk the peer is silent"
     );
@@ -1198,13 +1198,13 @@ fn a_peer_chunk_does_not_protect_another_peers_pieces() {
     c.note_peer_chunk(1, first[0], old + timeout / 2);
     let at = old + timeout;
     let mut due = c.timed_out_requests(at);
-    c.leave_arriving_pieces(&mut due, at, |_| false);
+    c.leave_arriving_pieces(&mut due, at, |_| 0);
     due.sort();
     assert_eq!(due, second);
 
     // With a peer that can take them, the protected pieces are due too: the cross-peer retry.
     let mut due = c.timed_out_requests(at);
-    c.leave_arriving_pieces(&mut due, at, |_| true);
+    c.leave_arriving_pieces(&mut due, at, |_| 64);
     due.sort();
     let mut every: Vec<u64> = assigned.iter().map(|a| a.piece).collect();
     every.sort();

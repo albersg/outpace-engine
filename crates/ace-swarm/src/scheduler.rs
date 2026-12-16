@@ -513,9 +513,27 @@ impl ActivePeers {
         head: u64,
         has_queue_room: impl Fn(u64) -> bool,
     ) -> Option<u64> {
+        self.backup_peer_reserving(piece, scheduler, head, &BTreeMap::new(), |id, _| {
+            has_queue_room(id)
+        })
+    }
+
+    /// [`backup_peer`](Self::backup_peer) for one piece of a batch: `reserved` is how many
+    /// backups the batch already gave each peer, which take an in-flight slot and a command
+    /// slot each, so `has_queue_room` is also told how many of the peer's command slots
+    /// are spoken for.
+    pub(crate) fn backup_peer_reserving(
+        &self,
+        piece: u64,
+        scheduler: &Scheduler,
+        head: u64,
+        reserved: &BTreeMap<u64, usize>,
+        has_queue_room: impl Fn(u64, usize) -> bool,
+    ) -> Option<u64> {
         if !scheduler.is_requested(piece) {
             return None;
         }
+        let taken = |id: u64| reserved.get(&id).copied().unwrap_or(0);
         let mut has_owner = false;
         let mut best = None;
         for (&id, peer) in &self.peers {
@@ -524,11 +542,15 @@ impl ActivePeers {
                     return None;
                 }
                 has_owner = true;
-            } else if peer.has_request_room(piece, scheduler.max_in_flight) && has_queue_room(id) {
+            } else if peer
+                .has_request_room(piece, scheduler.max_in_flight.saturating_sub(taken(id)))
+                && has_queue_room(id, taken(id))
+            {
                 // Prefer expected delivery, then available capacity and the earlier window end.
+                let queued = peer.in_flight.len() + taken(id);
                 let rank = (
-                    delivery_cost(peer.delivery_ms, peer.in_flight.len(), 0),
-                    peer.in_flight.len(),
+                    delivery_cost(peer.delivery_ms, queued, 0),
+                    queued,
                     peer.max_piece.min(head),
                     std::cmp::Reverse(id),
                 );
@@ -1516,6 +1538,31 @@ mod tests {
         assert_eq!(active.in_flight_count(1), 0);
         assert_eq!(active.in_flight_count(2), 1);
         assert_eq!(scheduler.in_flight_count(), 1);
+    }
+
+    #[test]
+    fn a_batch_backup_spends_the_in_flight_room_of_its_peer() {
+        // Peer 1 holds piece 10 alone; peer 2 covers it but takes two requests.
+        let mut active = unchoked_peers(&[(10, 12), (10, 12)]);
+        let mut scheduler = Scheduler::new(2);
+        assert!(active.claim(1, 10, &mut scheduler));
+        let backup = |active: &ActivePeers, taken: usize| {
+            active.backup_peer_reserving(
+                10,
+                &scheduler,
+                12,
+                &BTreeMap::from([(2, taken)]),
+                |_, _| true,
+            )
+        };
+        assert_eq!(backup(&active, 0), Some(2));
+        assert_eq!(backup(&active, 1), Some(2));
+        assert_eq!(backup(&active, 2), None, "both of its slots are spoken for");
+        assert_eq!(
+            active.backup_peer(10, &scheduler, 12, |_| true),
+            Some(2),
+            "without a batch the answer is as before"
+        );
     }
 
     #[test]
