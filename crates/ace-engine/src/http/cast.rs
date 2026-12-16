@@ -142,7 +142,7 @@ async fn list_targets(cast: &CastService, query: Option<&str>) -> Response {
 /// preflight any cross-origin attempt.
 async fn play(
     s: &AppState,
-    cast: &CastService,
+    cast: &Arc<CastService>,
     client: &ClientAddr,
     target: &str,
     body: Option<&[u8]>,
@@ -167,7 +167,15 @@ async fn play(
         return bad_request("unknown_network", "unknown network");
     }
     let raw_id = raw_id.strip_suffix(".ts").unwrap_or(raw_id);
-    if raw_id.is_empty() || raw_id.contains(['/', '.', '?', '#']) || raw_id.len() > 512 {
+    // A `key:` name is checked in full by `native_stream_id`, and its label may contain `.`
+    // (`key:<hex>~a.b`, or `key:<hex>/a.b` as the stream routes decode `%2F`), as on the
+    // stream routes.
+    let key_name = network == "ace" && crate::key_names::is_key_id(raw_id);
+    if raw_id.is_empty()
+        || raw_id.len() > 512
+        || raw_id.contains(['?', '#'])
+        || (!key_name && raw_id.contains(['/', '.']))
+    {
         return bad_request("invalid_id", "invalid stream id");
     }
     let id = match native_stream_id(network, raw_id) {
@@ -187,8 +195,12 @@ async fn play(
     // controller that asked for the cast.
     client.record(&warm.1);
     warm.1.set_output(crate::session::Output::Cast);
-    let result = cast.play(target, network, &id, "Outpace live stream").await;
-    drop(warm);
+    // The renderer sequence runs on even if this request is dropped, so a client that gives
+    // up mid-sequence can't leave a registered cast that nothing plays. The warm viewer is
+    // released when the sequence ends.
+    let result = cast
+        .play_detached(target, network, &id, "Outpace live stream", warm)
+        .await;
     match result {
         Ok(started) => Json(json!({
             "target": started.target,
