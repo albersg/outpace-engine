@@ -227,6 +227,14 @@ impl SeederSession {
                 continue;
             };
             idle_deadline = None;
+            // A closed coordinator (its last seed lease dropped) ends the session before any
+            // further reply; `select!` may pick a ready message over the closed watch.
+            if coord_rx
+                .as_ref()
+                .is_some_and(|(_, rx)| rx.has_changed().is_err())
+            {
+                return Ok(());
+            }
             if debug {
                 crate::alog!("[seed-session] <- {}", seed_message_summary(&msg));
             }
@@ -557,6 +565,9 @@ impl Choker {
 /// peer. Each connection observes a `watch<bool>` and sends Choke/Unchoke when it flips;
 /// asynchronous observation and writes mean this is not an instantaneous wire-visible bound.
 /// Metadata replies bypass this gate. Recompute runs on interest change, leave, and rechoke tick.
+///
+/// [`close`](Self::close) ends serving from the coordinator's key: it is called when the last
+/// seed lease on the key drops, and each connection stops before its next reply.
 pub struct ServeCoordinator {
     choker: Choker,
     next_id: AtomicU64,
@@ -576,6 +587,8 @@ struct CoordState {
     /// churn (see [`ServeCoordinator::uploaded_total`]).
     retired: u64,
     tick: u64,
+    /// Set by [`ServeCoordinator::close`]; no connection joins or is unchoked afterwards.
+    closed: bool,
 }
 
 struct ServedRecord {
@@ -628,12 +641,37 @@ impl ServeCoordinator {
     }
 
     /// Register a connection. Returns its peer id and a receiver that reports its unchoke state
-    /// (starts choked). Call [`leave`](Self::leave) when the connection ends.
+    /// (starts choked). Call [`leave`](Self::leave) when the connection ends. On a closed
+    /// coordinator the receiver's sender is already gone, so the connection ends at once.
     pub fn join(&self) -> (u64, watch::Receiver<bool>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(false);
-        self.state.lock().unwrap().senders.insert(id, tx);
+        let mut st = self.state.lock().unwrap();
+        if !st.closed {
+            st.senders.insert(id, tx);
+        }
         (id, rx)
+    }
+
+    /// Stop serving from this coordinator's key (#759): drop every connection's unchoke
+    /// sender, which ends its serve loop before its next reply, and refuse later joins. A
+    /// reply already being written still finishes and is counted in
+    /// [`uploaded_total`](Self::uploaded_total). Idempotent.
+    pub fn close(&self) {
+        let senders = {
+            let mut st = self.state.lock().unwrap();
+            st.closed = true;
+            st.interested.clear();
+            std::mem::take(&mut st.senders)
+        };
+        drop(senders);
+    }
+
+    /// Whether [`close`](Self::close) was called and every connection has left, so
+    /// [`uploaded_total`](Self::uploaded_total) can no longer grow.
+    pub fn is_finished(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.closed && st.senders.is_empty() && st.records.is_empty()
     }
 
     /// Record what [`served_peers`](Self::served_peers) reports for a joined connection, and
@@ -1186,6 +1224,37 @@ mod tests {
             *rx_c.borrow(),
             "a genuinely-choked peer becomes unchoked after another leaves"
         );
+    }
+
+    #[test]
+    fn a_closed_coordinator_refuses_joins_and_finishes_when_its_last_peer_leaves() {
+        let coord = ServeCoordinator::new(4);
+        let (a, rx_a) = coord.join();
+        let sent = coord.track(a, [192, 0, 2, 1]);
+        coord.set_interested(a, true);
+        assert!(*rx_a.borrow());
+        sent.fetch_add(100, Ordering::Relaxed);
+        assert!(!coord.is_finished(), "open");
+
+        coord.close();
+        assert!(
+            rx_a.has_changed().is_err(),
+            "the connection's watch is closed"
+        );
+        let (late, rx_late) = coord.join();
+        assert!(rx_late.has_changed().is_err(), "a later join ends at once");
+        coord
+            .track(late, [192, 0, 2, 2])
+            .fetch_add(1, Ordering::Relaxed);
+        coord.set_interested(late, true);
+        assert_eq!(coord.served_count(), 1, "the late join is not tracked");
+        // A reply already being written lands after the close and is still counted.
+        sent.fetch_add(50, Ordering::Relaxed);
+        assert!(!coord.is_finished(), "`a` has not left yet");
+        coord.leave(late);
+        coord.leave(a);
+        assert!(coord.is_finished());
+        assert_eq!(coord.uploaded_total(), 150);
     }
 
     #[test]

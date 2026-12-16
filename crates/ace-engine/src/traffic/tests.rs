@@ -318,7 +318,7 @@ fn a_retiring_seeding_session_keeps_played_precedence_and_its_coordinator() {
 }
 
 #[test]
-fn a_removed_broadcast_counts_uploads_sent_until_its_lease_dropped() {
+fn a_removed_broadcast_counts_uploads_until_its_last_peer_left() {
     let seeds = SeedRegistry::new();
     let (ih, cid) = ([4u8; 20], [5u8; 20]);
     let lease = seeds
@@ -334,9 +334,48 @@ fn a_removed_broadcast_counts_uploads_sent_until_its_lease_dropped() {
     let sent = coordinator.track(peer, [192, 0, 2, 1]);
     sent.fetch_add(600, Ordering::Relaxed);
     drop(lease);
+    assert!(
+        coordinator.join().1.has_changed().is_err(),
+        "serving stopped"
+    );
     traffic.retire_broadcast(&coordinators, &broadcast);
+    // A reply that was being written when the lease dropped lands afterwards (#759).
     sent.fetch_add(1_000, Ordering::Relaxed);
     let report = read(&traffic, &[]);
     assert_eq!(report.broadcast.downloaded, 800);
-    assert_eq!(report.broadcast.uploaded, 600);
+    assert_eq!(report.broadcast.uploaded, 1_600);
+    // Its peer leaves: the coordinator is read one last time and no longer kept.
+    coordinator.leave(peer);
+    assert_eq!(read(&traffic, &[]).broadcast.uploaded, 1_600);
+    assert!(traffic.lock().lingering.is_empty());
+    assert_eq!(read(&traffic, &[]).total.uploaded, 1_600);
+}
+
+#[test]
+fn a_retired_session_counts_inbound_bytes_until_its_coordinator_finishes() {
+    let seeds = SeedRegistry::new();
+    let key = [9u8; 20];
+    let lease = seeds.lease_store(key, || PieceStore::new(4, 4, 1024)).1;
+    let coordinator = seeds.coordinator_for(&key, 4).unwrap();
+    let traffic = Arc::new(EngineTraffic::default());
+    traffic.attach(seeds.clone(), None);
+    let support = Arc::new(Fake::default());
+    support.seeding.set(true);
+    support.seed_key.set(Some(key));
+    let (peer, _choke) = coordinator.join();
+    let sent = coordinator.track(peer, [192, 0, 2, 1]);
+    sent.fetch_add(2_000, Ordering::Relaxed);
+    let retirement = traffic.begin_retire(support.clone(), TrafficKind::Seeding);
+    // The source stops and its lease drops, which closes the coordinator.
+    drop(lease);
+    retirement.finish(support.traffic_sample(), std::iter::empty::<&Fake>());
+    assert_eq!(read(&traffic, &[]).seeding.uploaded, 2_000);
+    // The reply being written when the lease dropped lands, and the peer leaves.
+    sent.fetch_add(700, Ordering::Relaxed);
+    assert_eq!(read(&traffic, &[]).seeding.uploaded, 2_700);
+    coordinator.leave(peer);
+    let report = read(&traffic, &[]);
+    assert_eq!(report.seeding.uploaded, 2_700);
+    assert_eq!(report.played.uploaded, 0);
+    assert!(traffic.lock().lingering.is_empty(), "finished");
 }

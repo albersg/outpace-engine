@@ -200,9 +200,10 @@ The counters above are examples; the config values are the defaults.
 
 - `downloaded` and `uploaded` are cumulative bytes since the engine started. They never go
   backwards: when a stream stops or a broadcast is deleted, what it moved stays in its kind's
-  total. Bytes a seed store still sends to already connected peers after its stream stopped or
-  its broadcast was deleted are not counted, unless another running stream still serves the
-  same store. They count live streams and broadcasts only, not VOD downloads.
+  total. (edge) That includes a piece that was still being sent to an inbound peer when the
+  stream stopped or the broadcast was deleted; those peers are disconnected then (see
+  [Seeding and Peers](Seeding-and-Peers#what-the-limits-dont-do)). They count live streams and
+  broadcasts only, not VOD downloads.
 - `download_rate` and `upload_rate` are bytes per second (not bits, unlike `download_bps` on
   the status route), measured by the engine between reads at least one second apart. A sooner
   read repeats the last rate, and every reader shares the same measurement, including the

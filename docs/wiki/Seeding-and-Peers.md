@@ -132,8 +132,11 @@ requests (peers asking for the descriptor) don't need a slot.
   inbound limits.
 - An inbound peer that a live stream [adopts as a download source](#inbound-peers-as-download-sources)
   leaves these limits and takes one of that stream's `OUTPACE_MAX_ACTIVE_UPSTREAMS` slots instead.
-- After a stream stops, connected peers can keep reading the pieces they already had access to
-  while their serving connections stay active.
+- (edge) When a stream stops, the inbound peers it was serving are disconnected before they are
+  sent anything more; a piece already being sent still finishes. They stay connected while
+  another running stream uses the same store, such as a second spelling of the same id. Before
+  edge, connected peers could keep reading the pieces they already had access to until they
+  disconnected.
 
 ## Inbound peers as download sources
 

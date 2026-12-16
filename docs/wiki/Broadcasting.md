@@ -396,7 +396,7 @@ enabled, `/ace/getstream?content_id=<content_id>` and `/ace/getstream?infohash=<
 The daemon reads media from its own broadcast store as soon as the producer publishes it.
 Local playback works while announcements are still propagating and when inbound peer listening
 is disabled, including behind routers without NAT hairpin support. Deleting the broadcast ends
-its local playback sessions.
+its local playback sessions and (edge) disconnects the inbound peers it was serving.
 
 The descriptor-hash `acestream://` link that Outpace prints (labelled Outpace-only when a
 catalog link is printed too) uses the descriptor's own hash as its content id. Other Outpace

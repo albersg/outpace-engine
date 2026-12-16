@@ -324,8 +324,8 @@ pub struct SeedRegistry {
     /// The inbound limits of every admission domain built by [`Self::admission`].
     inbound_limits: Arc<InboundLimits>,
     /// Every coordinator created here that is still alive. Inbound sessions can outlive the
-    /// entry they were admitted under (its last producer stopped), and they still need the
-    /// periodic rechoke. Dead ones are dropped on each rechoke and each registration.
+    /// entry they were admitted under (removed without a lease, or a reply still being
+    /// written when its last lease dropped), and they still need the periodic rechoke. Dead ones are dropped on each rechoke and each registration.
     coordinators: Arc<StdMutex<Vec<std::sync::Weak<ServeCoordinator>>>>,
 }
 
@@ -844,7 +844,8 @@ impl SeedRegistry {
 }
 
 /// RAII producer handle for one or more `SeedRegistry` keys. Dropping it decrements each key's
-/// producer count and evicts any entry that reaches zero. Not `Clone` — a clone would need to bump
+/// producer count and evicts any entry that reaches zero, closing its serve coordinator so the
+/// inbound connections served from it stop (#759). Not `Clone` — a clone would need to bump
 /// the count; acquire another lease via the registry instead. Each key is paired with the entry
 /// generation seen at issue, so a stale lease never touches a different entry that reused the key.
 pub struct SeedLease {
@@ -876,6 +877,12 @@ impl Drop for SeedLease {
             }
             removed
         };
+        // The last lease on these keys dropped: stop serving their connections (#759).
+        for entry in &removed {
+            if let Some(coordinator) = &entry.coordinator {
+                coordinator.close();
+            }
+        }
         drop(removed);
     }
 }

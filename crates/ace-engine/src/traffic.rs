@@ -17,9 +17,11 @@
 //!   coordinator, and finished once its source has stopped, waiting for its counters if they
 //!   are busy, so the bytes it moved while stopping are counted. A broadcast's coordinators are
 //!   taken before its seed lease drops and read after it.
-//! - Inbound peers already connected to a seed store can still be sent pieces after its
-//!   session or broadcast has been retired; those bytes are not counted, unless a running
-//!   session still shares the store.
+//! - When the last seed lease on a store drops, its serve coordinator is closed and the
+//!   inbound peers served from it stop before their next reply (#759). A retired session's or
+//!   broadcast's coordinator is kept and still read, as the kind it retired with, until it is
+//!   closed and its last peer has left, so a reply that was being written when the lease
+//!   dropped is counted too.
 //! - A session's upload is its live pool's reciprocal uploads plus the inbound peers served
 //!   from its seed store. Several sessions can share one serve coordinator (two spellings of
 //!   one stream), so the seed store's bytes are counted per coordinator, with a cursor of their
@@ -30,8 +32,9 @@
 //! Cost: no background loop and nothing on the media or peer-wire path. Each read takes one
 //! lock, samples each running session and broadcast's counters (atomics, or a cached stats
 //! copy when it is free) and the seed registry once, and is bounded by the number of running
-//! sessions and broadcasts. Rates are measured between reads at least
-//! [`ace_swarm::traffic::RATE_MIN_INTERVAL`] apart and shared by every reader.
+//! sessions and broadcasts plus the retired coordinators that still linger. Rates are measured
+//! between reads at least [`ace_swarm::traffic::RATE_MIN_INTERVAL`] apart and shared by every
+//! reader.
 
 use crate::broadcast::{BroadcastRegistry, BroadcastTraffic};
 use crate::provider::SourceTraffic;
@@ -131,6 +134,10 @@ struct State {
     /// allocation alive, so an address is never reused while it is compared; entries whose
     /// coordinator is gone are pruned on each read. Bounded by the running sessions.
     coordinators: Vec<(Weak<ServeCoordinator>, u64)>,
+    /// Coordinators of retired sessions and broadcasts, with the kind they retired as, read
+    /// until [`ServeCoordinator::is_finished`]. Bounded by the coordinators whose lease has not
+    /// dropped yet or whose peers are still leaving.
+    lingering: Vec<(Arc<ServeCoordinator>, TrafficKind)>,
 }
 
 /// Bytes a counter moved since `last`; a counter that went backwards restarted from zero.
@@ -176,9 +183,36 @@ impl State {
         self.add(kind, down, up);
     }
 
-    /// Add the seed-store bytes of the coordinators behind `keys` and of `extra` (each with the
-    /// kind of the session it came from), once per coordinator, `played` winning over
-    /// `seeding`.
+    /// Keep reading `coordinator` as `kind` after its session or broadcast retired.
+    fn linger(&mut self, coordinator: &Arc<ServeCoordinator>, kind: TrafficKind) {
+        match self
+            .lingering
+            .iter_mut()
+            .find(|(known, _)| Arc::ptr_eq(known, coordinator))
+        {
+            Some((_, known)) => *known = kind,
+            None => self.lingering.push((coordinator.clone(), kind)),
+        }
+    }
+
+    /// Mark `total` of `coordinator`'s bytes as counted.
+    fn set_coordinator_cursor(&mut self, coordinator: &Arc<ServeCoordinator>, total: u64) {
+        let at = Arc::as_ptr(coordinator);
+        match self
+            .coordinators
+            .iter_mut()
+            .find(|(known, _)| std::ptr::eq(known.as_ptr(), at))
+        {
+            Some((_, last)) => *last = total,
+            None => self.coordinators.push((Arc::downgrade(coordinator), total)),
+        }
+    }
+
+    /// Add the seed-store bytes of the coordinators behind `keys`, of `extra` (each with the
+    /// kind of the session it came from) and of the lingering ones, once per coordinator,
+    /// `played` winning over `seeding`. `extra`, a retiring session's coordinator, lingers
+    /// from now on; lingering coordinators that have finished are read one last time and
+    /// dropped.
     fn account_coordinators(
         &mut self,
         seeds: Option<&SeedRegistry>,
@@ -205,9 +239,29 @@ impl State {
             }
         }
         if let Some((coordinator, kind)) = extra {
+            self.linger(&coordinator, kind);
             merge(coordinator, kind);
         }
+        // A running session sharing a lingering coordinator decides its kind.
+        for (coordinator, kind) in &self.lingering {
+            if !found
+                .iter()
+                .any(|(known, _)| Arc::ptr_eq(known, coordinator))
+            {
+                found.push((coordinator.clone(), *kind));
+            }
+        }
+        let mut finished = Vec::new();
         for (coordinator, kind) in found {
+            // Checked before the total is read: once finished, the total no longer grows.
+            if self
+                .lingering
+                .iter()
+                .any(|(known, _)| Arc::ptr_eq(known, &coordinator))
+                && coordinator.is_finished()
+            {
+                finished.push(Arc::as_ptr(&coordinator));
+            }
             let total = coordinator.uploaded_total();
             let at = Arc::as_ptr(&coordinator);
             let last = match self
@@ -223,6 +277,10 @@ impl State {
                 }
             };
             self.add(kind, 0, delta(last, total));
+        }
+        if !finished.is_empty() {
+            self.lingering
+                .retain(|(coordinator, _)| !finished.contains(&Arc::as_ptr(coordinator)));
         }
     }
 
@@ -261,13 +319,11 @@ impl State {
                         sample.downloaded,
                         sample.uploaded,
                     );
-                    match (&leaving.coordinator, sample.seed_key) {
-                        (Some(coordinator), _) => {
-                            extra = Some((coordinator.clone(), leaving.kind));
-                        }
-                        (None, Some(key)) => seed_keys.push((key, leaving.kind)),
-                        (None, None) => {}
-                    }
+                    let coordinator = leaving.coordinator.clone().or_else(|| {
+                        let key = sample.seed_key?;
+                        seeds?.leech_coordinators(&[key]).pop().flatten()
+                    });
+                    extra = coordinator.map(|coordinator| (coordinator, leaving.kind));
                 }
             }
         }
@@ -418,8 +474,8 @@ impl EngineTraffic {
     }
 
     /// Count a broadcast that has been removed for the last time, reading the `coordinators`
-    /// taken before its seed lease dropped. Bytes its inbound peers are still sent after
-    /// this are not counted (see the module docs).
+    /// taken before its seed lease dropped. A coordinator whose peers have not all left yet
+    /// lingers, so what they are still sent is counted as `broadcast` (see the module docs).
     pub(crate) fn retire_broadcast(
         &self,
         coordinators: &[Arc<ServeCoordinator>],
@@ -427,9 +483,13 @@ impl EngineTraffic {
     ) {
         let mut state = self.lock();
         if self.sources.get().is_some() {
-            let uploaded = coordinators
+            let read: Vec<(bool, u64)> = coordinators
                 .iter()
-                .map(|coordinator| coordinator.uploaded_total())
+                .map(|coordinator| (coordinator.is_finished(), coordinator.uploaded_total()))
+                .collect();
+            let uploaded = read
+                .iter()
+                .map(|(_, total)| *total)
                 .fold(0, u64::saturating_add);
             state.account(
                 TrafficKind::Broadcast,
@@ -437,6 +497,14 @@ impl EngineTraffic {
                 traffic.ingested(),
                 uploaded,
             );
+            if !traffic.cursor.retired.load(Ordering::Relaxed) {
+                for (coordinator, (finished, total)) in coordinators.iter().zip(read) {
+                    if !finished {
+                        state.set_coordinator_cursor(coordinator, total);
+                        state.linger(coordinator, TrafficKind::Broadcast);
+                    }
+                }
+            }
         }
         traffic.cursor.retired.store(true, Ordering::Relaxed);
     }
