@@ -18,9 +18,12 @@ class InstallMediaTests(unittest.TestCase):
 
     codename='resolute'
 
-    def exercise(self, fail_at=(), fails=False):
-        """Run install() with mocked commands; calls numbered in fail_at raise."""
-        module=self.module();calls=[];sources=[];source_paths=[]
+    def exercise(self, fail_at=(), fails=False, took=lambda number,timeout:1):
+        """Run install() with mocked commands; calls numbered in fail_at raise.
+
+        fails=None accepts either outcome. took(number, timeout) gives the seconds a call spends on the mocked clock.
+        """
+        module=self.module();calls=[];sources=[];source_paths=[];clock=[0.0]
         with tempfile.TemporaryDirectory() as directory:
             def execute(argv, **kwargs):
                 calls.append((argv,kwargs))
@@ -39,14 +42,19 @@ class InstallMediaTests(unittest.TestCase):
                     self.assertEqual(argv[:5],['sudo','-n','/usr/bin/timeout','--signal=TERM','--kill-after=10s'])
                     self.assertNotIn('--allow-unauthenticated',argv)
                 self.assertTrue(kwargs['check'])
+                clock[0]+=took(len(calls),kwargs['timeout'])
                 if len(calls) in fail_at:raise subprocess.CalledProcessError(124,argv)
                 return subprocess.CompletedProcess(argv,0)
-            with mock.patch.dict(os.environ,{'GITHUB_ACTIONS':'true','RUNNER_OS':'Linux','RUNNER_TEMP':directory}), mock.patch.object(module,'supported_runner',return_value=self.codename), mock.patch.object(module.subprocess,'run',side_effect=execute):
-                if fails:
+            with mock.patch.dict(os.environ,{'GITHUB_ACTIONS':'true','RUNNER_OS':'Linux','RUNNER_TEMP':directory}), mock.patch.object(module,'supported_runner',return_value=self.codename), mock.patch.object(module.subprocess,'run',side_effect=execute), mock.patch.object(module.time,'monotonic',side_effect=lambda:clock[0]):
+                if fails is None:
+                    try:module.install()
+                    except subprocess.CalledProcessError:pass
+                elif fails:
                     with self.assertRaises(subprocess.CalledProcessError):module.install()
                 else:module.install()
             self.assertTrue(source_paths)
             self.assertTrue(all(not p.exists() for p in source_paths),'temporary sources survived exit')
+        self.elapsed=clock[0]
         return calls,sources
 
     def assert_canonical(self,text):
@@ -80,16 +88,51 @@ class InstallMediaTests(unittest.TestCase):
         self.assertEqual(len(calls),2)
         self.assertTrue(all(c[0][-1]=='update' for c in calls))
 
-    def test_install_or_probe_failure_never_falls_back(self):
-        for phase in range(2,5):
+    def test_install_failure_retries_once_from_the_next_mirror(self):
+        calls,sources=self.exercise(fail_at=(2,))
+        self.assertEqual(len(calls),6)
+        self.assertEqual([c[0][-1] for c in calls[:4]],['update','ffmpeg','update','ffmpeg'])
+        self.assert_canonical(sources[0]);self.assertEqual(sources[0],sources[1])
+        self.assert_fallback(sources[2]);self.assertEqual(sources[2],sources[3],'retry must install from its fresh index')
+        self.assertEqual(calls[4][0],['/usr/bin/ffmpeg','-hide_banner','-version'])
+
+    def test_install_failure_on_the_last_mirror_retries_it(self):
+        calls,sources=self.exercise(fail_at=(1,3))
+        self.assertEqual(len(calls),7)
+        self.assertEqual([c[0][-1] for c in calls[:5]],['update','update','ffmpeg','update','ffmpeg'])
+        self.assert_canonical(sources[0])
+        for text in sources[1:]:self.assert_fallback(text)
+
+    def test_install_is_retried_at_most_once(self):
+        calls,_=self.exercise(fail_at=(2,4),fails=True)
+        self.assertEqual([c[0][-1] for c in calls],['update','ffmpeg','update','ffmpeg'])
+
+    def test_failed_retry_index_fails_without_install(self):
+        calls,_=self.exercise(fail_at=(2,3),fails=True)
+        self.assertEqual([c[0][-1] for c in calls],['update','ffmpeg','update'])
+
+    def test_no_retry_when_the_budget_is_short(self):
+        calls,sources=self.exercise(fail_at=(2,),fails=True,took=lambda number,timeout:timeout)
+        self.assertEqual(len(calls),2)
+        self.assertTrue(all('kernel.org' not in t for t in sources))
+
+    def test_probe_failure_never_falls_back(self):
+        for phase in (3,4):
             with self.subTest(phase=phase):
                 calls,sources=self.exercise(fail_at=(phase,),fails=True)
                 self.assertEqual(len(calls),phase)
                 self.assertTrue(all('kernel.org' not in t for t in sources))
 
     def test_worst_case_budget_fits_step_timeout(self):
-        calls,_=self.exercise(fail_at=(1,))
+        calls,_=self.exercise(fail_at=(1,),took=lambda number,timeout:timeout)
         self.assertLessEqual(sum(x[1]['timeout'] for x in calls),390)
+        # Every call but one runs to its limit, the retry calls included.
+        for fail_at in [(2,),(1,3),(2,4)]:
+            for fast in range(1,6):
+                with self.subTest(fail_at=fail_at,fast=fast):
+                    took=lambda number,timeout,fast=fast:1 if number==fast else timeout
+                    self.exercise(fail_at=fail_at,fails=None,took=took)
+                    self.assertLessEqual(self.elapsed,390)
 
     def test_wrong_context_denies_before_any_command(self):
         module=self.module()
