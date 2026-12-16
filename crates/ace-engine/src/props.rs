@@ -487,7 +487,7 @@ props! {
         flags: NONE,
         default: Fixed(Value::Uint(1_500)),
         get: |c| Value::Uint(c.live_recovery.request_timeout_ms),
-        doc: "Time a piece can go without a new chunk of it, or of a lower piece from the same peer, before it is asked again.",
+        doc: "Time a piece can go without a new chunk, of it or of a piece below it, from the peer that holds it before it is asked again.",
     }
     STREAM_RECOVERY_STALE_UPSTREAM_TIMEOUT_MS {
         path: "stream.recovery.stale_upstream_timeout_ms",

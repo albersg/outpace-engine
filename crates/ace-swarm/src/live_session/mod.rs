@@ -748,8 +748,8 @@ pub(super) struct Continuity {
     first_output: FirstOutput,
     last_progress: EffectiveInstant,
     /// When the pool last accepted a new chunk of media (`None` before the first). It keeps the
-    /// stale clock from rebuilding a pool that is receiving, however slowly; output alone
-    /// refreshes `last_progress`, which other decisions read.
+    /// stale clock from rebuilding a pool whose new chunks arrive within the stale timeout;
+    /// output alone refreshes `last_progress`, which other decisions read.
     last_chunk: Option<EffectiveInstant>,
     stats_scan: pool_support::BufferScan,
     publication: BTreeMap<u64, PublicationStatus>,
