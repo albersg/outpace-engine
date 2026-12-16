@@ -176,11 +176,13 @@ Other environment variables parsed by the daemon include:
   releasing the available queue; it does not turn a short advertised live window into a playback
   failure.
 - `OUTPACE_REQUEST_TIMEOUT_MS` - per-piece request timeout before re-requesting or skipping an
-  evicted gap, default `1500`; must be lower than `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`. A live
+  evicted gap, default `1500`; must be lower than `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`. It counts
+  silence: a piece is not asked again from a peer that sent a chunk of it, or of a piece
+  below it, within the timeout. A live
   player drains in realtime, so raising this leaves a stuck piece to be healed by the much slower
   `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` pool teardown instead, which is a visible playback gap.
 - `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` - whole-upstream no-progress timeout before reconnecting,
-  default `12000`.
+  default `12000`. Output or a new chunk from any peer counts as progress.
 - `OUTPACE_REQUEST_CHECK_INTERVAL_MS` - request timeout sweep interval, default `1000`; must be
   lower than or equal to `OUTPACE_REQUEST_TIMEOUT_MS`.
 - `OUTPACE_MAX_ACTIVE_UPSTREAMS` - active upstream peer cap for one live follower, default `4`;

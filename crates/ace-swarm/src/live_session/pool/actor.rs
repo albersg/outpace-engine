@@ -21,6 +21,8 @@ mod output_bench;
 #[cfg(test)]
 mod output_schedules;
 mod probe;
+#[cfg(test)]
+mod progress_tests;
 mod publication;
 mod reciprocal;
 pub(in crate::live_session) mod refresh;
@@ -1408,6 +1410,9 @@ impl PoolActor<'_> {
                 }
             }
             if outcome.contributed {
+                if outcome.completed {
+                    self.continuity.note_peer_chunk(peer_id, piece, received_at);
+                }
                 if !self.continuity.solo.is_empty() {
                     self.continuity
                         .solo
@@ -1426,8 +1431,13 @@ impl PoolActor<'_> {
             // Request receipt/activity accounting is independent of durable byte
             // provenance; retain its existing behavior for completed-piece no-ops.
             if outcome.contributed && !outcome.completed {
-                self.continuity
-                    .note_chunk(piece, lc.chunk, self.chunks_per_piece);
+                // A repeat of a chunk already held for an unfinished piece is not progress.
+                let (new, _) = self
+                    .continuity
+                    .record_chunk(piece, lc.chunk, self.chunks_per_piece);
+                if new {
+                    self.continuity.note_peer_chunk(peer_id, piece, received_at);
+                }
             } else if self.continuity.reasm.ready_piece(piece).is_some() {
                 // Every held piece completes in the scheduler, including one that is not
                 // eligible for publication (#602): publication rejects that one on its own,

@@ -1,5 +1,9 @@
 use super::*;
 
+/// How many `(piece, peer)` chunk times are kept: about one piece per admitted peer. Past it the
+/// oldest is forgotten, which at worst asks a piece again as before.
+const CHUNK_CLOCKS: usize = 64;
+
 #[derive(Clone, Copy)]
 pub(crate) struct ResumeCursor {
     next_needed: u64,
@@ -186,6 +190,7 @@ impl Continuity {
                 repeat_credit: CreditTrack::default(),
                 output_ceiling: None,
                 last_progress: output_clock.now(now),
+                last_chunk: None,
                 first_output: FirstOutput::AwaitCorroboration,
                 output_clock,
                 stats_scan: pool_support::BufferScan::new(),
@@ -212,6 +217,7 @@ impl Continuity {
                 #[cfg(test)]
                 contribution_observer: None,
                 requested_at: HashMap::new(),
+                chunk_at: Vec::new(),
                 hedged_cursor: None,
                 next_needed_since: EffectiveInstant(now),
                 head: max_piece,
@@ -258,6 +264,7 @@ impl Continuity {
         self.advance_trusted_head(max_piece, None);
         self.scheduler.clear_in_flight();
         self.active_peers = ActivePeers::new();
+        self.chunk_at.clear();
         self.received_chunks.clear();
         // Peer ids restart with each pool, so no solo owner survives; its partial goes too.
         for piece in self.solo.release_all() {
@@ -432,10 +439,22 @@ impl Continuity {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn note_chunk(&mut self, piece: u64, chunk: u16, chunks_per_piece: u16) -> bool {
+        self.record_chunk(piece, chunk, chunks_per_piece).1
+    }
+
+    /// [`note_chunk`](Self::note_chunk), also saying whether the chunk is new for its piece
+    /// (`false` for a repeat): returns `(new, piece complete)`.
+    pub(super) fn record_chunk(
+        &mut self,
+        piece: u64,
+        chunk: u16,
+        chunks_per_piece: u16,
+    ) -> (bool, bool) {
         let chunks_per_piece = chunks_per_piece.max(1) as usize;
         let chunks = self.received_chunks.entry(piece).or_default();
-        chunks.insert(chunk);
+        let new = chunks.insert(chunk);
         if chunks.len() >= chunks_per_piece {
             self.received_chunks.remove(&piece);
             // Cold path (once per piece, usually the #521 not-assembled case): check here.
@@ -445,9 +464,9 @@ impl Continuity {
             // clear it from every peer's slot and stop its retransmit timer.
             self.active_peers.complete_everywhere(piece);
             self.requested_at.remove(&piece);
-            true
+            (new, true)
         } else {
-            false
+            (new, false)
         }
     }
 
@@ -490,11 +509,71 @@ impl Continuity {
         (!remaining.is_zero() && !self.playback_hold()).then_some(remaining)
     }
 
+    /// A new chunk of `piece` came from `peer_id`. That peer is delivering `piece` and works
+    /// through what it has queued behind it, so `piece` and the pieces above it that the peer
+    /// holds are not asked of it again for one more request timeout, and the pool is not
+    /// stale. A piece below `piece` that the peer holds gets nothing from this chunk: a peer
+    /// that keeps sending other pieces may never send it. Output alone no longer decides either.
+    pub(super) fn note_peer_chunk(&mut self, peer_id: u64, piece: u64, now: EffectiveInstant) {
+        // The piece being received is nearly always the newest entry.
+        match self
+            .chunk_at
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.0 == piece && entry.1 == peer_id)
+        {
+            Some(entry) => entry.2 = now,
+            None => {
+                if self.chunk_at.len() >= CHUNK_CLOCKS {
+                    self.chunk_at.remove(0);
+                }
+                self.chunk_at.push((piece, peer_id, now));
+            }
+        }
+        self.last_chunk = Some(now);
+    }
+
+    /// Whether a peer that holds `piece` delivered a chunk of `piece`, or of a lower piece,
+    /// within the request timeout.
+    fn piece_is_arriving(&self, piece: u64, now: EffectiveInstant) -> bool {
+        let timeout = self.live_recovery.request_timeout();
+        self.chunk_at.iter().any(|&(received, id, at)| {
+            received <= piece
+                && now.duration_since(at) < timeout
+                && self.active_peers.has_in_flight(id, piece)
+        })
+    }
+
+    /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
+    /// again for the whole piece only repeats the transfer (#824). Leave such a piece alone,
+    /// unless another peer can take it, which keeps the cross-peer retry.
+    pub(super) fn leave_arriving_pieces(
+        &self,
+        due: &mut Vec<u64>,
+        now: EffectiveInstant,
+        has_queue_room: impl Fn(u64) -> bool,
+    ) {
+        if due.is_empty() || self.chunk_at.is_empty() {
+            return;
+        }
+        let head = self.request_head();
+        due.retain(|&piece| {
+            !self.piece_is_arriving(piece, now)
+                || self
+                    .active_peers
+                    .backup_peer(piece, &self.scheduler, head, &has_queue_room)
+                    .is_some()
+        });
+    }
+
     /// Pieces still outstanding past the configured request timeout — candidates to re-request.
     /// Also prunes timer bookkeeping for pieces the cursor has already advanced past.
     pub(super) fn timed_out_requests(&mut self, now: EffectiveInstant) -> Vec<u64> {
         let next = self.reasm.next_needed();
         self.requested_at.retain(|&p, _| p >= next);
+        let timeout = self.live_recovery.request_timeout();
+        self.chunk_at
+            .retain(|&(p, _, at)| p >= next && now.duration_since(at) < timeout);
         self.requested_at
             .iter()
             .filter(|(_, &at)| now.duration_since(at) >= self.live_recovery.request_timeout())

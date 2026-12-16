@@ -602,6 +602,13 @@ pub(super) fn take_ready_with_stats(
     ready
 }
 
+/// Whether peer `id` is connected and can take one more request command.
+fn has_queue_room(peers: &BTreeMap<u64, PeerRuntime>, id: u64) -> bool {
+    peers
+        .get(&id)
+        .is_some_and(|peer| !peer.commands.is_closed() && peer.commands.capacity() > 0)
+}
+
 /// Spend one spare request slot on the cursor without restarting its timeout.
 fn hedge_cursor_request(
     peers: &BTreeMap<u64, PeerRuntime>,
@@ -629,11 +636,7 @@ fn hedge_cursor_request(
         piece,
         &continuity.scheduler,
         continuity.request_head(),
-        |id| {
-            peers
-                .get(&id)
-                .is_some_and(|peer| !peer.commands.is_closed() && peer.commands.capacity() > 0)
-        },
+        |id| has_queue_room(peers, id),
     ) else {
         return;
     };
@@ -689,7 +692,8 @@ pub(super) async fn retransmit_stalled_requests(
         changed = true;
     }
     hedge_cursor_request(peers, continuity, chunks_per_piece, now);
-    let timed_out = continuity.timed_out_requests(now);
+    let mut timed_out = continuity.timed_out_requests(now);
+    continuity.leave_arriving_pieces(&mut timed_out, now, |id| has_queue_room(peers, id));
     if !timed_out.is_empty() {
         let request_timeout = continuity.live_recovery.request_timeout();
         crate::alog!(
