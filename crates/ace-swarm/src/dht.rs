@@ -1330,6 +1330,9 @@ struct AnnounceTargets {
     /// Node ids (as distances) referred in `r.nodes` that have not answered yet, the closest
     /// [`ANNOUNCE_PENDING_CAP`] of them.
     pending: BTreeSet<[u8; 20]>,
+    /// Lower bound on referrals evicted by the cap. An eviction cannot prove a
+    /// node won't answer, so keep this bound for the remainder of the walk.
+    evicted_min: Option<[u8; 20]>,
     /// Node ids (as distances) that answered; bounded by the walk's query cap.
     answered: HashSet<[u8; 20]>,
 }
@@ -1340,6 +1343,7 @@ impl AnnounceTargets {
             target,
             closest: BTreeMap::new(),
             pending: BTreeSet::new(),
+            evicted_min: None,
             answered: HashSet::new(),
         }
     }
@@ -1369,10 +1373,15 @@ impl AnnounceTargets {
                 self.pending.insert(d);
             }
         }
-        while self.pending.len() > ANNOUNCE_PENDING_CAP {
-            self.pending.pop_last();
-        }
+        self.trim_pending();
         self.settled()
+    }
+
+    fn trim_pending(&mut self) {
+        while self.pending.len() > ANNOUNCE_PENDING_CAP {
+            let evicted = self.pending.pop_last().expect("pending exceeds its cap");
+            self.evicted_min = Some(self.evicted_min.map_or(evicted, |min| min.min(evicted)));
+        }
     }
 
     fn settled(&self) -> bool {
@@ -1385,6 +1394,7 @@ impl AnnounceTargets {
         self.pending
             .first()
             .is_none_or(|closest| closest > farthest)
+            && self.evicted_min.as_ref().is_none_or(|min| min > farthest)
     }
 }
 
@@ -1448,6 +1458,31 @@ async fn announce_peer_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn announce_does_not_settle_after_closer_referral_is_evicted() {
+        let mut targets = AnnounceTargets::new([0; 20]);
+        let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
+        for d in 100..100 + ANNOUNCE_FANOUT as u8 {
+            targets.closest.insert([d; 20], (addr, Vec::new()));
+        }
+        assert!(targets.settled());
+
+        targets.pending.extend((1..=65).map(|d| [d; 20]));
+        targets.trim_pending();
+        assert_eq!(targets.pending.len(), ANNOUNCE_PENDING_CAP);
+        assert!(!targets.pending.contains(&[65; 20]));
+        targets.pending.clear();
+        assert!(!targets.settled());
+
+        // Once the retained token holders are closer than all evicted
+        // referrals, overflow no longer prevents early completion.
+        targets.closest.clear();
+        for d in 1..=ANNOUNCE_FANOUT as u8 {
+            targets.closest.insert([d; 20], (addr, Vec::new()));
+        }
+        assert!(targets.settled());
+    }
 
     async fn bootstrap_resolution_control(slow: bool) {
         use std::sync::atomic::{AtomicUsize, Ordering};
