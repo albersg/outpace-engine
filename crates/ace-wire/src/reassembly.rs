@@ -299,6 +299,13 @@ impl PieceReassembler {
         })
     }
 
+    /// Whether `index` holds written bytes that are not yet a complete piece. A block refused
+    /// before any write (a bad offset or length) leaves this as it was; a piece that failed its
+    /// signature check has already left it.
+    pub fn has_partial(&self, index: u64) -> bool {
+        self.partial.contains_key(&index)
+    }
+
     /// Discard only incomplete bytes for a rejected piece before requesting it again.
     /// The emit cursor and completed, authenticated pieces remain unchanged.
     pub fn discard_partial(&mut self, index: u64) {
@@ -557,6 +564,22 @@ mod tests {
         r.take_ready();
         let old = r.add_live_chunk(0, 0, 2, [0; 8], b"ab").unwrap();
         assert!(!old.contributed && !old.fresh);
+    }
+
+    #[test]
+    fn a_block_refused_before_any_write_keeps_the_offsets_the_piece_holds() {
+        let mut r = PieceReassembler::new(4, 0);
+        assert!(!r.has_partial(0));
+        assert!(r.add_live_chunk(0, 0, 2, [0; 8], b"ab").unwrap().fresh);
+        assert!(r.has_partial(0));
+        // Chunk 2 would begin at 4, the end of the piece: refused, nothing written.
+        assert!(r.add_live_chunk(0, 2, 2, [0; 8], b"ef").is_err());
+        assert!(r.has_partial(0));
+        let again = r.add_live_chunk(0, 0, 2, [0; 8], b"ab").unwrap();
+        assert!(again.contributed && !again.fresh, "offset 0 is still held");
+        let rest = r.add_live_chunk(0, 1, 2, [0; 8], b"cd").unwrap();
+        assert!(rest.fresh && rest.completed);
+        assert!(!r.has_partial(0), "a complete piece is not a partial");
     }
 
     #[test]

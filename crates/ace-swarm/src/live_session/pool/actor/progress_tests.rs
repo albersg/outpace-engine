@@ -579,3 +579,55 @@ async fn short_chunks_sent_again_and_again_do_not_keep_the_pool_from_going_stale
     })
     .await;
 }
+
+/// A block the reassembler refuses before it writes anything (here chunk 4 of a 4-chunk piece)
+/// changes nothing in the piece. Alternating it with the same valid prefix is the same bytes
+/// again: it must not look new each time and keep a pool that has stopped producing from going
+/// stale.
+#[tokio::test]
+async fn a_valid_prefix_replayed_between_invalid_blocks_does_not_keep_the_pool_from_going_stale() {
+    with_peers(1, LAST_PIECE, async |actor, _requests| {
+        let c = &mut *actor.continuity;
+        c.emitted = 1;
+        c.first_output = FirstOutput::Done;
+        c.last_progress = ago(c, Duration::from_secs(13));
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        assert!(has_chunk(actor.continuity, 0, 1), "the first prefix is new");
+
+        // Nothing else new for 13 s: the stale clock is out.
+        actor.continuity.chunk_at.clear();
+        actor.continuity.last_chunk = Some(ago(actor.continuity, Duration::from_secs(13)));
+        let before = actor.continuity.last_chunk;
+
+        for _ in 0..3 {
+            actor.on_message(1, addr(1), chunk_message(0, CHUNKS)).await;
+            actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        }
+        assert!(actor.continuity.chunk_at.is_empty());
+        assert_eq!(actor.continuity.last_chunk, before);
+        assert_eq!(
+            actor.continuity.output_budget(Instant::now()),
+            OutputBudget::Expired,
+            "recovery still happens"
+        );
+    })
+    .await;
+}
+
+/// The refused block did not touch the piece, so the piece keeps what it held: the rest of
+/// the piece still completes it, from the same peer, without asking again for the prefix.
+#[tokio::test]
+async fn an_invalid_block_leaves_the_bytes_the_piece_already_holds() {
+    with_peers(1, LAST_PIECE, async |actor, _requests| {
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        actor.on_message(1, addr(1), chunk_message(0, CHUNKS)).await;
+        for chunk in 1..CHUNKS {
+            actor.on_message(1, addr(1), chunk_message(0, chunk)).await;
+        }
+        assert!(
+            actor.continuity.reasm.ready_piece(0).is_some(),
+            "chunks 1 to 3 completed the piece with chunk 0 kept"
+        );
+    })
+    .await;
+}
