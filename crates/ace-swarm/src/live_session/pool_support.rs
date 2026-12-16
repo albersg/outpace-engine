@@ -636,6 +636,7 @@ fn hedge_cursor_request(
     let Some(id) = continuity.active_peers.backup_peer(
         piece,
         &continuity.scheduler,
+        continuity.reasm.next_needed(),
         continuity.request_head(),
         |id| queue_room(peers, id) > 0,
     ) else {

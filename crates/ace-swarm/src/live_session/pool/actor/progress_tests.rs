@@ -631,3 +631,95 @@ async fn an_invalid_block_leaves_the_bytes_the_piece_already_holds() {
     })
     .await;
 }
+
+/// Leave `id` exactly one free command slot of its `queue`: requests for pieces far above the
+/// window fill the rest.
+fn leave_one_slot(actor: &PoolActor<'_>, id: u64, queue: u64) {
+    for piece in 100..100 + queue - 1 {
+        actor.peers[&id]
+            .commands
+            .try_send(PeerCommand::RequestPiece {
+                piece,
+                chunks_per_piece: CHUNKS,
+            })
+            .unwrap();
+    }
+}
+
+/// What a peer was asked for in the window, without the filler requests of `leave_one_slot`.
+fn window_requests(requests: &mut mpsc::Receiver<PeerCommand>) -> Vec<u64> {
+    take_requests(requests)
+        .into_iter()
+        .filter(|piece| *piece < 100)
+        .collect()
+}
+
+/// Peer 1 holds pieces 0 to 4 and delivers; pieces 3 and 4 are due, four and three pieces ahead
+/// of the cursor. Peer 2 is the faster one (one measured delivery) with one request already in
+/// flight and covers only piece 3; peer 3 has nothing in flight and covers both. Each can take one
+/// more request. From three pieces ahead the scheduler ignores delivery speed, so it places piece
+/// 3 with peer 3, the less loaded one, and peer 3's only slot is gone for piece 4: that piece
+/// stays with its holder, which is not asked for it a second time.
+#[tokio::test]
+async fn backups_are_reserved_where_the_pieces_are_placed() {
+    with_queues(3, 4, 6, async |actor, requests| {
+        let (first, rest) = requests.split_at_mut(1);
+        let (holder, rest) = (&mut first[0], rest);
+        assert_eq!(take_requests(holder), vec![0, 1, 2, 3, 4]);
+        let c = &mut *actor.continuity;
+        c.update_peer_window(2, 0, 10);
+        assert!(c.active_peers.claim(2, 10, &mut c.scheduler));
+        c.active_peers
+            .note_delivery(2, 10, Duration::from_millis(100));
+        c.update_peer_window(2, 0, 3);
+        for id in [2, 3] {
+            leave_one_slot(actor, id, 6);
+        }
+        let old = ago(actor.continuity, Duration::from_secs(10));
+        for piece in [3, 4] {
+            actor.continuity.requested_at.insert(piece, old);
+        }
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+
+        let when = Instant::now() + Duration::from_millis(500);
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+        assert!(
+            take_requests(holder).is_empty(),
+            "the holder is not asked again for piece 4"
+        );
+        assert_eq!(window_requests(&mut rest[0]), Vec::<u64>::new(), "peer 2");
+        assert_eq!(window_requests(&mut rest[1]), vec![3], "peer 3");
+    })
+    .await;
+}
+
+/// Piece 1 has two holders, peers 1 and 2, and no chunk of it or below arrives; piece 2 is held
+/// by peer 1, which delivers it. Peer 3 can take one request. The scheduler gives it piece 1,
+/// which only peer 3 can take, so there is none left for piece 2: it stays with peer 1.
+#[tokio::test]
+async fn a_piece_with_two_holders_spends_the_backup_room_it_will_take() {
+    with_queues(3, LAST_PIECE, 3, async |actor, requests| {
+        let (first, rest) = requests.split_at_mut(1);
+        let holder = &mut first[0];
+        assert_eq!(take_requests(holder), vec![0, 1, 2]);
+        let c = &mut *actor.continuity;
+        c.update_peer_window(2, 1, 1);
+        assert!(c.active_peers.claim(2, 1, &mut c.scheduler));
+        leave_one_slot(actor, 3, 3);
+        let old = ago(actor.continuity, Duration::from_secs(10));
+        for piece in [1, 2] {
+            actor.continuity.requested_at.insert(piece, old);
+        }
+        actor.on_message(1, addr(1), chunk_message(2, 0)).await;
+
+        let when = Instant::now() + Duration::from_millis(500);
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+        assert!(
+            take_requests(holder).is_empty(),
+            "the holder is not asked again for piece 2"
+        );
+        assert_eq!(window_requests(&mut rest[0]), Vec::<u64>::new(), "peer 2");
+        assert_eq!(window_requests(&mut rest[1]), vec![1], "peer 3");
+    })
+    .await;
+}

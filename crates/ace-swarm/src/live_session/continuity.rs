@@ -537,7 +537,8 @@ impl Continuity {
     /// unless another peer can take it, which keeps the cross-peer retry. `queue_room` is how
     /// many more requests a peer can be sent. The scheduler places the due pieces lowest
     /// first, and each placement uses one slot of its peer, so the pieces are taken in that
-    /// order and a peer's room is spent across the whole batch: a piece no other peer has
+    /// order, each given the peer the scheduler would choose for its distance from the
+    /// cursor, and a peer's room is spent across the whole batch: a piece no other peer has
     /// room for stays with its holder, and the scheduler's last-resort request to the holder
     /// does not come.
     pub(super) fn leave_arriving_pieces(
@@ -551,12 +552,14 @@ impl Continuity {
             return;
         }
         let head = self.request_head();
+        let next_needed = self.reasm.next_needed();
         due.sort_unstable();
         let mut reserved = BTreeMap::new();
         due.retain(|&piece| {
             let backup = self.active_peers.backup_peer_reserving(
                 piece,
                 &self.scheduler,
+                next_needed,
                 head,
                 &reserved,
                 |id, taken| queue_room(id) > taken,
