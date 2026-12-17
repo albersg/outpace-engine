@@ -394,6 +394,8 @@ For the same daemon, use the broadcast's descriptor content id or swarm infohash
 `.ts` for MPEG-TS or `.m3u8` for HLS. With [AceStream HTTP compatibility](Engine-Camouflage)
 enabled, `/ace/getstream?content_id=<content_id>` and `/ace/getstream?infohash=<infohash>` work too.
 The daemon reads media from its own broadcast store as soon as the producer publishes it.
+If a producer finishes with a short final piece and another producer attaches, local viewers
+can still read that final piece in order while it remains in the store.
 Local playback works while announcements are still propagating and when inbound peer listening
 is disabled, including behind routers without NAT hairpin support. Deleting the broadcast ends
 its local playback sessions.

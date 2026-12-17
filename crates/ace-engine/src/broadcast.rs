@@ -206,7 +206,7 @@ pub struct BroadcastCursor {
     closed: AtomicBool,
     service_closed: Arc<AtomicBool>,
     pub(crate) cancel: watch::Receiver<bool>,
-    pub(crate) published: watch::Sender<Option<PublishedPiece>>,
+    pub(crate) published: watch::Sender<BroadcastPublication>,
     sink: Option<CursorSink>,
     io: Arc<Mutex<()>>,
     pub(crate) publication: Arc<Mutex<()>>,
@@ -401,6 +401,41 @@ impl BroadcastTraffic {
 pub(crate) struct PublishedPiece {
     pub(crate) index: u64,
     pub(crate) wire_len: usize,
+}
+
+/// The local playback edge and exact lengths of short pieces. Full pieces use
+/// descriptor geometry and need no history entry.
+#[derive(Default)]
+pub(crate) struct BroadcastPublication {
+    pub(crate) latest: Option<PublishedPiece>,
+    short_lengths: BTreeMap<u64, usize>,
+}
+
+impl BroadcastPublication {
+    pub(crate) fn short_length(&self, index: u64) -> Option<usize> {
+        self.short_lengths.get(&index).copied()
+    }
+
+    pub(crate) fn record_short_piece(&mut self, piece: PublishedPiece, window: Option<(u64, u64)>) {
+        // The store evicts from the lowest index. Pruning on each short publish
+        // bounds the map by the store budget without involving full-piece writes.
+        if let Some((oldest, newest)) = window {
+            while self
+                .short_lengths
+                .first_key_value()
+                .is_some_and(|(&index, _)| index < oldest)
+            {
+                self.short_lengths.pop_first();
+            }
+            // Publication indices increase under the producer fence. If this
+            // write retained any bytes, its piece must be at the store edge.
+            if piece.index == newest {
+                self.short_lengths.insert(piece.index, piece.wire_len);
+            }
+        } else {
+            self.short_lengths.clear();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2764,7 +2799,7 @@ fn initialize(
         closed: AtomicBool::new(false),
         service_closed: state.service_closed.clone(),
         cancel: state.cancel.subscribe(),
-        published: watch::channel(None).0,
+        published: watch::channel(BroadcastPublication::default()).0,
         sink: persist.map(|persist| CursorSink {
             persist,
             name: name.to_owned(),
