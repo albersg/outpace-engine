@@ -986,10 +986,11 @@ no equivalent; the service uses the API.
   `broadcast_cleanup_timeout` as `partial`; the other names apply. So putting the old settings
   back can't report a source as running that the registry has stopped. The timeout aborts only
   the worker it was stopping.
-- **A label takeover is provisional.** Admission reserves an explicit label held by default
-  (`KeyReservation`). The previous holder's publication is evicted only once the new identity
-  exists. If it never does, the label goes back to that holder, provided it still exists and
-  nobody took the label since (#840).
+- **A label takeover waits for the identity.** An explicit label held by default stays with its
+  holder in `key_labels`, which goes on publishing, while the new identity is saved
+  (`KeyReservation::from`). `commit` takes the label over and evicts the old publication, unless
+  an explicit label took the slot meanwhile; a failed admission takes nothing, so there is
+  nothing to restore (#840).
 - **A replacement support declaration continues the old epochs under the manager lock.**
   `register_supports` takes the predecessor and reads its epoch after retiring it. A stop
   given to the old declaration just before is therefore continued, and two runs never share a

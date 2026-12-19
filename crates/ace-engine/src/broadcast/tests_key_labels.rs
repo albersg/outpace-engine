@@ -297,16 +297,32 @@ async fn a_failed_admission_gives_a_taken_label_back() {
         false,
     );
     registry.mint("held", &[], &seeds, STORE).await.unwrap();
-    announce(&registry, "held").await;
-    assert_eq!(publishing(&registry, "held").as_deref(), Some("held"));
 
     registry.set_options(profiles(&[
         ("held", keyed()),
         ("synthetic-b", labelled("held")),
     ]));
+    // The takeover waits for its identity save, which then fails. Meanwhile the holder starts
+    // publishing under the label it still holds.
+    let (entered, release) = observer.gate(PersistOperation::FileSync);
     observer.fail_next(PersistOperation::FileSync);
+    let taking = tokio::spawn({
+        let (registry, seeds) = (registry.clone(), seeds.clone());
+        async move {
+            registry
+                .mint("synthetic-b", &[], &seeds, STORE)
+                .await
+                .map(|_| ())
+        }
+    });
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    announce(&registry, "held").await;
+    assert_eq!(publishing(&registry, "held").as_deref(), Some("held"));
+    release.send(()).unwrap();
     assert!(matches!(
-        registry.mint("synthetic-b", &[], &seeds, STORE).await,
+        taking.await.unwrap(),
         Err(BroadcastError::PersistenceFailed)
     ));
     assert_eq!(publishing(&registry, "held").as_deref(), Some("held"));

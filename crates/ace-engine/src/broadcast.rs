@@ -684,42 +684,59 @@ struct KeyLabel {
 type KeyLabels = StdMutex<BTreeMap<String, KeyLabel>>;
 
 /// Free the label `name` owns, if any.
-/// A label an admission took. One taken from a broadcast that held it by default stays that
-/// broadcast's to publish until the new identity exists, and goes back to it if it never does.
+/// A label an admission reserved. One held by default by another broadcast is taken over only
+/// once the new identity exists: until then that broadcast keeps it and goes on publishing.
 struct KeyReservation {
     labels: Arc<KeyLabels>,
-    entries: Arc<StdMutex<BTreeMap<String, Arc<BroadcastEntry>>>>,
     publisher: Option<Arc<crate::key_names::Publisher>>,
     name: String,
     slot: String,
-    taken: Option<KeyLabel>,
+    explicit: bool,
+    /// The broadcast that holds the label by default, while the takeover waits for the identity.
+    from: Option<String>,
 }
 
 impl KeyReservation {
-    /// The new identity exists: end the previous holder's publication, if the label is still
-    /// this admission's.
+    /// The new identity exists: take a label over from the broadcast that still holds it by
+    /// default. One that an explicit label took in the meantime stays with it.
     fn commit(&self) {
-        if self.taken.is_none() {
+        let Some(from) = &self.from else {
             return;
-        }
-        let labels = self.labels.lock().unwrap();
-        let held = labels.get(&self.slot);
-        if held.is_some_and(|held| held.holder == self.name) {
-            if let Some(publisher) = &self.publisher {
-                publisher.evict(&self.slot);
+        };
+        let mut labels = self.labels.lock().unwrap();
+        match labels.get(&self.slot) {
+            Some(held) if held.holder != *from && held.holder != self.name => {
+                crate::alog!(
+                    "[keyname] {}: no key name: its label is used by broadcast {}",
+                    self.name,
+                    held.holder
+                );
+                return;
             }
+            Some(held) if held.holder == *from && held.explicit => {
+                crate::alog!(
+                    "[keyname] {}: no key name: its label is used by broadcast {from}",
+                    self.name
+                );
+                return;
+            }
+            _ => {}
         }
+        if let Some(publisher) = &self.publisher {
+            publisher.evict(&self.slot);
+        }
+        labels.retain(|_, held| held.holder != self.name);
+        let mine = KeyLabel {
+            holder: self.name.clone(),
+            explicit: self.explicit,
+        };
+        labels.insert(self.slot.clone(), mine);
     }
 
-    /// The new identity was never made: release the label, and give it back to the broadcast
-    /// it was taken from while that one still exists and nobody else took the label since.
+    /// The new identity was never made: release a label it reserved. A takeover took nothing.
     fn roll_back(self) {
-        let mut labels = self.labels.lock().unwrap();
-        labels.retain(|_, held| held.holder != self.name);
-        if let Some(taken) = self.taken {
-            if self.entries.lock().unwrap().contains_key(&taken.holder) {
-                labels.entry(self.slot).or_insert(taken);
-            }
+        if self.from.is_none() {
+            release_key_label(&self.labels, &self.name);
         }
     }
 }
@@ -2163,31 +2180,32 @@ impl BroadcastRegistry {
             return Ok(None);
         };
         let mut labels = self.key_labels.lock().unwrap();
-        match labels.get(&slot).filter(|held| held.holder != name) {
+        let from = match labels.get(&slot).filter(|held| held.holder != name) {
             Some(held) if explicit && !held.explicit => {
                 crate::alog!(
                     "[keyname] {name}: takes its explicit key label over from broadcast {}",
                     held.holder
                 );
+                Some(held.holder.clone())
             }
             Some(held) => return Err(held.holder.clone()),
-            None => {}
-        }
-        labels.retain(|_, held| held.holder != name);
-        let mine = KeyLabel {
-            holder: name.to_owned(),
-            explicit,
+            None => {
+                labels.retain(|_, held| held.holder != name);
+                let mine = KeyLabel {
+                    holder: name.to_owned(),
+                    explicit,
+                };
+                labels.insert(slot.clone(), mine);
+                None
+            }
         };
-        let taken = labels
-            .insert(slot.clone(), mine)
-            .filter(|held| held.holder != name);
         Ok(Some(KeyReservation {
             labels: Arc::clone(&self.key_labels),
-            entries: Arc::clone(&self.by_name),
             publisher: self.key_publisher.lock().unwrap().clone(),
             name: name.to_owned(),
             slot,
-            taken,
+            explicit,
+            from,
         }))
     }
 

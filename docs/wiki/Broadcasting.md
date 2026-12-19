@@ -146,8 +146,9 @@ Things to know:
 #### Changing declared sources
 
 (edge) `broadcast.sources` (`OUTPACE_BROADCAST_SOURCES`) is a [property](Properties) that applies
-with a [reload](Properties#reloading), without a restart. Change it with `PATCH /properties` or in
-the config file, then `POST /engine/reload` (or `reread_file`, or `SIGHUP`):
+with a [reload](Properties#reloading), without a restart. Change it with `PATCH /properties`, then
+`POST /engine/reload`. After editing the config file, reload with `{"reread_file": true}` or
+`SIGHUP` instead: a reload without a body doesn't read the file again.
 
 ```bash
 curl -X PATCH http://127.0.0.1:6878/properties -H 'Content-Type: application/json' \
