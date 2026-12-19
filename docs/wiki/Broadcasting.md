@@ -139,9 +139,10 @@ Things to know:
   before changing a source's URL or timings. API attachments are forgotten on restart. Startup
   declarations come back on restart even if you detached them, so remove them from the
   environment to stop them for good.
-- **Reconnects follow the address policy in force.** Turning
-  `broadcast.sources_allow_non_global` off doesn't drop a source that is connected, but its next
-  reconnect to a private address is `blocked`.
+- **Sources follow the address policy in force.** (edge) Turning
+  `broadcast.sources_allow_non_global` off ends, at its next packet, a connection to an address it
+  no longer allows, and the reconnect is `blocked` (`address_blocked`). Connections to public
+  addresses carry on.
 
 #### Changing declared sources
 

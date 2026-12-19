@@ -1393,7 +1393,8 @@ impl BroadcastRegistry {
     }
 
     /// The destination policy for source attachments and reconnects that start afterwards
-    /// (`broadcast.sources_allow_non_global`).
+    /// (`broadcast.sources_allow_non_global`). A stricter one also ends, at its next frame, a
+    /// connection to an address it no longer admits.
     pub(crate) fn set_source_policy(&self, policy: FetchPolicy) {
         self.source_policy.send_replace(policy);
     }

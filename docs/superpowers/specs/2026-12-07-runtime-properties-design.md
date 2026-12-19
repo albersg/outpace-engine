@@ -999,6 +999,11 @@ no equivalent; the service uses the API.
   `set_support_running` and `restart_support`, and a force stop of its stream skips it, so none can
   follow and two runs never share a
   name and epoch.
+- **A stricter source policy ends private connections.** The pull worker checks the policy's
+  version after each frame (one atomic load) and ends a connection whose peer address the new
+  policy refuses with `address_blocked`. So a source the property store doesn't know about,
+  left running by a partial reload or attached over the API, can't keep carrying private media
+  after `broadcast.sources_allow_non_global` is turned off.
 - **A failed identity save is not sticky.** `initialize` wrote nothing and published nothing, so
   only rejected state fences the entry; `broadcast_persistence_failed` is retried by the next
   admission, which reads the saved identity and cursor again.
