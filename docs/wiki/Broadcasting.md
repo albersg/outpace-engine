@@ -183,8 +183,9 @@ reports `kept: "previous"`. When the checks pass but a source still fails to att
 publisher took its name in between, or the broadcast is stopping), the others are applied, the
 reload reports `kept: "partial"`, and the log names the source that failed; the next reload
 tries again. A removed source that doesn't stop within the cleanup grace fails with
-`broadcast_cleanup_timeout` the same way: later reloads wait for it again and start nothing
-under its name until it has stopped, even if you put its old settings back. An engine that stops
+`broadcast_cleanup_timeout` the same way. Until it has stopped, later reloads apply the other
+names, report `broadcast_cleanup_timeout` with `partial` again, and start nothing under its name,
+even if you put its old settings back. An engine that stops
 during a reload that already stopped or started a source also reports `partial`. A new broadcast
 whose identity couldn't be saved (`broadcast_persistence_failed`) is tried again by the next
 reload.

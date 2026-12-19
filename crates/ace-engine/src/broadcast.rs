@@ -1733,6 +1733,12 @@ impl BroadcastRegistry {
         self.detach(name, None).await
     }
 
+    /// Whether a detach of `name`'s source has not finished its cleanup yet.
+    pub(crate) fn source_detach_pending(&self, name: &str) -> bool {
+        let entry = self.by_name.lock().unwrap().get(name).cloned();
+        entry.is_some_and(|entry| entry.state.data.lock().unwrap().source_detach.is_some())
+    }
+
     /// [`Self::detach_source`] if the attached source is the one `config` describes, else
     /// nothing.
     pub(crate) async fn detach_source_of(

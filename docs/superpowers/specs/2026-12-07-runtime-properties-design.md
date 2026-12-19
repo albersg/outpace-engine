@@ -979,10 +979,13 @@ no equivalent; the service uses the API.
 - **Shutdown ends a declaration reload** with `shutting_down`: the unit waits inside a `select!`
   on the service's cancellation, and starts nothing afterwards. `kept` is `partial` once the
   reload has stopped or started a declaration (`changing_sources`, or `replacing` for support).
-- **A retirement that times out** moves the declaration from `sources` to `retiring`. Every later
-  reload detaches it again (waiting for the registry's outstanding cleanup) and starts nothing
-  under that name until that succeeds, so putting the old settings back can't report a source
-  as running that the registry has stopped. The timeout aborts only the worker it was stopping.
+- **A retirement that times out** moves the declaration from `sources` to `retiring`. Each later
+  reload first drops the names whose registry cleanup has finished (`source_detach_pending`),
+  never detaching them again: by then the name may carry a source attached over the API. A name
+  still retiring is skipped by the checks and the attach, and the reload reports
+  `broadcast_cleanup_timeout` as `partial`; the other names apply. So putting the old settings
+  back can't report a source as running that the registry has stopped. The timeout aborts only
+  the worker it was stopping.
 - **A failed identity save is not sticky.** `initialize` wrote nothing and published nothing, so
   only rejected state fences the entry; `broadcast_persistence_failed` is retried by the next
   admission, which reads the saved identity and cursor again.

@@ -652,7 +652,17 @@ async fn a_source_that_did_not_stop_in_time_is_started_again() {
             let code = "broadcast_cleanup_timeout";
             let failed = json!([{"unit": SOURCES, "code": code, "kept": "partial"}]);
             assert_eq!(body["failed"], failed);
+            // While it stops, other names still change; only its own name waits.
+            engine
+                .set(sources(&[("held", "held"), ("other", "other")]))
+                .await;
+            let (status, body) = engine.reload().await;
+            assert_eq!(status, 500, "{body}");
+            assert_eq!(body["failed"], failed);
+            until(|| pulls.is_open("other")).await;
+            assert!(!pulls.is_open("held"));
             drop(io);
+            until(|| !registry.source_detach_pending("held")).await;
 
             engine.set(sources(&[("held", "held")])).await;
             let (status, body) = engine.reload().await;

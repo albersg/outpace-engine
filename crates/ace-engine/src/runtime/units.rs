@@ -475,30 +475,42 @@ impl Running {
         let declared = validate_source_map(&config.broadcast_sources, policy)
             .map_err(|_| UnitFailure::kept("invalid_config"))?;
         let broadcasts = self.shared.broadcasts.clone();
+        // A retirement that timed out is done once the registry has finished its cleanup. It is
+        // never detached again: the name may have a new source by now, attached over the API.
+        let registry = &broadcasts.registry;
+        self.retiring
+            .retain(|name, _| registry.source_detach_pending(name));
         let added: Vec<_> = declared
             .iter()
             .filter(|(name, config)| self.sources.get(*name) != Some(config))
             .collect();
         let mut labels = BTreeMap::new();
         for (name, config) in &added {
+            // Checked when it is attached, once its old source has stopped.
+            if self.retiring.contains_key(*name) {
+                continue;
+            }
             broadcasts
                 .registry
                 .check_source(
                     name,
                     config,
-                    self.sources.get(*name).or(self.retiring.get(*name)),
+                    self.sources.get(*name),
                     broadcasts.store_bytes(),
                     &mut labels,
                 )
                 .map_err(|error| UnitFailure::kept(source_failure(name, error)))?;
         }
-        let mut failed = None;
+        let mut failed = self
+            .retiring
+            .keys()
+            .next()
+            .map(|name| source_failure(name, BroadcastError::CleanupTimeout));
         self.changing_sources = true;
         let retired = self
             .sources
             .iter()
             .filter(|(name, config)| declared.get(*name) != Some(config))
-            .chain(&self.retiring)
             .map(|(name, config)| {
                 let (registry, name, config) = (&broadcasts.registry, name.clone(), config.clone());
                 async move {
@@ -508,14 +520,9 @@ impl Running {
             });
         for (name, config, detached) in futures::future::join_all(retired).await {
             self.sources.remove(&name);
-            match detached {
-                Ok(()) => {
-                    self.retiring.remove(&name);
-                }
-                Err(error) => {
-                    failed = failed.or(Some(source_failure(&name, error)));
-                    self.retiring.insert(name, config);
-                }
+            if let Err(error) = detached {
+                failed = failed.or(Some(source_failure(&name, error)));
+                self.retiring.insert(name, config);
             }
         }
         for (name, config) in added {
