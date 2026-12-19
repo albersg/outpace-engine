@@ -194,7 +194,11 @@ reload.
 
 Turning `broadcast.sources_allow_non_global` off in the same change as removing private
 sources works: the switch waits for the sources (it is listed with `blocked_by`) and applies
-right after the reload removes them.
+right after the reload removes them. The switch waits only for declarations the engine knows
+are running. After a reload that reported `partial`, it can take effect before those
+declarations are removed. A connection to a private address then still ends at its next packet,
+but the source stays attached until a reload removes it. To confirm the removal, check the
+reload's result and `GET /broadcast/<name>/source`, not the switch.
 
 **Anyone who can reach the API can now start pull sources** that fetch any URL the address
 policy allows, and broadcast it under a name of their choice. Keep the API on a trusted network;
