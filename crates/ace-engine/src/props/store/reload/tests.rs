@@ -601,24 +601,173 @@ async fn a_resolver_with_a_token_source_stays_held_through_a_reload() {
     assert!(fx.store.effective().resolvers.is_empty());
 }
 
-/// The declaration units are step 10: their changes still wait for a restart.
+/// Only the listener and declaration units reload; the rest waits for a restart.
 #[tokio::test]
-async fn properties_outside_the_listener_units_still_need_a_restart() {
+async fn properties_outside_the_units_still_need_a_restart() {
     let fx = fixture("");
     let body = fx
-        .patch(json!({"set": {"store.cache.type": "disk", "broadcast.sources": {"demo": {"url": "https://source.example/live.ts"}}}}))
+        .patch(json!({"set": {"store.cache.type": "disk", "broadcast.sources": {"demo": {"url": SOURCE}}}}))
         .await;
-    for entry in body["pending"].as_array().unwrap() {
-        assert_eq!(entry["needs"], "restart", "{entry}");
-    }
+    let needs = |path: &str| {
+        let entries = body["pending"].as_array().unwrap();
+        let entry = entries.iter().find(|entry| entry["path"] == path).unwrap();
+        entry["needs"].clone()
+    };
+    assert_eq!(needs("store.cache.type"), "restart");
+    assert_eq!(needs("broadcast.sources"), "reload");
     let (status, body) = fx.reload(None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["reloaded"], json!([]));
+    assert_eq!(body["reloaded"], json!(["broadcast_sources"]));
     assert_eq!(
         body["pending"],
-        json!({"reload": [], "restart": ["store.cache.type", "broadcast.sources"]})
+        json!({"reload": [], "restart": ["store.cache.type"]})
     );
-    assert!(fx.store.effective().broadcast_sources.is_empty());
+    assert_eq!(fx.store.effective().broadcast_sources.len(), 1);
+    assert_eq!(fx.units.last().broadcast_sources.len(), 1);
+}
+
+/// A source URL with a token in it.
+const SOURCE: &str = "https://source.example/live.ts?token=source-token-sentinel";
+
+/// A declaration is a secret: a guess of the running value is never confirmed, nor repeated.
+#[tokio::test]
+async fn a_declaration_is_pending_until_reloaded_and_never_confirmed() {
+    let fx = fixture_with(
+        &format!(
+            "[broadcast.sources.demo]\nurl = \"{SOURCE}\"\n[support.sources]\nkept = \"0123456789abcdef0123456789abcdef01234567\"\n"
+        ),
+        &[],
+        &[],
+        |_| {},
+    );
+    let support = "0123456789abcdef0123456789abcdef01234567";
+    for (sources, guess) in [
+        (json!({"demo": {"url": SOURCE}}), json!({"kept": support})),
+        (
+            json!({"demo": {"url": "https://other.example/live.ts"}}),
+            json!({"kept": "fedcba9876543210fedcba9876543210fedcba98"}),
+        ),
+    ] {
+        let set = json!({"set": {"broadcast.sources": sources, "support.sources": guess}});
+        let body = fx.patch(set).await;
+        assert_eq!(body["unchanged"], json!([]), "{body}");
+        assert_eq!(body["pending"].as_array().unwrap().len(), 2, "{body}");
+        let read = fx
+            .get("/properties?prefix=broadcast.sources,support.sources")
+            .await;
+        let text = read.to_string();
+        assert!(
+            !text.contains("sentinel") && !text.contains(support),
+            "{text}"
+        );
+        let (status, body) = fx.reload(None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["reloaded"], json!(["support", "broadcast_sources"]));
+        assert_eq!(body["pending"], none_pending(), "{body}");
+    }
+}
+
+/// Support needs inbound serving: the two reload in the order that lets each run.
+#[tokio::test]
+async fn support_waits_for_inbound_serving_and_goes_before_it() {
+    let fx = fixture_with("", &[("OUTPACE_ENABLE_INBOUND", "0")], &[], |_| {});
+    let support = json!({"one": "0123456789abcdef0123456789abcdef01234567"});
+    let body = fx
+        .patch(json!({"set": {"support.sources": support, "peer.inbound.enabled": true}}))
+        .await;
+    let entries = body["pending"].as_array().unwrap();
+    let entry = entries
+        .iter()
+        .find(|entry| entry["path"] == "support.sources")
+        .unwrap();
+    assert_eq!(entry["needs"], "reload", "{body}");
+    assert_eq!(
+        entry["blocked_by"],
+        json!(["peer.inbound.enabled"]),
+        "{body}"
+    );
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reloaded"], json!(["peer", "support"]));
+    // Inbound cannot go while support runs.
+    let (status, body) = fx
+        .send(request(
+            "PATCH",
+            "/properties",
+            Some(&json!({"set": {"peer.inbound.enabled": false}})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(!body.to_string().contains("0123456789abcdef"), "{body}");
+    fx.patch(json!({"unset": ["support.sources", "peer.inbound.enabled"]}))
+        .await;
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reloaded"], json!(["support", "peer"]));
+    assert!(fx.store.effective().support_sources.is_empty());
+}
+
+/// Turning private sources off together with removing them: the switch waits for the sources.
+#[tokio::test]
+async fn private_sources_go_before_the_switch_that_forbids_them() {
+    let fx = fixture(
+        "[broadcast]\nsources_allow_non_global = true\n[broadcast.sources.lan]\nurl = \"http://192.168.1.20/live.ts\"\n",
+    );
+    let body = fx
+        .patch(json!({"set": {
+            "broadcast.sources_allow_non_global": false,
+            "broadcast.sources": {"web": {"url": SOURCE}},
+        }}))
+        .await;
+    let entries = body["pending"].as_array().unwrap();
+    let switch = entries
+        .iter()
+        .find(|entry| entry["path"] == "broadcast.sources_allow_non_global")
+        .unwrap();
+    assert_eq!(switch["needs"], "reload", "{body}");
+    assert_eq!(switch["blocked_by"], json!(["broadcast.sources"]), "{body}");
+    assert!(fx.store.effective().allow_non_global_broadcast_source);
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reloaded"], json!(["broadcast_sources"]));
+    assert_eq!(
+        body["applied"],
+        json!(["broadcast.sources_allow_non_global"])
+    );
+    assert_eq!(body["pending"], none_pending(), "{body}");
+    assert!(!fx.store.effective().allow_non_global_broadcast_source);
+}
+
+/// A unit that applied part of a change is tried again, also once the change is taken back
+/// in the file and nothing is pending.
+#[tokio::test]
+async fn a_partly_applied_unit_is_tried_again_with_its_old_settings() {
+    let old = format!("[broadcast.sources.demo]\nurl = \"{SOURCE}\"\n");
+    let fx = fixture(&old);
+    let partial = UnitFailure {
+        code: "producer_conflict",
+        kept: "partial",
+    };
+    fx.units.fail("broadcast_sources", Some(partial));
+    fx.write("[broadcast.sources.other]\nurl = \"https://other.example/live.ts\"\n");
+    let (_, body) = fx.reread().await;
+    let failure = |code, kept| json!([{"unit": "broadcast_sources", "code": code, "kept": kept}]);
+    assert_eq!(body["failed"], failure("producer_conflict", "partial"));
+    fx.write(&old);
+    fx.units.fail(
+        "broadcast_sources",
+        Some(UnitFailure::kept("broadcast_stopping")),
+    );
+    let (_, body) = fx.reread().await;
+    assert_eq!(body["pending"], none_pending(), "{body}");
+    assert_eq!(body["failed"], failure("broadcast_stopping", "partial"));
+    fx.units.fail("broadcast_sources", None);
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reloaded"], json!(["broadcast_sources"]));
+    assert!(fx.units.last().broadcast_sources.contains_key("demo"));
+    let (_, body) = fx.reload(None).await;
+    assert_eq!(body["reloaded"], json!([]));
 }
 
 /// Valid as configured, but not with what an embedder runs: held, and never handed to a unit.
@@ -841,4 +990,28 @@ async fn a_missing_file_is_reported_after_another_unit_reloaded() {
             json!([{"unit": "srt", "code": "invalid_config", "kept": "previous"}])
         );
     }
+}
+
+/// Turning private sources on together with adding one: both apply.
+#[tokio::test]
+async fn the_switch_that_allows_private_sources_applies_with_them() {
+    let fx = fixture(&format!("[broadcast.sources.web]\nurl = \"{SOURCE}\"\n"));
+    let body = fx
+        .patch(json!({"set": {
+            "broadcast.sources_allow_non_global": true,
+            "broadcast.sources": {"lan": {"url": "http://192.168.1.20/live.ts"}},
+        }}))
+        .await;
+    // A permissive switch is never held: it applies at once, so the reload checks with it on.
+    assert_eq!(
+        body["applied"][0]["path"], "broadcast.sources_allow_non_global",
+        "{body}"
+    );
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], none_pending(), "{body}");
+    assert!(fx.store.effective().allow_non_global_broadcast_source);
+    let last = fx.units.last();
+    assert!(last.allow_non_global_broadcast_source);
+    assert!(last.broadcast_sources.contains_key("lan"));
 }

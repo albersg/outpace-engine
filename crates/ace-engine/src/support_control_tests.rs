@@ -159,3 +159,84 @@ async fn declared_manager_start_preserves_actual_provider_cause_and_releases_cap
     );
     assert_eq!(provider.legacy.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+struct CountingOpens(std::sync::atomic::AtomicUsize);
+#[async_trait::async_trait]
+impl crate::provider::StreamProvider for CountingOpens {
+    fn network(&self) -> &'static str {
+        "test"
+    }
+    async fn open(&self, _: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(ProviderError::NotFound)
+    }
+}
+
+/// A declaration retired while its attempt waits for the session map opens nothing.
+#[tokio::test]
+async fn a_declaration_retired_during_a_map_wait_opens_nothing() {
+    let provider = Arc::new(CountingOpens(0.into()));
+    let mut providers = ProviderRegistry::new();
+    providers.register(provider.clone());
+    let manager = StreamManager::new(providers);
+    let old = manager.register_support("test", "old").await.unwrap();
+    let epoch = old.intent().epoch;
+    let map = manager.sessions.lock().await;
+    let attempt = tokio::spawn({
+        let (manager, old) = (manager.clone(), old.clone());
+        async move { manager.acquire_declared_support(&old, epoch).await }
+    });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!attempt.is_finished(), "the attempt waits for the map");
+    manager
+        .register_supports("test", &[("new", None)], std::slice::from_ref(&old))
+        .await
+        .unwrap();
+    drop(map);
+    let started = attempt.await.unwrap();
+    assert_eq!(
+        started.err().map(|failure| failure.kind),
+        Some(StartFailureKind::Cancelled)
+    );
+    assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(manager.shutdown().await);
+}
+
+/// A replacement continues the epochs of the declaration it replaces as they are when it is
+/// registered, a stop given to the old one just before included.
+#[tokio::test]
+async fn a_replacement_continues_the_epoch_it_replaces() {
+    let manager = manager();
+    let old = manager.register_support("test", "old").await.unwrap();
+    let stopped = manager.set_support_running(&old, false).await.unwrap();
+    let new = manager
+        .register_supports("test", &[("new", Some(&old))], std::slice::from_ref(&old))
+        .await
+        .unwrap();
+    assert_eq!(new[0].intent().epoch, stopped.epoch + 1);
+    assert!(new[0].intent().running);
+    // The replaced declaration's worker can no longer move its epoch onto the successor's.
+    assert!(manager.set_support_running(&old, true).await.is_err());
+    assert!(manager.restart_support(&old, stopped.epoch).await.is_err());
+    assert_eq!(old.intent(), stopped);
+    // Nor can a force stop of a running one's stream.
+    let running = manager.register_support("test", "running").await.unwrap();
+    let before = running.intent();
+    manager
+        .register_supports(
+            "test",
+            &[("next", Some(&running))],
+            std::slice::from_ref(&running),
+        )
+        .await
+        .unwrap();
+    manager.stop_checked("test", "running").await.unwrap();
+    assert_eq!(running.intent(), before);
+    let fresh = manager
+        .register_supports("test", &[("other", None)], &[])
+        .await
+        .unwrap();
+    assert_eq!(fresh[0].intent().epoch, 1);
+}

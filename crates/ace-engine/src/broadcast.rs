@@ -468,6 +468,15 @@ pub(crate) struct ProducerAuthority {
 }
 
 impl ProducerAuthority {
+    /// Whether it still publishes `bc`, or has work of it left.
+    fn busy(&self, bc: &Broadcast) -> bool {
+        self.owner_alive.load(Ordering::SeqCst)
+            || !self.transport_retired()
+            || self.ingest_busy.load(Ordering::SeqCst)
+            || self.operation.try_lock().is_err()
+            || bc.cursor.publication.try_lock().is_err()
+            || bc.cursor.io.try_lock().is_err()
+    }
     fn transport_retired(&self) -> bool {
         self.transport_retirement
             .as_ref()
@@ -669,17 +678,92 @@ struct KeyLabel {
     holder: String,
     /// The profile named the label (`key_label`) when the holder was admitted.
     explicit: bool,
+    /// An admission with this label in its profile, waiting for its identity to take it over.
+    taker: Option<String>,
 }
 
 /// Label → the identity that owns it.
 type KeyLabels = StdMutex<BTreeMap<String, KeyLabel>>;
 
 /// Free the label `name` owns, if any.
+/// A label an admission reserved. One held by default by another broadcast is taken over only
+/// once the new identity exists: until then that broadcast keeps it and goes on publishing.
+struct KeyReservation {
+    labels: Arc<KeyLabels>,
+    publisher: Option<Arc<crate::key_names::Publisher>>,
+    name: String,
+    slot: String,
+    explicit: bool,
+    /// The broadcast that holds the label by default, while the takeover waits for the identity.
+    from: Option<String>,
+}
+
+impl KeyReservation {
+    /// The new identity exists: take a label over from the broadcast that still holds it by
+    /// default. One that an explicit label took in the meantime stays with it.
+    fn commit(&self) {
+        if self.from.is_none() {
+            return;
+        }
+        let mut labels = self.labels.lock().unwrap();
+        // The holder it was taken from was deleted and another explicit label took the slot.
+        if let Some(held) = labels
+            .get(&self.slot)
+            .filter(|held| held.explicit && held.holder != self.name)
+        {
+            crate::alog!(
+                "[keyname] {}: no key name: its label is used by broadcast {}",
+                self.name,
+                held.holder
+            );
+            return;
+        }
+        if let Some(publisher) = &self.publisher {
+            publisher.evict(&self.slot);
+        }
+        labels.retain(|_, held| held.holder != self.name);
+        let mine = KeyLabel {
+            holder: self.name.clone(),
+            explicit: self.explicit,
+            taker: None,
+        };
+        labels.insert(self.slot.clone(), mine);
+    }
+
+    /// The new identity was never made: release a label it reserved. A takeover took nothing,
+    /// and gives up its turn.
+    fn roll_back(self) {
+        if self.from.is_none() {
+            release_key_label(&self.labels, &self.name);
+            return;
+        }
+        let mut labels = self.labels.lock().unwrap();
+        let Some(held) = labels.get_mut(&self.slot) else {
+            return;
+        };
+        if held.taker.as_deref() == Some(self.name.as_str()) {
+            held.taker = None;
+        } else if held.holder == self.name {
+            // The holder it waited for was deleted meanwhile and left the label to it.
+            labels.remove(&self.slot);
+        }
+    }
+}
+
+/// Free `name`'s label. One an explicit admission is waiting to take over is that admission's
+/// from now on, so nobody else can take it while its identity is saved.
 fn release_key_label(labels: &KeyLabels, name: &str) {
-    labels
-        .lock()
-        .unwrap()
-        .retain(|_, label| label.holder != name);
+    let mut labels = labels.lock().unwrap();
+    for held in labels.values_mut().filter(|held| held.holder == name) {
+        if let Some(taker) = held.taker.take() {
+            *held = KeyLabel {
+                holder: taker,
+                explicit: true,
+                taker: None,
+            };
+        }
+    }
+    labels.retain(|_, label| label.holder != name);
 }
 
 /// A publisher's claim, released when its task ends, is cancelled or is aborted.
@@ -708,7 +792,7 @@ pub struct BroadcastRegistry {
     cache_type: CacheType,
     cache_dir: PathBuf,
     shutdown_deadline: StdMutex<Option<tokio::time::Instant>>,
-    source_policy: StdMutex<FetchPolicy>,
+    source_policy: watch::Sender<FetchPolicy>,
     /// Opt-in AceStream catalog registration of announced broadcasts.
     catalog_registration: AtomicBool,
     /// False in private peer mode: no broadcast registers, whatever its saved intent.
@@ -875,7 +959,7 @@ impl BroadcastRegistry {
             cache_type,
             cache_dir,
             shutdown_deadline: StdMutex::new(None),
-            source_policy: StdMutex::new(FetchPolicy::default()),
+            source_policy: watch::channel(FetchPolicy::default()).0,
             catalog_registration: AtomicBool::new(false),
             catalog_allowed: AtomicBool::new(true),
             catalog_ids: Arc::new(StdMutex::new(BTreeMap::new())),
@@ -1081,17 +1165,16 @@ impl BroadcastRegistry {
         let profiles = self.options();
         // The key label is taken at admission, so two broadcasts can never share a key name.
         // A new broadcast whose label is held is refused; a saved one resumes without one.
-        let reserved = match self.reserve_key_label(name, &profiles) {
+        let key_label = match self.reserve_key_label(name, &profiles) {
             Ok(reserved) => reserved,
             Err(holder) if require_persisted => {
                 crate::alog!(
                     "[keyname] {name}: no key name: its label is used by broadcast {holder}"
                 );
-                false
+                None
             }
             Err(_) => return Err(BroadcastError::KeyLabelInUse),
         };
-        let key_labels = reserved.then(|| (Arc::clone(&self.key_labels), name.to_owned()));
         let state = entry.state.clone();
         let name = name.to_owned();
         let mut options = profiles.get(&name).cloned().unwrap_or_default();
@@ -1130,6 +1213,12 @@ impl BroadcastRegistry {
             })
             .await
             .unwrap_or(Err(BroadcastError::StateInvalid));
+            if let Some(key_label) = key_label {
+                match &result {
+                    Ok(_) => key_label.commit(),
+                    Err(_) => key_label.roll_back(),
+                }
+            }
             let mut data = state.data.lock().unwrap();
             let outcome = match result {
                 Ok((bc, lease)) => {
@@ -1142,9 +1231,10 @@ impl BroadcastRegistry {
                     Self::check_entry(&state, &data)
                 }
                 Err(error) => {
-                    data.invalid = Some(error);
-                    if let Some((labels, name)) = &key_labels {
-                        release_key_label(labels, name);
+                    // A failed save wrote no identity and published nothing, so a later
+                    // admission retries from what is on disk. Rejected state stays fenced.
+                    if error != BroadcastError::PersistenceFailed {
+                        data.invalid = Some(error);
                     }
                     Err(error)
                 }
@@ -1248,13 +1338,7 @@ impl BroadcastRegistry {
             });
         }
         if let Some(old) = &data.producer {
-            if old.owner_alive.load(Ordering::SeqCst)
-                || !old.transport_retired()
-                || old.ingest_busy.load(Ordering::SeqCst)
-                || old.operation.try_lock().is_err()
-                || bc.cursor.publication.try_lock().is_err()
-                || bc.cursor.io.try_lock().is_err()
-            {
+            if old.busy(&bc) {
                 return Err(BroadcastError::ProducerConflict);
             }
         }
@@ -1309,12 +1393,13 @@ impl BroadcastRegistry {
     }
 
     /// The destination policy for source attachments and reconnects that start afterwards
-    /// (`broadcast.sources_allow_non_global`).
+    /// (`broadcast.sources_allow_non_global`). A stricter one also ends, at its next frame, a
+    /// connection to an address it no longer admits.
     pub(crate) fn set_source_policy(&self, policy: FetchPolicy) {
-        *self.source_policy.lock().unwrap() = policy;
+        self.source_policy.send_replace(policy);
     }
     pub(crate) fn source_policy(&self) -> FetchPolicy {
-        *self.source_policy.lock().unwrap()
+        *self.source_policy.borrow()
     }
 
     /// Enable or disable catalog registration (`broadcast.catalog_register`). Enabling it
@@ -1466,6 +1551,13 @@ impl BroadcastRegistry {
         *self.registrar.lock().unwrap() = Some(registrar);
     }
 
+    /// Hold the disk fence of broadcast `name`, which a detach waits for.
+    #[cfg(test)]
+    pub(crate) async fn hold_io_for_test(&self, name: &str) -> OwnedMutexGuard<()> {
+        let entry = self.by_name.lock().unwrap().get(name).cloned().unwrap();
+        entry.state.io.clone().lock_owned().await
+    }
+
     #[cfg(test)]
     pub(crate) fn set_source_test_hooks(&self, hooks: crate::broadcast_pull::SourceTestHooks) {
         *self.source_hooks.lock().unwrap() = hooks;
@@ -1496,6 +1588,43 @@ impl BroadcastRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Why [`Self::attach_source`] would refuse `config` now, once the source `replaces`
+    /// describes, if it is the attached one, is gone. Changes nothing. A new identity's key
+    /// label is checked against `claimed` too, the labels of the new identities the caller
+    /// attaches before this one, and added to it. What only the admission itself finds out (a
+    /// failed write, a publisher that connects meanwhile) is not checked.
+    pub(crate) fn check_source(
+        &self,
+        name: &str,
+        config: &ValidatedSourceConfig,
+        replaces: Option<&ValidatedSourceConfig>,
+        store_bytes: u64,
+        claimed: &mut BTreeMap<String, bool>,
+    ) -> Result<(), BroadcastError> {
+        self.source_preflight(name, true)?;
+        let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
+            return self.check_key_label(name, claimed);
+        };
+        let data = entry.state.data.lock().unwrap();
+        Self::check_entry(&entry.state, &data)?;
+        match &data.broadcast {
+            Some(bc) => {
+                check_store_capacity(bc.geometry, store_bytes, self.cache_type)?;
+                bc.cursor.check()?;
+            }
+            None => self.check_key_label(name, claimed)?,
+        }
+        match (&data.source, &data.producer, &data.broadcast) {
+            (Some(source), ..) if source.config == *config => Ok(()),
+            (Some(source), ..) if Some(&source.config) == replaces => Ok(()),
+            (Some(_), ..) => Err(BroadcastError::SourceConflict),
+            (None, Some(producer), Some(bc)) if producer.busy(bc) => {
+                Err(BroadcastError::ProducerConflict)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Admission itself is an entry-owned task before its first await. An HTTP future can
@@ -1633,7 +1762,7 @@ impl BroadcastRegistry {
         }
         session.check()?;
         let authority = session.authority.clone();
-        let policy = self.source_policy();
+        let policy = self.source_policy.subscribe();
         let worker_config = config.clone();
         let worker_status = status.clone();
         let (done, completion) = watch::channel(false);
@@ -1679,19 +1808,44 @@ impl BroadcastRegistry {
     }
 
     pub(crate) async fn detach_source(self: &Arc<Self>, name: &str) -> Result<(), BroadcastError> {
+        self.detach(name, None).await
+    }
+
+    /// Whether a detach of `name`'s source has not finished its cleanup yet.
+    pub(crate) fn source_detach_pending(&self, name: &str) -> bool {
+        let entry = self.by_name.lock().unwrap().get(name).cloned();
+        entry.is_some_and(|entry| entry.state.data.lock().unwrap().source_detach.is_some())
+    }
+
+    /// [`Self::detach_source`] if the attached source is the one `config` describes, else
+    /// nothing.
+    pub(crate) async fn detach_source_of(
+        &self,
+        name: &str,
+        config: &ValidatedSourceConfig,
+    ) -> Result<(), BroadcastError> {
+        self.detach(name, Some(config)).await
+    }
+
+    async fn detach(
+        &self,
+        name: &str,
+        only: Option<&ValidatedSourceConfig>,
+    ) -> Result<(), BroadcastError> {
         self.source_preflight(name, false)?;
         let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
             return Ok(());
         };
-        let stop = Self::queue_source_detach(&entry)?;
-        let Some((completion, deadline)) = stop else {
+        let stop = Self::queue_source_detach(&entry, only)?;
+        let Some((completion, deadline, worker)) = stop else {
             return Ok(());
         };
         match tokio::time::timeout_at(deadline, completed(completion)).await {
             Ok(result) => result,
             Err(_) => {
-                if let Some(source) = &entry.state.data.lock().unwrap().source {
-                    source.worker_abort.abort();
+                // Only the attachment this detach stopped: one attached after it is not ours.
+                if let Some(worker) = worker {
+                    worker.abort();
                 }
                 Err(BroadcastError::CleanupTimeout)
             }
@@ -1700,16 +1854,23 @@ impl BroadcastRegistry {
 
     fn queue_source_detach(
         entry: &BroadcastEntry,
-    ) -> Result<Option<(Completion, tokio::time::Instant)>, BroadcastError> {
+        only: Option<&ValidatedSourceConfig>,
+    ) -> Result<Option<(Completion, tokio::time::Instant, Option<AbortHandle>)>, BroadcastError>
+    {
         let mut data = entry.state.data.lock().unwrap();
+        if only.is_some_and(|only| data.source.as_ref().is_none_or(|s| s.config != *only)) {
+            return Ok(None);
+        }
         if entry.state.service_closed.load(Ordering::SeqCst) {
             return Err(BroadcastError::ServiceStopping);
         }
         if data.stopping || data.closed {
             return Err(BroadcastError::Stopping);
         }
-        if let Some(stop) = &data.source_detach {
-            return Ok(Some(stop.clone()));
+        // While a detach is pending no other source attaches, so this is the one it stops.
+        let selected = data.source.as_ref().map(|s| s.worker_abort.clone());
+        if let Some((completion, deadline)) = &data.source_detach {
+            return Ok(Some((completion.clone(), *deadline, selected)));
         }
         // No attachment and no admission occupying its gate: raw/RTMP is an immediate no-op.
         if data.source.is_none() && entry.source_gate.try_lock().is_ok() {
@@ -1776,7 +1937,7 @@ impl BroadcastRegistry {
         let mut initializers = entry.initializers.lock().unwrap();
         initializers.retain(|job| !job.is_finished());
         initializers.push(job);
-        Ok(Some((rx, deadline)))
+        Ok(Some((rx, deadline, selected)))
     }
 
     /// Startup reconstructs/reserves identities but starts no network work. Invalid names
@@ -2033,22 +2194,76 @@ impl BroadcastRegistry {
         &self,
         name: &str,
         profiles: &BTreeMap<String, BroadcastOptions>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<KeyReservation>, String> {
+        let Some((slot, explicit)) = self.wanted_key_label(name, profiles, true)? else {
+            return Ok(None);
+        };
+        let mut labels = self.key_labels.lock().unwrap();
+        let from = match labels.get_mut(&slot).filter(|held| held.holder != name) {
+            Some(held) if explicit && !held.explicit => {
+                // One takeover at a time: the first explicit admission has the label.
+                if let Some(taker) = held.taker.as_ref().filter(|taker| *taker != name) {
+                    return Err(taker.clone());
+                }
+                crate::alog!(
+                    "[keyname] {name}: takes its explicit key label over from broadcast {}",
+                    held.holder
+                );
+                held.taker = Some(name.to_owned());
+                Some(held.holder.clone())
+            }
+            Some(held) => return Err(held.holder.clone()),
+            None => None,
+        };
+        if from.is_none() {
+            let taker = labels
+                .get(&slot)
+                .filter(|held| held.holder == name)
+                .and_then(|held| held.taker.clone());
+            labels.retain(|_, held| held.holder != name);
+            let mine = KeyLabel {
+                holder: name.to_owned(),
+                explicit,
+                taker,
+            };
+            labels.insert(slot.clone(), mine);
+        }
+        Ok(Some(KeyReservation {
+            labels: Arc::clone(&self.key_labels),
+            publisher: self.key_publisher.lock().unwrap().clone(),
+            name: name.to_owned(),
+            slot,
+            explicit,
+            from,
+        }))
+    }
+
+    /// The label slot a new identity `name` would reserve under `profiles` and whether its
+    /// profile names it, `Ok(None)` without a usable key name, `Err(owner)` when another
+    /// profile names that label explicitly. Takes nothing.
+    fn wanted_key_label(
+        &self,
+        name: &str,
+        profiles: &BTreeMap<String, BroadcastOptions>,
+        log: bool,
+    ) -> Result<Option<(String, bool)>, String> {
         if self.key_publisher.lock().unwrap().is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let profile = profiles.get(name);
         let Some(label) = self.key_label(name, profile) else {
-            return Ok(false);
+            return Ok(None);
         };
         if label
             .as_deref()
             .is_some_and(|label| !ace_resolve::name::valid_label(label))
         {
-            crate::alog!(
-                "[keyname] {name}: no key name: the broadcast name is not a valid label; set key_label"
-            );
-            return Ok(false);
+            if log {
+                crate::alog!(
+                    "[keyname] {name}: no key name: the broadcast name is not a valid label; set key_label"
+                );
+            }
+            return Ok(None);
         }
         let slot = label.unwrap_or_default();
         let explicit = profile.is_some_and(|options| options.key_label.is_some());
@@ -2059,29 +2274,36 @@ impl BroadcastRegistry {
                 return Err(owner.clone());
             }
         }
-        let mut labels = self.key_labels.lock().unwrap();
-        match labels.get(&slot).filter(|held| held.holder != name) {
-            Some(held) if explicit && !held.explicit => {
-                crate::alog!(
-                    "[keyname] {name}: takes its explicit key label over from broadcast {}",
-                    held.holder
-                );
-                if let Some(publisher) = self.key_publisher.lock().unwrap().as_ref() {
-                    publisher.evict(&slot);
-                }
-            }
-            Some(held) => return Err(held.holder.clone()),
-            None => {}
+        Ok(Some((slot, explicit)))
+    }
+
+    /// Whether admitting a new identity `name` would find its label taken, by an identity
+    /// already admitted or by one of `claimed` (label → explicit) this caller admits first.
+    /// Takes nothing: the admission checks again.
+    fn check_key_label(
+        &self,
+        name: &str,
+        claimed: &mut BTreeMap<String, bool>,
+    ) -> Result<(), BroadcastError> {
+        let profiles = self.options();
+        let Some((slot, explicit)) = self
+            .wanted_key_label(name, &profiles, false)
+            .map_err(|_| BroadcastError::KeyLabelInUse)?
+        else {
+            return Ok(());
+        };
+        let labels = self.key_labels.lock().unwrap();
+        let held = labels
+            .get(&slot)
+            .filter(|held| held.holder != name)
+            .map(|held| held.explicit || held.taker.as_ref().is_some_and(|taker| taker != name))
+            .or(claimed.get(&slot).copied());
+        // An explicit label takes its slot over from one held by default.
+        if held.is_some_and(|other| !explicit || other) {
+            return Err(BroadcastError::KeyLabelInUse);
         }
-        labels.retain(|_, held| held.holder != name);
-        labels.insert(
-            slot,
-            KeyLabel {
-                holder: name.to_owned(),
-                explicit,
-            },
-        );
-        Ok(true)
+        claimed.insert(slot, explicit);
+        Ok(())
     }
 
     /// The `key:` name `name` has: only while it holds its label, which a broadcast takes when
