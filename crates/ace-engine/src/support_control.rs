@@ -1,5 +1,6 @@
 //! Desired support state, with no media or worker ownership.
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,9 @@ pub struct SupportIntent {
 pub struct SupportControl {
     pub(crate) key: (String, String),
     desired: watch::Sender<SupportIntent>,
+    /// Its declaration was removed or changed: it no longer counts as declared, although its
+    /// worker can still be cleaning up.
+    retired: AtomicBool,
 }
 impl fmt::Debug for SupportControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -20,12 +24,23 @@ impl fmt::Debug for SupportControl {
     }
 }
 impl SupportControl {
-    pub(crate) fn new(key: (String, String)) -> Self {
+    /// `epoch` is 1 for a new declaration; one that replaces another continues its epochs.
+    pub(crate) fn new(key: (String, String), epoch: u64) -> Self {
         let (desired, _) = watch::channel(SupportIntent {
-            epoch: 1,
+            epoch,
             running: true,
         });
-        Self { key, desired }
+        Self {
+            key,
+            desired,
+            retired: AtomicBool::new(false),
+        }
+    }
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
     pub fn intent(&self) -> SupportIntent {
         *self.desired.borrow()

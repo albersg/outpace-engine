@@ -139,6 +139,56 @@ Things to know:
   before changing a source's URL or timings. API attachments are forgotten on restart. Startup
   declarations come back on restart even if you detached them, so remove them from the
   environment to stop them for good.
+- **Reconnects follow the address policy in force.** Turning
+  `broadcast.sources_allow_non_global` off doesn't drop a source that is connected, but its next
+  reconnect to a private address is `blocked`.
+
+#### Changing declared sources
+
+(edge) `broadcast.sources` (`OUTPACE_BROADCAST_SOURCES`) is a [property](Properties) that applies
+with a [reload](Properties#reloading), without a restart. Change it with `PATCH /properties` or in
+the config file, then `POST /engine/reload` (or `reread_file`, or `SIGHUP`):
+
+```bash
+curl -X PATCH http://127.0.0.1:6878/properties -H 'Content-Type: application/json' \
+  -d '{"set": {"broadcast.sources": {"my-channel": {"url": "https://source.example.com/live.ts"}}}}'
+curl -X POST http://127.0.0.1:6878/engine/reload
+```
+
+The reload compares the new declarations with the ones in force, by name:
+
+- A **new name** is attached, like `PUT .../source`.
+- A **removed name** is detached, like `DELETE .../source`. Its identity stays; delete it with
+  `DELETE /broadcast/<name>` if you want it gone.
+- A name whose **URL or timings changed** is detached and attached again. Viewers see the stream
+  continue from the new source.
+- **Unchanged names are not touched**: their pull, viewers and announcements go on.
+
+Declarations and the API share the same sources:
+
+- A source you detached with `DELETE .../source` stays detached until its declaration changes or
+  the engine restarts. One you attached with `PUT .../source` with the declared settings is
+  adopted as the declared one.
+- A name that is published another way when the reload runs (a source attached over the API
+  with other settings, an RTMP, SRT or `PUT` publisher) makes the reload fail with
+  `source_conflict` or `producer_conflict`, and none of the changed declarations apply. Stop the
+  other publisher, or choose another name, and reload again.
+- Removing a declaration detaches the source only if it still has the declared settings: a
+  source you replaced over the API keeps running.
+
+The new values are checked first. When a check fails, the reload keeps every running source and
+reports `kept: "previous"`. When the checks pass but a source still fails to attach (another
+publisher took its name in between, or the broadcast is stopping), the others are applied, the
+reload reports `kept: "partial"`, and the log names the source that failed; the next reload
+tries again.
+
+Turning `broadcast.sources_allow_non_global` off in the same change as removing private
+sources works: the switch waits for the sources (it is listed with `blocked_by`) and applies
+right after the reload removes them.
+
+**Anyone who can reach the API can now start pull sources** that fetch any URL the address
+policy allows, and broadcast it under a name of their choice. Keep the API on a trusted network;
+see [Properties](Properties#changing-properties-over-http).
 
 ## SRT ingest
 

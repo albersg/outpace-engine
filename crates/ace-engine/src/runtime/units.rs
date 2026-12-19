@@ -1,8 +1,9 @@
-//! The listener units of the running engine (design sections 5.3 and 5.4): `relay`, `srt`,
+//! The units of the running engine (design sections 5.3 and 5.4): the listeners `relay`, `srt`,
 //! `rtmp`, `peer` and `http`, each owning its sockets and tasks, so `POST /engine/reload` can
-//! replace one while everything else keeps running.
+//! replace one while everything else keeps running, and the declarations `support` and
+//! `broadcast_sources`, whose reload starts and stops only what changed.
 //!
-//! Each reload first does everything that can fail (bind the new address, read the passphrase
+//! Each listener reload first does everything that can fail (bind the new address, read the passphrase
 //! file), touching nothing that runs; then it starts the new listener and stops the old one.
 //! The new address is always bound before the old one closes, so a failed bind never costs the
 //! engine a listener. When only other settings of a unit change, its address stays open: the
@@ -15,19 +16,24 @@ use super::{
     inbound_admission_from_config, propagate_mapped_announce_port, reachability_status_loop,
     AcceptingGuard, OwnedRtmpListener, RuntimeTasks,
 };
+use crate::broadcast::{cancelled, BroadcastError};
+use crate::broadcast_pull::{validate_source_map, ValidatedSourceConfig};
 use crate::config::Config;
 use crate::engine_summary::{InboundListener, NetworkCell};
 use crate::http::guards::GuardedApp;
 use crate::http::BroadcastState;
 use crate::props::store::reload::{UnitFailure, Units};
 use crate::props::Unit;
+use crate::provider::ProviderError;
 use crate::relay::{KeyLookup, Relay};
 use crate::resolvers::{Resolvers, SharedResolvers};
 use crate::srt::SrtService;
+use ace_swarm::http_fetch::FetchPolicy;
 use ace_swarm::listen::{InboundAdmission, SeedRegistry};
 use ace_swarm::portmap::PortMapHandle;
 use ace_swarm::reachability::ReachabilityMonitor;
 use futures::future::BoxFuture;
+use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -98,6 +104,7 @@ pub(super) struct Shared {
     pub network: NetworkCell,
     pub cast: Arc<crate::cast::CastService>,
     pub data_dir: PathBuf,
+    pub support: Arc<crate::support::SupportService>,
 }
 
 /// The running listeners. Locked for one start, reload or stop at a time.
@@ -123,6 +130,9 @@ struct Running {
     /// across a reload. `None` until inbound is first on.
     monitor: Option<Arc<ReachabilityMonitor>>,
     mapping: Mapping,
+    /// The `broadcast.sources` declarations in force, by name: attached at startup or by a
+    /// reload. Whether one is still attached is the registry's to know, the API can detach it.
+    sources: BTreeMap<String, ValidatedSourceConfig>,
     http: Option<HttpListener>,
     /// Replaced HTTP listeners that still serve connections they accepted.
     draining: Vec<HttpListener>,
@@ -181,6 +191,7 @@ impl ListenerUnits {
                 inbound: None,
                 monitor: None,
                 mapping: Mapping::default(),
+                sources: BTreeMap::new(),
                 http: None,
                 draining: Vec::new(),
                 app: None,
@@ -253,6 +264,20 @@ impl ListenerUnits {
         } else {
             OwnedRtmpListener::start(bind, broadcasts)
         });
+        Ok(())
+    }
+
+    /// Attach the declared broadcast sources at startup, in name order.
+    pub(super) async fn start_sources(
+        &self,
+        sources: BTreeMap<String, ValidatedSourceConfig>,
+    ) -> Result<(), BroadcastError> {
+        let mut running = self.running.lock().await;
+        for (name, config) in sources {
+            let broadcasts = &running.shared.broadcasts;
+            broadcasts.attach_source(&name, config.clone()).await?;
+            running.sources.insert(name, config);
+        }
         Ok(())
     }
 
@@ -356,7 +381,17 @@ impl Units for ListenerUnits {
                 Unit::Rtmp => running.reload_rtmp(&config).await,
                 Unit::Peer => running.reload_peer(&config).await,
                 Unit::Http => running.reload_http(&config).await,
-                Unit::Support | Unit::BroadcastSources => Err(UnitFailure::kept("unavailable")),
+                // The declaration units can wait for a source to stop. Shutdown waits for this
+                // lock and stops every source itself, so it ends that wait.
+                Unit::Support | Unit::BroadcastSources => {
+                    let registry = &running.shared.broadcasts.registry;
+                    let mut stopping = registry.service_cancellation();
+                    tokio::select! {
+                        biased;
+                        () = cancelled(&mut stopping) => Err(UnitFailure::kept("shutting_down")),
+                        result = running.reload_declarations(unit, &config) => result,
+                    }
+                }
             }
         })
     }
@@ -370,7 +405,115 @@ async fn bind(unit: &str, address: SocketAddr) -> Result<TcpListener, UnitFailur
     })
 }
 
+/// Log why declared source `name` failed, and return the code to report.
+fn source_failure(name: &str, error: BroadcastError) -> &'static str {
+    let code = match error {
+        BroadcastError::ServiceStopping => "shutting_down",
+        error => error.code(),
+    };
+    crate::alog!("[props] reload of broadcast_sources: {name}: {code}");
+    code
+}
+
 impl Running {
+    async fn reload_declarations(
+        &mut self,
+        unit: Unit,
+        config: &Config,
+    ) -> Result<(), UnitFailure> {
+        match unit {
+            Unit::Support => self.reload_support(config).await,
+            _ => self.reload_sources(config).await,
+        }
+    }
+
+    async fn reload_support(&self, config: &Config) -> Result<(), UnitFailure> {
+        let support = &self.shared.support;
+        support
+            .apply(&config.support_sources)
+            .await
+            .map_err(|error| match error {
+                // The service or the manager has closed.
+                ProviderError::NotFound => UnitFailure::kept("shutting_down"),
+                _ => UnitFailure::kept("invalid_config"),
+            })?;
+        crate::alog!("[support] {} declared source(s)", support.count());
+        Ok(())
+    }
+
+    /// Detach the sources whose declaration was removed, attach the new ones and replace the
+    /// changed ones. Names whose declaration did not change are not touched, whatever the API did
+    /// to them, and a source attached through the API is never replaced or detached.
+    ///
+    /// Everything is checked before the first source stops. What fails after that (a publisher
+    /// that took the name in between, a failed write) leaves only that name without its source:
+    /// the others are applied, and the next reload tries the name again.
+    async fn reload_sources(&mut self, config: &Config) -> Result<(), UnitFailure> {
+        let policy = FetchPolicy {
+            allow_non_global: config.allow_non_global_broadcast_source,
+        };
+        let declared = validate_source_map(&config.broadcast_sources, policy)
+            .map_err(|_| UnitFailure::kept("invalid_config"))?;
+        let broadcasts = self.shared.broadcasts.clone();
+        let added: Vec<_> = declared
+            .iter()
+            .filter(|(name, config)| self.sources.get(*name) != Some(config))
+            .collect();
+        for (name, config) in &added {
+            broadcasts
+                .registry
+                .check_source(
+                    name,
+                    config,
+                    self.sources.get(*name),
+                    broadcasts.store_bytes(),
+                )
+                .map_err(|error| UnitFailure::kept(source_failure(name, error)))?;
+        }
+        let mut failed = None;
+        let retired = self
+            .sources
+            .iter()
+            .filter(|(name, config)| declared.get(*name) != Some(config))
+            .map(|(name, config)| {
+                let (registry, name, config) = (&broadcasts.registry, name.clone(), config.clone());
+                async move {
+                    let detached = registry.detach_source_of(&name, &config).await;
+                    (name, detached)
+                }
+            });
+        for (name, detached) in futures::future::join_all(retired).await {
+            match detached {
+                Ok(()) => {
+                    self.sources.remove(&name);
+                }
+                Err(error) => failed = failed.or(Some(source_failure(&name, error))),
+            }
+        }
+        for (name, config) in added {
+            // Its old source has not finished stopping.
+            if self.sources.contains_key(name) {
+                continue;
+            }
+            match broadcasts.attach_source(name, config.clone()).await {
+                Ok(_) => {
+                    self.sources.insert(name.clone(), config.clone());
+                }
+                Err(error) => failed = failed.or(Some(source_failure(name, error))),
+            }
+        }
+        match failed {
+            Some(code) => Err(UnitFailure {
+                code,
+                kept: "partial",
+            }),
+            None => {
+                crate::alog!("[broadcast] {} declared source(s)", self.sources.len());
+                Ok(())
+            }
+        }
+    }
+
     async fn reload_relay(&mut self, config: &Config) -> Result<(), UnitFailure> {
         let Some(settings) = config.relay.clone() else {
             if let Some(old) = self.relay.take() {

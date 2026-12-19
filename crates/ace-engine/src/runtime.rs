@@ -1079,7 +1079,7 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
 }
 
 /// The checks [`build_runtime`] runs on a whole [`Config`] that read a property a reload
-/// applies, besides [`validate_live_fields`]. The property store runs them on the configuration
+/// applies, besides [`validate_live_fields`] and what the units check themselves. The property store runs them on the configuration
 /// a unit would reload to, so one the running `Config` could not start with is held. The SRT
 /// settings are left to their unit, which reads the passphrase file: another unit's reload must
 /// not depend on it.
@@ -1600,6 +1600,9 @@ async fn serve_http_inner(
 
     let summary = crate::engine_summary::EngineSummary::from_config(&config, networks.clone());
     let cast = Arc::new(crate::cast::CastService::new());
+    // Exists without declarations too, so that a reload can add the first one.
+    let support = crate::support::SupportService::new(state.manager.clone(), seed_registry.clone());
+    *support_owner = Some(support.clone());
     let listeners = units::ListenerUnits::new(
         units::Shared {
             broadcasts: broadcasts.clone(),
@@ -1611,6 +1614,7 @@ async fn serve_http_inner(
             network: summary.network(),
             cast: cast.clone(),
             data_dir: config.data_dir.clone(),
+            support: support.clone(),
         },
         &config,
     );
@@ -1682,10 +1686,8 @@ async fn serve_http_inner(
     let draining_manager = state.manager.clone();
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let startup = async {
-            // BTreeMap iteration is deterministic; API traffic cannot race these claims.
-            for (name, config) in source_configs {
-                broadcasts.attach_source(&name, config).await?;
-            }
+            // API traffic cannot race these claims.
+            listeners.start_sources(source_configs).await?;
             for name in broadcasts.registry.names().await {
                 broadcasts.ensure_announcing(&name).await?;
             }
@@ -1698,24 +1700,14 @@ async fn serve_http_inner(
         }
         // Bind all required listeners and finish fallible broadcast setup before
         // autonomous acquisition. No declarations means no supervisor/coordinator.
-        let support = if config.support_sources.is_empty() {
-            None
-        } else {
-            Some(
-                crate::support::SupportService::spawn(
-                    state.manager.clone(),
-                    &config.support_sources,
-                    seed_registry.clone(),
-                )
-                .await
-                .map_err(|_| std::io::Error::other("support startup failed"))?,
-            )
-        };
-        *support_owner = support.clone();
+        support
+            .apply(&config.support_sources)
+            .await
+            .map_err(|_| std::io::Error::other("support startup failed"))?;
         let draining_support = support.clone();
         let manager = state.manager.clone();
         let networks = state.networks.clone();
-        let mut app = crate::http::router_with_gates(state, support, Some(cast), true);
+        let mut app = crate::http::router_with_gates(state, Some(support), Some(cast), true);
         app = crate::engine_summary::mount_with_properties(
             app,
             summary,
@@ -1759,10 +1751,8 @@ async fn serve_http_inner(
                 listeners.begin_stop().await;
             }
             cancel_background.send_replace(true);
-            if let Some(service) = draining_support {
-                if !service.shutdown().await {
-                    crate::alog!("[support] shutdown cleanup failed");
-                }
+            if !draining_support.shutdown().await {
+                crate::alog!("[support] shutdown cleanup failed");
             }
             // Continuous stream responses end only when their source sender closes, so
             // stop the manager before HTTP drain waits on those bodies. Otherwise any

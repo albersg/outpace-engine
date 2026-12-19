@@ -590,10 +590,11 @@ impl Drop for WorkerExit {
     }
 }
 
+/// `policy` is read for each connection, so a reconnect follows the current one.
 pub async fn run_source(
     mut session: ProducerSession,
     config: ValidatedSourceConfig,
-    policy: FetchPolicy,
+    policy: watch::Receiver<FetchPolicy>,
     status: SourceStatusWriter,
 ) {
     let mut cancel = session.cancellation();
@@ -607,8 +608,9 @@ pub async fn run_source(
             return;
         }
         status.attempt();
+        let current = *policy.borrow();
         let (outcome, healthy) =
-            source_attempt(&mut session, &config, policy, &status, &mut cancel).await;
+            source_attempt(&mut session, &config, current, &status, &mut cancel).await;
         if *cancel.borrow() {
             return;
         }

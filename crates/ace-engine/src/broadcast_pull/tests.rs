@@ -830,3 +830,28 @@ async fn wait_status_with_state(
     }
     panic!("source status did not reach the expected transition")
 }
+
+/// A reconnect uses the destination policy in force when it starts, not the one the source
+/// was attached with.
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_follows_the_current_source_policy() {
+    let registry = BroadcastRegistry::new();
+    let (policies_tx, mut policies) = mpsc::unbounded_channel();
+    let open: TestSourceOpen = Arc::new(move |_, policy, _, _| {
+        let _ = policies_tx.send(policy);
+        Box::pin(async { Ok(Box::new(EndBody) as Box<dyn TestSourceBody>) })
+    });
+    registry.set_source_test_hooks(SourceTestHooks {
+        open: Some(open),
+        jitter: Some(Arc::new(|low, _| low)),
+        ..SourceTestHooks::default()
+    });
+    let state = test_broadcast_state(registry.clone(), POLICY);
+    let config = source("https://source.example/live.ts");
+    attach_test_source(&state, "follows", config, POLICY).await;
+    assert_eq!(policies.recv().await, Some(POLICY));
+    registry.set_source_policy(FetchPolicy::default());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(policies.recv().await, Some(FetchPolicy::default()));
+    state.detach_source("follows").await.unwrap();
+}

@@ -319,6 +319,12 @@ the same paths as `PUT` / `DELETE /broadcast/<name>/source`. The live broadcast 
 have setters on `BroadcastRegistry` (`set_source_policy`, `set_catalog_registration`) or are read
 at admission (`configure_key_names`, profile lookup).
 
+*As built (step 10):* the source policy is a `watch` value that each pull worker reads per
+connection attempt, so `broadcast.sources_allow_non_global` reaches reconnects of running sources
+as documented; before, a worker kept the policy it was attached with. A name the API detached
+stays detached, an API source with the declared settings is adopted, and removing a declaration
+detaches only a source that still has the declared settings.
+
 #### support, cast, proxy, private, diagnostics
 
 | Property | Env | Type (unit) | Default | Validation | Apply | Flags |
@@ -335,6 +341,10 @@ at admission (`configure_key_names`, profile lookup).
 - `support.sources` is `reload` with its own unit: the support service starts its declarations
   at serve time; the unit diffs declarations by name and starts or stops only changed ones, as
   `POST /support/<name>/start|stop` already can.
+  *As built (step 10):* the support service always exists, empty when nothing is declared, so
+  the routes answer `[]` and a reload can add the first declaration. The unit runs after `peer`
+  when `peer.inbound.enabled` is pending with it (the support change is held with `blocked_by`
+  and the store's loop comes back to it).
 - `proxy.*` is `restart`: `ace_swarm::proxy::install` writes a `OnceLock` "before any provider,
   listener or announcer opens a socket" (`build_runtime`). With `mode = on` the docs promise that
   no peer, tracker or catalog connection bypasses the proxy. Sockets opened before a mid-process
@@ -950,6 +960,29 @@ no equivalent; the service uses the API.
 - **The relay takes the current resolvers** when its unit reloads; `discovery.resolvers` alone does
   not rebuild it. A `discovery.resolvers` value held for its token source stays held.
 
+*As built (step 10):*
+
+- **Declaration units are not two-phase across all names.** `support` registers every new
+  declaration with the manager at once (all or nothing, within the cap of 8 that does not count
+  the declarations being replaced) before stopping any, so a refused one changes nothing. The
+  stopped workers get up to `CLEANUP_GRACE` (5 s) to release their session slots before the new
+  ones start; that wait holds no lock that commands or shutdown need.
+- **`broadcast_sources` checks, then applies.** The map is validated with the policy in force,
+  then every added or changed name is checked against the registry without changing it
+  (`producer_conflict`, `source_conflict`); any failure there reports `"kept": "previous"`.
+  Removed and changed names are then detached concurrently and the new ones attached. A failure
+  at that stage (a publisher took the name in between, the broadcast is stopping) leaves the
+  other names applied and reports `"kept": "partial"`, the third `kept` value.
+- **A unit that failed with `kept` `none` or `partial` is retried** by every later reload, even
+  when nothing is pending, until it succeeds.
+- **Shutdown ends a declaration reload** with `shutting_down`: the unit waits inside a `select!`
+  on the service's cancellation, and starts nothing afterwards.
+- **Secrets and running state.** Both properties are pending after any write, never `unchanged`.
+  A reload with the running value leaves the source untouched, which `GET /support` (`epoch`,
+  `attempts`) and `GET /broadcast/<name>/source` (`attempts`) can show; confirming a guess that
+  way needs the whole URL or selector, as `PUT /broadcast/<name>/source` answering `409` already
+  does. Logs name the unit, the broadcast name and the code, never a value.
+
 **Logging.** Every commit, save and reload is logged with `[props]`: paths, sources, apply class,
 unit outcomes; values only for non-secret properties.
 
@@ -982,6 +1015,7 @@ Measurements required in the PRs, release builds on the same machine, before and
 | Session policy (step 5) | `receive_buffer_measurement` (`ace-peer`), `live_chunk_inspection_measurement` (`ace-wire`), `shared_serving_measurement` (`ace-swarm`) to show no change; `tools/abcompare` startup. |
 | Inbound atomics (step 6) | `shared_serving_measurement`. |
 | Router swap (step 9) | Request latency for `/streams/<network>/<id>/seg/<n>.ts` under a local load loop. |
+| Declaration units (step 10) | Idle RSS, startup to `listening` and release binary size; no hot path changes. |
 
 ## 7. Migration and compatibility
 
@@ -1095,7 +1129,8 @@ the same PR, and states its performance impact.
 9. **Reload framework and listener units.** Unit split of `EngineRuntime`, two-phase
    `prepare`/`commit`, `POST /engine/reload` with `reread_file`, units `http`, `rtmp`, `srt`,
    `peer`, `relay`; router-by-watch; `<data_dir>/http-addr` for the healthcheck; `SIGHUP`. Measure the router swap.
-10. **Declaration units.** `support` and `broadcast_sources` diff-based reload.
+10. **Declaration units.** `support` and `broadcast_sources` diff-based reload. As built, the
+    pull-source policy also became a `watch` value read per reconnect (see 1.4).
 11. *(Dropped by D4: no runtime unit and no degraded mode.)*
 12. **Generated reference.** `outpace config schema --format markdown` output committed to
     `docs/configuration.md`, `check_reference.py` drift and path checks, `Configuration.md`

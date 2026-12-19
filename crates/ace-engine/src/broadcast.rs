@@ -468,6 +468,15 @@ pub(crate) struct ProducerAuthority {
 }
 
 impl ProducerAuthority {
+    /// Whether it still publishes `bc`, or has work of it left.
+    fn busy(&self, bc: &Broadcast) -> bool {
+        self.owner_alive.load(Ordering::SeqCst)
+            || !self.transport_retired()
+            || self.ingest_busy.load(Ordering::SeqCst)
+            || self.operation.try_lock().is_err()
+            || bc.cursor.publication.try_lock().is_err()
+            || bc.cursor.io.try_lock().is_err()
+    }
     fn transport_retired(&self) -> bool {
         self.transport_retirement
             .as_ref()
@@ -708,7 +717,7 @@ pub struct BroadcastRegistry {
     cache_type: CacheType,
     cache_dir: PathBuf,
     shutdown_deadline: StdMutex<Option<tokio::time::Instant>>,
-    source_policy: StdMutex<FetchPolicy>,
+    source_policy: watch::Sender<FetchPolicy>,
     /// Opt-in AceStream catalog registration of announced broadcasts.
     catalog_registration: AtomicBool,
     /// False in private peer mode: no broadcast registers, whatever its saved intent.
@@ -875,7 +884,7 @@ impl BroadcastRegistry {
             cache_type,
             cache_dir,
             shutdown_deadline: StdMutex::new(None),
-            source_policy: StdMutex::new(FetchPolicy::default()),
+            source_policy: watch::channel(FetchPolicy::default()).0,
             catalog_registration: AtomicBool::new(false),
             catalog_allowed: AtomicBool::new(true),
             catalog_ids: Arc::new(StdMutex::new(BTreeMap::new())),
@@ -1248,13 +1257,7 @@ impl BroadcastRegistry {
             });
         }
         if let Some(old) = &data.producer {
-            if old.owner_alive.load(Ordering::SeqCst)
-                || !old.transport_retired()
-                || old.ingest_busy.load(Ordering::SeqCst)
-                || old.operation.try_lock().is_err()
-                || bc.cursor.publication.try_lock().is_err()
-                || bc.cursor.io.try_lock().is_err()
-            {
+            if old.busy(&bc) {
                 return Err(BroadcastError::ProducerConflict);
             }
         }
@@ -1311,10 +1314,10 @@ impl BroadcastRegistry {
     /// The destination policy for source attachments and reconnects that start afterwards
     /// (`broadcast.sources_allow_non_global`).
     pub(crate) fn set_source_policy(&self, policy: FetchPolicy) {
-        *self.source_policy.lock().unwrap() = policy;
+        self.source_policy.send_replace(policy);
     }
     pub(crate) fn source_policy(&self) -> FetchPolicy {
-        *self.source_policy.lock().unwrap()
+        *self.source_policy.borrow()
     }
 
     /// Enable or disable catalog registration (`broadcast.catalog_register`). Enabling it
@@ -1498,6 +1501,37 @@ impl BroadcastRegistry {
         Ok(())
     }
 
+    /// Why [`Self::attach_source`] would refuse `config` now, once the source `replaces`
+    /// describes, if it is the attached one, is gone. Changes nothing. What only the admission
+    /// itself finds out (a failed write, a publisher that connects meanwhile) is not checked.
+    pub(crate) fn check_source(
+        &self,
+        name: &str,
+        config: &ValidatedSourceConfig,
+        replaces: Option<&ValidatedSourceConfig>,
+        store_bytes: u64,
+    ) -> Result<(), BroadcastError> {
+        self.source_preflight(name, true)?;
+        let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
+            return Ok(());
+        };
+        let data = entry.state.data.lock().unwrap();
+        Self::check_entry(&entry.state, &data)?;
+        if let Some(bc) = &data.broadcast {
+            check_store_capacity(bc.geometry, store_bytes, self.cache_type)?;
+            bc.cursor.check()?;
+        }
+        match (&data.source, &data.producer, &data.broadcast) {
+            (Some(source), ..) if source.config == *config => Ok(()),
+            (Some(source), ..) if Some(&source.config) == replaces => Ok(()),
+            (Some(_), ..) => Err(BroadcastError::SourceConflict),
+            (None, Some(producer), Some(bc)) if producer.busy(bc) => {
+                Err(BroadcastError::ProducerConflict)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Admission itself is an entry-owned task before its first await. An HTTP future can
     /// disappear at any point without dropping an admitted claim between acquire and spawn.
     #[allow(clippy::too_many_arguments)]
@@ -1633,7 +1667,7 @@ impl BroadcastRegistry {
         }
         session.check()?;
         let authority = session.authority.clone();
-        let policy = self.source_policy();
+        let policy = self.source_policy.subscribe();
         let worker_config = config.clone();
         let worker_status = status.clone();
         let (done, completion) = watch::channel(false);
@@ -1679,11 +1713,29 @@ impl BroadcastRegistry {
     }
 
     pub(crate) async fn detach_source(self: &Arc<Self>, name: &str) -> Result<(), BroadcastError> {
+        self.detach(name, None).await
+    }
+
+    /// [`Self::detach_source`] if the attached source is the one `config` describes, else
+    /// nothing.
+    pub(crate) async fn detach_source_of(
+        &self,
+        name: &str,
+        config: &ValidatedSourceConfig,
+    ) -> Result<(), BroadcastError> {
+        self.detach(name, Some(config)).await
+    }
+
+    async fn detach(
+        &self,
+        name: &str,
+        only: Option<&ValidatedSourceConfig>,
+    ) -> Result<(), BroadcastError> {
         self.source_preflight(name, false)?;
         let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
             return Ok(());
         };
-        let stop = Self::queue_source_detach(&entry)?;
+        let stop = Self::queue_source_detach(&entry, only)?;
         let Some((completion, deadline)) = stop else {
             return Ok(());
         };
@@ -1700,8 +1752,12 @@ impl BroadcastRegistry {
 
     fn queue_source_detach(
         entry: &BroadcastEntry,
+        only: Option<&ValidatedSourceConfig>,
     ) -> Result<Option<(Completion, tokio::time::Instant)>, BroadcastError> {
         let mut data = entry.state.data.lock().unwrap();
+        if only.is_some_and(|only| data.source.as_ref().is_none_or(|s| s.config != *only)) {
+            return Ok(None);
+        }
         if entry.state.service_closed.load(Ordering::SeqCst) {
             return Err(BroadcastError::ServiceStopping);
         }

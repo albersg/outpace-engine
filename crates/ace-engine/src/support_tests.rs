@@ -774,3 +774,56 @@ async fn stale_permanent_error_does_not_disable_newer_service_start() {
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 }
+
+fn eight(prefix: &str) -> SupportSources {
+    let map: serde_json::Map<_, _> = (0..8)
+        .map(|n| (format!("s{n}"), format!("local:{prefix}{n}").into()))
+        .collect();
+    SupportSources::parse(Some(&serde_json::Value::Object(map).to_string())).unwrap()
+}
+
+fn epochs(service: &SupportService) -> Vec<(String, u64)> {
+    service
+        .status()
+        .into_iter()
+        .map(|status| (status.name, status.epoch))
+        .collect()
+}
+
+/// A full set of declarations can be replaced by another full set, and a refused one changes
+/// none of them.
+#[tokio::test]
+async fn a_full_set_is_replaced_whole_and_a_refused_set_changes_nothing() {
+    let provider = Arc::new(RejectingProvider(0.into()));
+    let mut registry = ProviderRegistry::new();
+    registry.register(provider.clone());
+    let manager = StreamManager::with_session_limit(registry, 8);
+    let service = SupportService::new(manager.clone(), Default::default());
+    service.apply(&eight("a")).await.unwrap();
+    assert_eq!(
+        epochs(&service),
+        (0..8).map(|n| (format!("s{n}"), 1)).collect::<Vec<_>>()
+    );
+    service.apply(&eight("b")).await.unwrap();
+    let changed = epochs(&service);
+    assert_eq!(
+        changed,
+        (0..8).map(|n| (format!("s{n}"), 2)).collect::<Vec<_>>()
+    );
+
+    let refused = SupportSources::parse(Some(r#"{"s0":"local:c0","s1":"local:reject"}"#)).unwrap();
+    assert!(service.apply(&refused).await.is_err());
+    assert_eq!(epochs(&service), changed);
+    // A ninth declaration never gets this far: the property refuses it.
+    let nine: serde_json::Map<_, _> = (0..9)
+        .map(|n| (format!("s{n}"), format!("local:b{n}").into()))
+        .collect();
+    assert!(SupportSources::parse(Some(&serde_json::Value::Object(nine).to_string())).is_err());
+    // Stopping to none leaves room for eight others.
+    service.apply(&SupportSources::default()).await.unwrap();
+    assert!(service.status().is_empty());
+    service.apply(&eight("d")).await.unwrap();
+    assert_eq!(service.count(), 8);
+    assert!(service.shutdown().await);
+    assert!(manager.shutdown().await);
+}

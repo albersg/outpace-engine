@@ -271,13 +271,36 @@ impl StreamManager {
         network: &str,
         id: &str,
     ) -> Result<Arc<crate::support_control::SupportControl>, ProviderError> {
-        let id = &*self.canonical_id(network, id);
-        if id.is_empty() || id.len() > 8192 {
-            return Err(ProviderError::Backend(
-                "invalid support registration".into(),
-            ));
+        let mut controls = self.register_supports(network, &[(id, 1)], &[]).await?;
+        Ok(controls.remove(0))
+    }
+
+    /// The stream a declaration of `id` supports.
+    pub(crate) fn support_key(&self, network: &str, id: &str) -> StreamKey {
+        (network.into(), self.canonical_id(network, id).into_owned())
+    }
+
+    /// Register every `(id, first epoch)` of `declared` in place of `replaced`, or change
+    /// nothing. The replaced controls keep working until their workers have cleaned up.
+    pub(crate) async fn register_supports(
+        &self,
+        network: &str,
+        declared: &[(&str, u64)],
+        replaced: &[Arc<crate::support_control::SupportControl>],
+    ) -> Result<Vec<Arc<crate::support_control::SupportControl>>, ProviderError> {
+        let mut registered = Vec::with_capacity(declared.len());
+        for &(id, epoch) in declared {
+            let key = self.support_key(network, id);
+            if key.1.is_empty() || key.1.len() > 8192 {
+                return Err(ProviderError::Backend(
+                    "invalid support registration".into(),
+                ));
+            }
+            self.check_openable(network, &key.1)?;
+            registered.push(Arc::new(crate::support_control::SupportControl::new(
+                key, epoch,
+            )));
         }
-        self.check_openable(network, id)?;
         let _finalizing = self.hls_finalization.lock().await;
         if self
             .shutting_down
@@ -287,15 +310,17 @@ impl StreamManager {
         }
         let mut controls = self.support_controls.lock().unwrap();
         controls.retain(|control| control.strong_count() > 0);
-        if controls.len() >= 8 {
+        let declared = controls.iter().filter_map(Weak::upgrade).filter(|control| {
+            !control.is_retired() && !replaced.iter().any(|other| Arc::ptr_eq(other, control))
+        });
+        if declared.count() + registered.len() > 8 {
             return Err(ProviderError::CapacityExhausted);
         }
-        let control = Arc::new(crate::support_control::SupportControl::new((
-            network.into(),
-            id.into(),
-        )));
-        controls.push(Arc::downgrade(&control));
-        Ok(control)
+        for control in replaced {
+            control.retire();
+        }
+        controls.extend(registered.iter().map(Arc::downgrade));
+        Ok(registered)
     }
 
     /// Explicit declaration control; ordinary viewer starts never call this.

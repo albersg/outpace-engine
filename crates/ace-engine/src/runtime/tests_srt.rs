@@ -115,10 +115,15 @@ async fn srt_immediate_shutdown_joins_listener_without_rereading_the_secret() {
         "SRT startup shutdown must join even after the original key file disappears"
     );
     assert_eq!(manager.admission_status().0, 0);
-    assert!(
-        std::net::UdpSocket::bind(address).is_ok(),
-        "shutdown releases the native address"
-    );
+    // Another test can bind the released port for a moment, so retry for a while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::net::UdpSocket::bind(address).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "shutdown releases the native address"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
