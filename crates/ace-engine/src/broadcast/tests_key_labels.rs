@@ -391,10 +391,9 @@ async fn a_second_takeover_of_a_label_is_refused() {
     tokio::task::spawn_blocking(move || entered.recv().unwrap())
         .await
         .unwrap();
-    registry.set_options(profiles(&[
-        ("held", keyed()),
-        ("synthetic-c", labelled("held")),
-    ]));
+    // Deleting the holder it waits for leaves the label to the first, not free.
+    registry.delete("held").await.unwrap();
+    registry.set_options(profiles(&[("synthetic-c", labelled("held"))]));
     assert!(matches!(
         registry.mint("synthetic-c", &[], &seeds, STORE).await,
         Err(BroadcastError::KeyLabelInUse)

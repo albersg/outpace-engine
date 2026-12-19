@@ -384,7 +384,8 @@ impl StreamManager {
             let Some(control) = registered.upgrade() else {
                 return false;
             };
-            if key.is_none_or(|key| *key == control.key) {
+            // A replaced declaration's intent stays frozen at the epoch its successor continued.
+            if key.is_none_or(|key| *key == control.key) && !control.is_retired() {
                 control.set_running(false);
             }
             true

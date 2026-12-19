@@ -738,19 +738,32 @@ impl KeyReservation {
             return;
         }
         let mut labels = self.labels.lock().unwrap();
-        if let Some(held) = labels.get_mut(&self.slot) {
-            if held.taker.as_deref() == Some(self.name.as_str()) {
-                held.taker = None;
-            }
+        let Some(held) = labels.get_mut(&self.slot) else {
+            return;
+        };
+        if held.taker.as_deref() == Some(self.name.as_str()) {
+            held.taker = None;
+        } else if held.holder == self.name {
+            // The holder it waited for was deleted meanwhile and left the label to it.
+            labels.remove(&self.slot);
         }
     }
 }
 
+/// Free `name`'s label. One an explicit admission is waiting to take over is that admission's
+/// from now on, so nobody else can take it while its identity is saved.
 fn release_key_label(labels: &KeyLabels, name: &str) {
-    labels
-        .lock()
-        .unwrap()
-        .retain(|_, label| label.holder != name);
+    let mut labels = labels.lock().unwrap();
+    for held in labels.values_mut().filter(|held| held.holder == name) {
+        if let Some(taker) = held.taker.take() {
+            *held = KeyLabel {
+                holder: taker,
+                explicit: true,
+                taker: None,
+            };
+        }
+    }
+    labels.retain(|_, label| label.holder != name);
 }
 
 /// A publisher's claim, released when its task ends, is cancelled or is aborted.

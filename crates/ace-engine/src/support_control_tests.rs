@@ -221,6 +221,19 @@ async fn a_replacement_continues_the_epoch_it_replaces() {
     assert!(manager.set_support_running(&old, true).await.is_err());
     assert!(manager.restart_support(&old, stopped.epoch).await.is_err());
     assert_eq!(old.intent(), stopped);
+    // Nor can a force stop of a running one's stream.
+    let running = manager.register_support("test", "running").await.unwrap();
+    let before = running.intent();
+    manager
+        .register_supports(
+            "test",
+            &[("next", Some(&running))],
+            std::slice::from_ref(&running),
+        )
+        .await
+        .unwrap();
+    manager.stop_checked("test", "running").await.unwrap();
+    assert_eq!(running.intent(), before);
     let fresh = manager
         .register_supports("test", &[("other", None)], &[])
         .await
