@@ -1151,7 +1151,11 @@ impl BroadcastRegistry {
                     Self::check_entry(&state, &data)
                 }
                 Err(error) => {
-                    data.invalid = Some(error);
+                    // A failed save wrote no identity and published nothing, so a later
+                    // admission retries from what is on disk. Rejected state stays fenced.
+                    if error != BroadcastError::PersistenceFailed {
+                        data.invalid = Some(error);
+                    }
                     if let Some((labels, name)) = &key_labels {
                         release_key_label(labels, name);
                     }
@@ -1469,6 +1473,13 @@ impl BroadcastRegistry {
         *self.registrar.lock().unwrap() = Some(registrar);
     }
 
+    /// Hold the disk fence of broadcast `name`, which a detach waits for.
+    #[cfg(test)]
+    pub(crate) async fn hold_io_for_test(&self, name: &str) -> OwnedMutexGuard<()> {
+        let entry = self.by_name.lock().unwrap().get(name).cloned().unwrap();
+        entry.state.io.clone().lock_owned().await
+    }
+
     #[cfg(test)]
     pub(crate) fn set_source_test_hooks(&self, hooks: crate::broadcast_pull::SourceTestHooks) {
         *self.source_hooks.lock().unwrap() = hooks;
@@ -1742,14 +1753,15 @@ impl BroadcastRegistry {
             return Ok(());
         };
         let stop = Self::queue_source_detach(&entry, only)?;
-        let Some((completion, deadline)) = stop else {
+        let Some((completion, deadline, worker)) = stop else {
             return Ok(());
         };
         match tokio::time::timeout_at(deadline, completed(completion)).await {
             Ok(result) => result,
             Err(_) => {
-                if let Some(source) = &entry.state.data.lock().unwrap().source {
-                    source.worker_abort.abort();
+                // Only the attachment this detach stopped: one attached after it is not ours.
+                if let Some(worker) = worker {
+                    worker.abort();
                 }
                 Err(BroadcastError::CleanupTimeout)
             }
@@ -1759,7 +1771,8 @@ impl BroadcastRegistry {
     fn queue_source_detach(
         entry: &BroadcastEntry,
         only: Option<&ValidatedSourceConfig>,
-    ) -> Result<Option<(Completion, tokio::time::Instant)>, BroadcastError> {
+    ) -> Result<Option<(Completion, tokio::time::Instant, Option<AbortHandle>)>, BroadcastError>
+    {
         let mut data = entry.state.data.lock().unwrap();
         if only.is_some_and(|only| data.source.as_ref().is_none_or(|s| s.config != *only)) {
             return Ok(None);
@@ -1770,8 +1783,10 @@ impl BroadcastRegistry {
         if data.stopping || data.closed {
             return Err(BroadcastError::Stopping);
         }
-        if let Some(stop) = &data.source_detach {
-            return Ok(Some(stop.clone()));
+        // While a detach is pending no other source attaches, so this is the one it stops.
+        let selected = data.source.as_ref().map(|s| s.worker_abort.clone());
+        if let Some((completion, deadline)) = &data.source_detach {
+            return Ok(Some((completion.clone(), *deadline, selected)));
         }
         // No attachment and no admission occupying its gate: raw/RTMP is an immediate no-op.
         if data.source.is_none() && entry.source_gate.try_lock().is_ok() {
@@ -1838,7 +1853,7 @@ impl BroadcastRegistry {
         let mut initializers = entry.initializers.lock().unwrap();
         initializers.retain(|job| !job.is_finished());
         initializers.push(job);
-        Ok(Some((rx, deadline)))
+        Ok(Some((rx, deadline, selected)))
     }
 
     /// Startup reconstructs/reserves identities but starts no network work. Invalid names

@@ -133,6 +133,11 @@ struct Running {
     /// The `broadcast.sources` declarations in force, by name: attached at startup or by a
     /// reload. Whether one is still attached is the registry's to know, the API can detach it.
     sources: BTreeMap<String, ValidatedSourceConfig>,
+    /// Declared sources a reload failed to stop: the registry may still be stopping them, so
+    /// each reload waits for them again before it starts anything under their names.
+    retiring: BTreeMap<String, ValidatedSourceConfig>,
+    /// A sources reload has begun detaching or attaching and has not finished.
+    changing_sources: bool,
     http: Option<HttpListener>,
     /// Replaced HTTP listeners that still serve connections they accepted.
     draining: Vec<HttpListener>,
@@ -192,6 +197,8 @@ impl ListenerUnits {
                 monitor: None,
                 mapping: Mapping::default(),
                 sources: BTreeMap::new(),
+                retiring: BTreeMap::new(),
+                changing_sources: false,
                 http: None,
                 draining: Vec::new(),
                 app: None,
@@ -392,15 +399,16 @@ impl Units for ListenerUnits {
                         () = cancelled(&mut stopping) => Err(UnitFailure::kept("shutting_down")),
                         result = running.reload_declarations(unit, &config) => result,
                     };
-                    // Shutdown came between stopping the replaced support sources and starting
-                    // their replacements.
+                    // Shutdown came after some declarations had already been stopped or started.
+                    let changed = match unit {
+                        Unit::Support => support.replacing(),
+                        _ => std::mem::take(&mut running.changing_sources),
+                    };
                     match result {
-                        Err(failure) if unit == Unit::Support && support.replacing() => {
-                            Err(UnitFailure {
-                                code: failure.code,
-                                kept: "partial",
-                            })
-                        }
+                        Err(failure) if changed => Err(UnitFailure {
+                            code: failure.code,
+                            kept: "partial",
+                        }),
                         result => result,
                     }
                 }
@@ -478,35 +486,41 @@ impl Running {
                 .check_source(
                     name,
                     config,
-                    self.sources.get(*name),
+                    self.sources.get(*name).or(self.retiring.get(*name)),
                     broadcasts.store_bytes(),
                     &mut labels,
                 )
                 .map_err(|error| UnitFailure::kept(source_failure(name, error)))?;
         }
         let mut failed = None;
+        self.changing_sources = true;
         let retired = self
             .sources
             .iter()
             .filter(|(name, config)| declared.get(*name) != Some(config))
+            .chain(&self.retiring)
             .map(|(name, config)| {
                 let (registry, name, config) = (&broadcasts.registry, name.clone(), config.clone());
                 async move {
                     let detached = registry.detach_source_of(&name, &config).await;
-                    (name, detached)
+                    (name, config, detached)
                 }
             });
-        for (name, detached) in futures::future::join_all(retired).await {
+        for (name, config, detached) in futures::future::join_all(retired).await {
+            self.sources.remove(&name);
             match detached {
                 Ok(()) => {
-                    self.sources.remove(&name);
+                    self.retiring.remove(&name);
                 }
-                Err(error) => failed = failed.or(Some(source_failure(&name, error))),
+                Err(error) => {
+                    failed = failed.or(Some(source_failure(&name, error)));
+                    self.retiring.insert(name, config);
+                }
             }
         }
         for (name, config) in added {
             // Its old source has not finished stopping.
-            if self.sources.contains_key(name) {
+            if self.retiring.contains_key(name) {
                 continue;
             }
             match broadcasts.attach_source(name, config.clone()).await {
@@ -516,6 +530,7 @@ impl Running {
                 Err(error) => failed = failed.or(Some(source_failure(name, error))),
             }
         }
+        self.changing_sources = false;
         match failed {
             Some(code) => Err(UnitFailure {
                 code,

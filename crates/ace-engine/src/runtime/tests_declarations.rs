@@ -571,3 +571,96 @@ async fn one_source_that_fails_to_start_leaves_the_others_applied() {
     )
     .await;
 }
+
+/// Shutdown that cuts a sources reload short after it stopped one source reports `partial`.
+#[tokio::test]
+async fn a_sources_reload_cut_short_after_a_change_is_partial() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let pulls = Arc::new(Pulls::default());
+            let engine = Engine::start(
+                |config, _| {
+                    config.broadcast_sources.insert("old".into(), pulled("old"));
+                },
+                |runtime| {
+                    let registry = &runtime.broadcasts.registry;
+                    registry.set_source_test_hooks(pulls.hooks());
+                },
+            )
+            .await;
+            until(|| pulls.is_open("old")).await;
+            let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let (gate_entered, gate_release) = (entered.clone(), release.clone());
+            engine
+                .broadcasts
+                .registry
+                .set_source_test_hooks(SourceTestHooks {
+                    before_source_gate: Some(Arc::new(move || {
+                        let (entered, release) = (gate_entered.clone(), gate_release.clone());
+                        Box::pin(async move {
+                            entered.notify_one();
+                            release.notified().await;
+                        })
+                    })),
+                    ..pulls.hooks()
+                });
+            engine.set(sources(&[("new", "new")])).await;
+            let http = engine.http;
+            let reload = tokio::task::spawn_local(async move {
+                let mut client = TcpStream::connect(http).await.unwrap();
+                send(&mut client, http, "POST", "/engine/reload", None, "close").await;
+                read_response(&mut client).await
+            });
+            // `old` is stopped and `new` is being attached when the engine stops.
+            timeout(LIMIT, entered.notified()).await.unwrap();
+            assert!(!pulls.is_open("old"));
+            let Engine { serving, stop, .. } = engine;
+            stop.send(()).unwrap();
+            let (status, body) = timeout(LIMIT, reload).await.unwrap().unwrap();
+            assert_eq!(status, 500, "{body}");
+            let failed = json!([{"unit": SOURCES, "code": "shutting_down", "kept": "partial"}]);
+            assert_eq!(body["failed"], failed);
+            release.notify_one();
+            timeout(LIMIT, serving).await.unwrap().unwrap().unwrap();
+            assert_eq!(pulls.opened("new"), 0);
+        })
+        .await;
+}
+
+/// A declared source that did not finish stopping is waited for again: putting its declaration
+/// back starts it once it has stopped, rather than taking the old declaration as still running.
+#[tokio::test]
+async fn a_source_that_did_not_stop_in_time_is_started_again() {
+    let pulls = Arc::new(Pulls::default());
+    with_runtime(
+        |config, _| {
+            config
+                .broadcast_sources
+                .insert("held".into(), pulled("held"));
+        },
+        |runtime| {
+            let registry = &runtime.broadcasts.registry;
+            registry.set_source_test_hooks(pulls.hooks());
+        },
+        |engine| async {
+            let registry = engine.broadcasts.registry.clone();
+            until(|| pulls.is_open("held")).await;
+            let io = registry.hold_io_for_test("held").await;
+            engine.set(sources(&[])).await;
+            let (status, body) = engine.reload().await;
+            assert_eq!(status, 500, "{body}");
+            let code = "broadcast_cleanup_timeout";
+            let failed = json!([{"unit": SOURCES, "code": code, "kept": "partial"}]);
+            assert_eq!(body["failed"], failed);
+            drop(io);
+
+            engine.set(sources(&[("held", "held")])).await;
+            let (status, body) = engine.reload().await;
+            assert_eq!(status, 200, "{body}");
+            until(|| pulls.is_open("held")).await;
+            assert_eq!(pulls.opened("held"), 2);
+            engine
+        },
+    )
+    .await;
+}
