@@ -991,3 +991,27 @@ async fn a_missing_file_is_reported_after_another_unit_reloaded() {
         );
     }
 }
+
+/// Turning private sources on together with adding one: both apply.
+#[tokio::test]
+async fn the_switch_that_allows_private_sources_applies_with_them() {
+    let fx = fixture(&format!("[broadcast.sources.web]\nurl = \"{SOURCE}\"\n"));
+    let body = fx
+        .patch(json!({"set": {
+            "broadcast.sources_allow_non_global": true,
+            "broadcast.sources": {"lan": {"url": "http://192.168.1.20/live.ts"}},
+        }}))
+        .await;
+    // A permissive switch is never held: it applies at once, so the reload checks with it on.
+    assert_eq!(
+        body["applied"][0]["path"], "broadcast.sources_allow_non_global",
+        "{body}"
+    );
+    let (status, body) = fx.reload(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], none_pending(), "{body}");
+    assert!(fx.store.effective().allow_non_global_broadcast_source);
+    let last = fx.units.last();
+    assert!(last.allow_non_global_broadcast_source);
+    assert!(last.broadcast_sources.contains_key("lan"));
+}

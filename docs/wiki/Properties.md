@@ -601,7 +601,8 @@ be written to the data directory, where `outpace healthcheck` looks for it), `li
 `start_failed` (the new listener opened but didn't start), `cleanup_failed` (SRT was turned off but
 didn't confirm that it closed), or `shutting_down`. A declared source adds the codes of
 [attaching a source](Broadcasting#managing-broadcasts), such as `producer_conflict` (another publisher has the
-name) or `source_conflict` (a source attached over the API, with other settings, has it). `kept` is
+name), `source_conflict` (a source attached over the API, with other settings, has it) or
+`key_label_in_use` (a new name's key label is taken). `kept` is
 `previous` when the old listener or declarations still run, and `none` in the rare case that it is
 gone: a `listen_failed` after changing SRT settings on the same address, or a relay that failed to
 start. (edge) `partial` means some declared sources were applied and at least one wasn't; the log

@@ -969,7 +969,8 @@ no equivalent; the service uses the API.
   ones start; that wait holds no lock that commands or shutdown need.
 - **`broadcast_sources` checks, then applies.** The map is validated with the policy in force,
   then every added or changed name is checked against the registry without changing it
-  (`producer_conflict`, `source_conflict`); any failure there reports `"kept": "previous"`.
+  (`producer_conflict`, `source_conflict`, and for a new identity `key_label_in_use`, also
+  between the names this reload adds); any failure there reports `"kept": "previous"`.
   Removed and changed names are then detached concurrently and the new ones attached. A failure
   at that stage (a publisher took the name in between, the broadcast is stopping) leaves the
   other names applied and reports `"kept": "partial"`, the third `kept` value.

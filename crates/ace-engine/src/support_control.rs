@@ -82,7 +82,12 @@ pub(crate) struct SupportAttempt {
     pub epoch: u64,
 }
 impl SupportAttempt {
+    /// The intent this attempt may still start for: none once its declaration was retired or
+    /// its epoch has passed. Only starts check it; releasing a pin does not.
     pub fn current(&self) -> Option<watch::Ref<'_, SupportIntent>> {
+        if self.control.is_retired() {
+            return None;
+        }
         let intent = self.control.desired.borrow();
         (intent.running && intent.epoch == self.epoch).then_some(intent)
     }

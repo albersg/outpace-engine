@@ -60,10 +60,12 @@ change is listed with `blocked_by` and the reload applies inbound first, then su
 both off works the same way, in the other order. `peer.seeding.enabled` applies only at a
 restart.
 
-The new declarations are checked before anything changes: a selector that can't be used, or more
-than 8 declarations running at once, makes the reload fail with `kept: "previous"` and every
-source keeps running as it was. A stopped source can take up to 5 seconds to clean up before the
-new ones start.
+The new declarations are checked offline before anything changes: a selector that can't be
+used, or more than 8 declarations running at once, makes the reload fail with `kept: "previous"`
+and every source keeps running as it was. That check doesn't look the stream up: a replacement
+that later can't be resolved or played retries like any support source, and the source it
+replaced stays stopped. A stopped source can take up to 5 seconds to clean up before the new ones
+start. If the engine shuts down during that wait, the reload reports `kept: "partial"`.
 
 **Anyone who can reach the API can now start support streams**, which join swarms and upload
 with your bandwidth with nobody watching. Keep the API on a trusted network; see

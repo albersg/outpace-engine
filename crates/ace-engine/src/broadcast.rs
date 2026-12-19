@@ -1502,24 +1502,30 @@ impl BroadcastRegistry {
     }
 
     /// Why [`Self::attach_source`] would refuse `config` now, once the source `replaces`
-    /// describes, if it is the attached one, is gone. Changes nothing. What only the admission
-    /// itself finds out (a failed write, a publisher that connects meanwhile) is not checked.
+    /// describes, if it is the attached one, is gone. Changes nothing. A new identity's key
+    /// label is checked against `claimed` too, the labels of the new identities the caller
+    /// attaches before this one, and added to it. What only the admission itself finds out (a
+    /// failed write, a publisher that connects meanwhile) is not checked.
     pub(crate) fn check_source(
         &self,
         name: &str,
         config: &ValidatedSourceConfig,
         replaces: Option<&ValidatedSourceConfig>,
         store_bytes: u64,
+        claimed: &mut BTreeMap<String, bool>,
     ) -> Result<(), BroadcastError> {
         self.source_preflight(name, true)?;
         let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
-            return Ok(());
+            return self.check_key_label(name, claimed);
         };
         let data = entry.state.data.lock().unwrap();
         Self::check_entry(&entry.state, &data)?;
-        if let Some(bc) = &data.broadcast {
-            check_store_capacity(bc.geometry, store_bytes, self.cache_type)?;
-            bc.cursor.check()?;
+        match &data.broadcast {
+            Some(bc) => {
+                check_store_capacity(bc.geometry, store_bytes, self.cache_type)?;
+                bc.cursor.check()?;
+            }
+            None => self.check_key_label(name, claimed)?,
         }
         match (&data.source, &data.producer, &data.broadcast) {
             (Some(source), ..) if source.config == *config => Ok(()),
@@ -2090,31 +2096,9 @@ impl BroadcastRegistry {
         name: &str,
         profiles: &BTreeMap<String, BroadcastOptions>,
     ) -> Result<bool, String> {
-        if self.key_publisher.lock().unwrap().is_none() {
-            return Ok(false);
-        }
-        let profile = profiles.get(name);
-        let Some(label) = self.key_label(name, profile) else {
+        let Some((slot, explicit)) = self.wanted_key_label(name, profiles, true)? else {
             return Ok(false);
         };
-        if label
-            .as_deref()
-            .is_some_and(|label| !ace_resolve::name::valid_label(label))
-        {
-            crate::alog!(
-                "[keyname] {name}: no key name: the broadcast name is not a valid label; set key_label"
-            );
-            return Ok(false);
-        }
-        let slot = label.unwrap_or_default();
-        let explicit = profile.is_some_and(|options| options.key_label.is_some());
-        if !explicit {
-            if let Some((owner, _)) = profiles.iter().find(|(other, options)| {
-                other.as_str() != name && options.key_label.as_deref() == Some(slot.as_str())
-            }) {
-                return Err(owner.clone());
-            }
-        }
         let mut labels = self.key_labels.lock().unwrap();
         match labels.get(&slot).filter(|held| held.holder != name) {
             Some(held) if explicit && !held.explicit => {
@@ -2138,6 +2122,74 @@ impl BroadcastRegistry {
             },
         );
         Ok(true)
+    }
+
+    /// The label slot a new identity `name` would reserve under `profiles` and whether its
+    /// profile names it, `Ok(None)` without a usable key name, `Err(owner)` when another
+    /// profile names that label explicitly. Takes nothing.
+    fn wanted_key_label(
+        &self,
+        name: &str,
+        profiles: &BTreeMap<String, BroadcastOptions>,
+        log: bool,
+    ) -> Result<Option<(String, bool)>, String> {
+        if self.key_publisher.lock().unwrap().is_none() {
+            return Ok(None);
+        }
+        let profile = profiles.get(name);
+        let Some(label) = self.key_label(name, profile) else {
+            return Ok(None);
+        };
+        if label
+            .as_deref()
+            .is_some_and(|label| !ace_resolve::name::valid_label(label))
+        {
+            if log {
+                crate::alog!(
+                    "[keyname] {name}: no key name: the broadcast name is not a valid label; set key_label"
+                );
+            }
+            return Ok(None);
+        }
+        let slot = label.unwrap_or_default();
+        let explicit = profile.is_some_and(|options| options.key_label.is_some());
+        if !explicit {
+            if let Some((owner, _)) = profiles.iter().find(|(other, options)| {
+                other.as_str() != name && options.key_label.as_deref() == Some(slot.as_str())
+            }) {
+                return Err(owner.clone());
+            }
+        }
+        Ok(Some((slot, explicit)))
+    }
+
+    /// Whether admitting a new identity `name` would find its label taken, by an identity
+    /// already admitted or by one of `claimed` (label → explicit) this caller admits first.
+    /// Takes nothing: the admission checks again.
+    fn check_key_label(
+        &self,
+        name: &str,
+        claimed: &mut BTreeMap<String, bool>,
+    ) -> Result<(), BroadcastError> {
+        let profiles = self.options();
+        let Some((slot, explicit)) = self
+            .wanted_key_label(name, &profiles, false)
+            .map_err(|_| BroadcastError::KeyLabelInUse)?
+        else {
+            return Ok(());
+        };
+        let labels = self.key_labels.lock().unwrap();
+        let held = labels
+            .get(&slot)
+            .filter(|held| held.holder != name)
+            .map(|held| held.explicit)
+            .or(claimed.get(&slot).copied());
+        // An explicit label takes its slot over from one held by default.
+        if held.is_some_and(|other| !explicit || other) {
+            return Err(BroadcastError::KeyLabelInUse);
+        }
+        claimed.insert(slot, explicit);
+        Ok(())
     }
 
     /// The `key:` name `name` has: only while it holds its label, which a broadcast takes when

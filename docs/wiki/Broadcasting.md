@@ -172,7 +172,9 @@ Declarations and the API share the same sources:
 - A name that is published another way when the reload runs (a source attached over the API
   with other settings, an RTMP, SRT or `PUT` publisher) makes the reload fail with
   `source_conflict` or `producer_conflict`, and none of the changed declarations apply. Stop the
-  other publisher, or choose another name, and reload again.
+  other publisher, or choose another name, and reload again. So does a new name whose
+  [key name](#key-names) label another broadcast holds or names (`key_label_in_use`), for
+  example one that differs from a kept broadcast only in case.
 - Removing a declaration detaches the source only if it still has the declared settings: a
   source you replaced over the API keeps running.
 

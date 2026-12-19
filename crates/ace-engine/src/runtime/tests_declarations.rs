@@ -178,6 +178,8 @@ async fn support_starts_changes_and_stops_only_what_changed() {
             engine.apply(set(third), units()).await;
             engine.supports("swap", "running").await;
             assert_eq!(engine.support("added").await["state"], "stopped");
+            // `stopped` shows the wish; the source can still be cleaning up.
+            until(|| !streams.open().contains(&"local:added".to_owned())).await;
             assert_eq!(streams.open(), ["local:keep", "local:newer"]);
 
             // Down to none. The viewer keeps its stream.

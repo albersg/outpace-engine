@@ -130,6 +130,8 @@ pub struct SupportService {
     admission: Mutex<()>,
     closed: AtomicBool,
     failed: Arc<AtomicBool>,
+    /// An [`Self::apply`] has stopped the sources it replaces and not yet started the new ones.
+    replacing: AtomicBool,
 }
 /// How long [`SupportService::apply`] waits for the sources it stops before it starts the new
 /// ones. Their cleanup goes on afterwards, and shutdown still joins it.
@@ -147,6 +149,7 @@ impl SupportService {
             admission: Mutex::new(()),
             closed: AtomicBool::new(false),
             failed: Arc::new(AtomicBool::new(false)),
+            replacing: AtomicBool::new(false),
         })
     }
 
@@ -218,6 +221,7 @@ impl SupportService {
                 .filter_map(|name| workers.remove(name))
                 .map(|worker| worker.completion_receiver())
                 .collect();
+            self.replacing.store(!stopped.is_empty(), Ordering::Release);
             (started, stopped)
         };
         // The new sources may need the session slots of the old ones. Not under the lock:
@@ -233,6 +237,7 @@ impl SupportService {
         for entry in started {
             self.start_worker(entry);
         }
+        self.replacing.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -275,6 +280,12 @@ impl SupportService {
 
     pub(crate) fn declares(&self, name: &str) -> bool {
         self.entry(name).is_some()
+    }
+
+    /// Whether an [`Self::apply`] stopped the sources it replaces and did not start the new
+    /// ones: shutdown interrupted it.
+    pub(crate) fn replacing(&self) -> bool {
+        self.replacing.load(Ordering::Acquire)
     }
 
     /// How many declarations there are.
@@ -365,6 +376,11 @@ impl SupportService {
             let _admission = self.admission.lock().await;
             self.closed.store(true, Ordering::Release);
             let mut workers = self.workers.lock().unwrap();
+            // A declaration an interrupted reload published but never started is not shown.
+            self.entries
+                .lock()
+                .unwrap()
+                .retain(|name, _| workers.contains_key(name));
             // Dropping a worker's control cancels it and hands its join to the coordinator.
             workers.clear();
         }

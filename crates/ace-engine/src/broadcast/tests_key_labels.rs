@@ -224,3 +224,49 @@ async fn an_abandoned_delete_frees_the_label() {
     );
     registry.shutdown().await.unwrap();
 }
+
+/// A reload checks the key label of each new source name before it stops any source: a label
+/// an identity keeps, one a profile names, and two new names with one label are refused.
+#[tokio::test]
+async fn a_new_source_name_is_checked_for_its_key_label_first() {
+    use crate::broadcast_pull::{validate_source, BroadcastSourceConfig};
+    use ace_swarm::http_fetch::FetchPolicy;
+    let swarm = Swarm::new(1).await;
+    let seeds = SeedRegistry::new();
+    let registry = registry(&swarm, &[("other", labelled("alt"))]);
+    registry.set_key_publisher(
+        Some(Arc::new(Publisher::new(
+            [7; 32],
+            swarm.start(),
+            PublishTimings::DEFAULT,
+        ))),
+        true,
+    );
+    registry
+        .mint("synthetic", &[], &seeds, STORE)
+        .await
+        .unwrap();
+    let source = validate_source(
+        serde_json::from_value::<BroadcastSourceConfig>(
+            serde_json::json!({"url": "https://source.invalid/live.ts"}),
+        )
+        .unwrap(),
+        FetchPolicy::default(),
+    )
+    .unwrap();
+    let check = |name: &str, claimed: &mut BTreeMap<String, bool>| {
+        registry
+            .check_source(name, &source, None, STORE, claimed)
+            .map_err(|error| error.code())
+    };
+    let mut claimed = BTreeMap::new();
+    // The kept identity holds the default label of a name that differs only in case.
+    assert_eq!(check("SYNTHETIC", &mut claimed), Err("key_label_in_use"));
+    // Another profile names this default label explicitly.
+    assert_eq!(check("alt", &mut claimed), Err("key_label_in_use"));
+    assert_eq!(check("fresh", &mut claimed), Ok(()));
+    assert_eq!(check("FRESH", &mut claimed), Err("key_label_in_use"));
+    // An existing identity keeps its label, so its own name passes.
+    assert_eq!(check("synthetic", &mut claimed), Ok(()));
+    assert_eq!(registry.key_name("fresh"), None, "nothing was taken");
+}

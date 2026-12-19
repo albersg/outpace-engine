@@ -386,10 +386,22 @@ impl Units for ListenerUnits {
                 Unit::Support | Unit::BroadcastSources => {
                     let registry = &running.shared.broadcasts.registry;
                     let mut stopping = registry.service_cancellation();
-                    tokio::select! {
+                    let support = running.shared.support.clone();
+                    let result = tokio::select! {
                         biased;
                         () = cancelled(&mut stopping) => Err(UnitFailure::kept("shutting_down")),
                         result = running.reload_declarations(unit, &config) => result,
+                    };
+                    // Shutdown came between stopping the replaced support sources and starting
+                    // their replacements.
+                    match result {
+                        Err(failure) if unit == Unit::Support && support.replacing() => {
+                            Err(UnitFailure {
+                                code: failure.code,
+                                kept: "partial",
+                            })
+                        }
+                        result => result,
                     }
                 }
             }
@@ -459,6 +471,7 @@ impl Running {
             .iter()
             .filter(|(name, config)| self.sources.get(*name) != Some(config))
             .collect();
+        let mut labels = BTreeMap::new();
         for (name, config) in &added {
             broadcasts
                 .registry
@@ -467,6 +480,7 @@ impl Running {
                     config,
                     self.sources.get(*name),
                     broadcasts.store_bytes(),
+                    &mut labels,
                 )
                 .map_err(|error| UnitFailure::kept(source_failure(name, error)))?;
         }
