@@ -990,10 +990,12 @@ no equivalent; the service uses the API.
   holder in `key_labels`, which goes on publishing, while the new identity is saved
   (`KeyReservation::from`). `commit` takes the label over and evicts the old publication, unless
   an explicit label took the slot meanwhile; a failed admission takes nothing, so there is
-  nothing to restore (#840).
+  nothing to restore (#840). The waiting taker is recorded on the label (`KeyLabel::taker`), so a
+  second explicit admission is refused with `key_label_in_use` before it saves anything.
 - **A replacement support declaration continues the old epochs under the manager lock.**
   `register_supports` takes the predecessor and reads its epoch after retiring it. A stop
-  given to the old declaration just before is therefore continued, and two runs never share a
+  given to the old declaration just before is therefore continued. A retired control refuses
+  `set_support_running` and `restart_support`, so none can follow and two runs never share a
   name and epoch.
 - **A failed identity save is not sticky.** `initialize` wrote nothing and published nothing, so
   only rejected state fences the entry; `broadcast_persistence_failed` is retried by the next

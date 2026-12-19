@@ -217,6 +217,10 @@ async fn a_replacement_continues_the_epoch_it_replaces() {
         .unwrap();
     assert_eq!(new[0].intent().epoch, stopped.epoch + 1);
     assert!(new[0].intent().running);
+    // The replaced declaration's worker can no longer move its epoch onto the successor's.
+    assert!(manager.set_support_running(&old, true).await.is_err());
+    assert!(manager.restart_support(&old, stopped.epoch).await.is_err());
+    assert_eq!(old.intent(), stopped);
     let fresh = manager
         .register_supports("test", &[("other", None)], &[])
         .await

@@ -340,6 +340,8 @@ impl StreamManager {
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
+            // A replaced declaration's intent is frozen: its successor continued its epochs.
+            || control.is_retired()
             || !self
                 .support_controls
                 .lock()
@@ -361,6 +363,8 @@ impl StreamManager {
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
+            // A replaced declaration's intent is frozen: its successor continued its epochs.
+            || control.is_retired()
             || !self
                 .support_controls
                 .lock()

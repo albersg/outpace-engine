@@ -346,3 +346,65 @@ async fn a_failed_admission_gives_a_taken_label_back() {
     assert_eq!(registry.key_name("held"), None, "one publisher per label");
     registry.shutdown().await.unwrap();
 }
+
+/// While one explicit admission waits to take a label over, a second one naming it after a
+/// profile change is refused before it saves anything.
+#[tokio::test]
+async fn a_second_takeover_of_a_label_is_refused() {
+    use crate::broadcast_persist::{
+        tests_pull206::persistence_observer, BroadcastPersist, PersistOperation,
+    };
+    let swarm = Swarm::new(1).await;
+    let seeds = SeedRegistry::new();
+    let dir = crate::test_dir::TestDir::new("key-label-second-taker");
+    let observer = persistence_observer();
+    let registry = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
+        &dir,
+        observer.clone(),
+    ));
+    registry.set_options(profiles(&[("held", keyed())]));
+    registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending::<()>())));
+    registry.set_key_publisher(
+        Some(Arc::new(Publisher::new(
+            [7; 32],
+            swarm.start(),
+            PublishTimings::DEFAULT,
+        ))),
+        false,
+    );
+    registry.mint("held", &[], &seeds, STORE).await.unwrap();
+
+    registry.set_options(profiles(&[
+        ("held", keyed()),
+        ("synthetic-b", labelled("held")),
+    ]));
+    let (entered, release) = observer.gate(PersistOperation::FileSync);
+    let first = tokio::spawn({
+        let (registry, seeds) = (registry.clone(), seeds.clone());
+        async move {
+            registry
+                .mint("synthetic-b", &[], &seeds, STORE)
+                .await
+                .map(|_| ())
+        }
+    });
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    registry.set_options(profiles(&[
+        ("held", keyed()),
+        ("synthetic-c", labelled("held")),
+    ]));
+    assert!(matches!(
+        registry.mint("synthetic-c", &[], &seeds, STORE).await,
+        Err(BroadcastError::KeyLabelInUse)
+    ));
+    release.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    announce(&registry, "synthetic-b").await;
+    assert_eq!(
+        publishing(&registry, "synthetic-b").as_deref(),
+        Some("held")
+    );
+    registry.shutdown().await.unwrap();
+}

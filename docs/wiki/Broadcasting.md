@@ -393,7 +393,8 @@ off by default.
   label: a label is taken when its broadcast is created and freed when it is deleted. An explicit
   `key_label` always wins over a default one, whichever broadcast came first. (edge) The
   broadcast that held it by default keeps publishing until the new one's identity is saved, and
-  keeps the label if that fails. Changing
+  keeps the label if that fails. While that save runs, another broadcast created with the same
+  explicit label fails with `409 key_label_in_use`. Changing
   a broadcast's profile with `PATCH /properties` doesn't change its label while it exists: it
   goes on publishing the one it was created with. One created with an explicit `key_label` keeps
   it even if its profile drops the label and another profile names it. Delete and recreate the
