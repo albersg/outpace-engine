@@ -986,6 +986,14 @@ no equivalent; the service uses the API.
   `broadcast_cleanup_timeout` as `partial`; the other names apply. So putting the old settings
   back can't report a source as running that the registry has stopped. The timeout aborts only
   the worker it was stopping.
+- **A label takeover is provisional.** Admission reserves an explicit label held by default
+  (`KeyReservation`). The previous holder's publication is evicted only once the new identity
+  exists. If it never does, the label goes back to that holder, provided it still exists and
+  nobody took the label since (#840).
+- **A replacement support declaration continues the old epochs under the manager lock.**
+  `register_supports` takes the predecessor and reads its epoch after retiring it. A stop
+  given to the old declaration just before is therefore continued, and two runs never share a
+  name and epoch.
 - **A failed identity save is not sticky.** `initialize` wrote nothing and published nothing, so
   only rejected state fences the entry; `broadcast_persistence_failed` is retried by the next
   admission, which reads the saved identity and cursor again.

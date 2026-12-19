@@ -36,6 +36,16 @@ impl SupportControl {
             retired: AtomicBool::new(false),
         }
     }
+    /// Continue the epochs of `previous`, which this declaration replaces: readers tell a restart
+    /// from the epoch, so it never goes back. Before anyone subscribes.
+    pub(crate) fn continue_from(&self, previous: &SupportControl) {
+        let epoch = previous
+            .intent()
+            .epoch
+            .checked_add(1)
+            .expect("support intent epoch overflow");
+        self.desired.send_modify(|intent| intent.epoch = epoch);
+    }
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
     }

@@ -183,15 +183,12 @@ impl SupportService {
             let (kept, retired): (BTreeMap<_, _>, BTreeMap<_, _>) = current
                 .into_iter()
                 .partition(|(name, entry)| keeps(name, entry));
-            let (names, ids): (Vec<&str>, Vec<(&str, u64)>) = declared
+            let (names, ids): (Vec<&str>, Vec<(&str, _)>) = declared
                 .iter()
                 .filter(|(name, _)| !kept.contains_key(**name))
                 .map(|(&name, &id)| {
-                    // Readers tell a restart from the epoch, so it never goes back.
-                    let epoch = retired
-                        .get(name)
-                        .map_or(1, |old| old.control.intent().epoch + 1);
-                    (name, (id, epoch))
+                    // Its epochs continue those of the declaration it replaces.
+                    (name, (id, retired.get(name).map(|old| &old.control)))
                 })
                 .unzip();
             let replaced: Vec<_> = retired

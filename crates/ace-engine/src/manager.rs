@@ -271,7 +271,7 @@ impl StreamManager {
         network: &str,
         id: &str,
     ) -> Result<Arc<crate::support_control::SupportControl>, ProviderError> {
-        let mut controls = self.register_supports(network, &[(id, 1)], &[]).await?;
+        let mut controls = self.register_supports(network, &[(id, None)], &[]).await?;
         Ok(controls.remove(0))
     }
 
@@ -285,11 +285,11 @@ impl StreamManager {
     pub(crate) async fn register_supports(
         &self,
         network: &str,
-        declared: &[(&str, u64)],
+        declared: &[(&str, Option<&Arc<crate::support_control::SupportControl>>)],
         replaced: &[Arc<crate::support_control::SupportControl>],
     ) -> Result<Vec<Arc<crate::support_control::SupportControl>>, ProviderError> {
         let mut registered = Vec::with_capacity(declared.len());
-        for &(id, epoch) in declared {
+        for &(id, _) in declared {
             let key = self.support_key(network, id);
             if key.1.is_empty() || key.1.len() > 8192 {
                 return Err(ProviderError::Backend(
@@ -298,7 +298,7 @@ impl StreamManager {
             }
             self.check_openable(network, &key.1)?;
             registered.push(Arc::new(crate::support_control::SupportControl::new(
-                key, epoch,
+                key, 1,
             )));
         }
         let _finalizing = self.hls_finalization.lock().await;
@@ -310,14 +310,21 @@ impl StreamManager {
         }
         let mut controls = self.support_controls.lock().unwrap();
         controls.retain(|control| control.strong_count() > 0);
-        let declared = controls.iter().filter_map(Weak::upgrade).filter(|control| {
+        let others = controls.iter().filter_map(Weak::upgrade).filter(|control| {
             !control.is_retired() && !replaced.iter().any(|other| Arc::ptr_eq(other, control))
         });
-        if declared.count() + registered.len() > 8 {
+        if others.count() + registered.len() > 8 {
             return Err(ProviderError::CapacityExhausted);
         }
         for control in replaced {
             control.retire();
+        }
+        // Under the lock every running change takes, so a change to the old declaration made
+        // before this point is continued and none can follow it.
+        for (control, (_, previous)) in registered.iter().zip(declared) {
+            if let Some(previous) = previous {
+                control.continue_from(previous);
+            }
         }
         controls.extend(registered.iter().map(Arc::downgrade));
         Ok(registered)

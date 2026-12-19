@@ -684,6 +684,46 @@ struct KeyLabel {
 type KeyLabels = StdMutex<BTreeMap<String, KeyLabel>>;
 
 /// Free the label `name` owns, if any.
+/// A label an admission took. One taken from a broadcast that held it by default stays that
+/// broadcast's to publish until the new identity exists, and goes back to it if it never does.
+struct KeyReservation {
+    labels: Arc<KeyLabels>,
+    entries: Arc<StdMutex<BTreeMap<String, Arc<BroadcastEntry>>>>,
+    publisher: Option<Arc<crate::key_names::Publisher>>,
+    name: String,
+    slot: String,
+    taken: Option<KeyLabel>,
+}
+
+impl KeyReservation {
+    /// The new identity exists: end the previous holder's publication, if the label is still
+    /// this admission's.
+    fn commit(&self) {
+        if self.taken.is_none() {
+            return;
+        }
+        let labels = self.labels.lock().unwrap();
+        let held = labels.get(&self.slot);
+        if held.is_some_and(|held| held.holder == self.name) {
+            if let Some(publisher) = &self.publisher {
+                publisher.evict(&self.slot);
+            }
+        }
+    }
+
+    /// The new identity was never made: release the label, and give it back to the broadcast
+    /// it was taken from while that one still exists and nobody else took the label since.
+    fn roll_back(self) {
+        let mut labels = self.labels.lock().unwrap();
+        labels.retain(|_, held| held.holder != self.name);
+        if let Some(taken) = self.taken {
+            if self.entries.lock().unwrap().contains_key(&taken.holder) {
+                labels.entry(self.slot).or_insert(taken);
+            }
+        }
+    }
+}
+
 fn release_key_label(labels: &KeyLabels, name: &str) {
     labels
         .lock()
@@ -1090,17 +1130,16 @@ impl BroadcastRegistry {
         let profiles = self.options();
         // The key label is taken at admission, so two broadcasts can never share a key name.
         // A new broadcast whose label is held is refused; a saved one resumes without one.
-        let reserved = match self.reserve_key_label(name, &profiles) {
+        let key_label = match self.reserve_key_label(name, &profiles) {
             Ok(reserved) => reserved,
             Err(holder) if require_persisted => {
                 crate::alog!(
                     "[keyname] {name}: no key name: its label is used by broadcast {holder}"
                 );
-                false
+                None
             }
             Err(_) => return Err(BroadcastError::KeyLabelInUse),
         };
-        let key_labels = reserved.then(|| (Arc::clone(&self.key_labels), name.to_owned()));
         let state = entry.state.clone();
         let name = name.to_owned();
         let mut options = profiles.get(&name).cloned().unwrap_or_default();
@@ -1139,6 +1178,12 @@ impl BroadcastRegistry {
             })
             .await
             .unwrap_or(Err(BroadcastError::StateInvalid));
+            if let Some(key_label) = key_label {
+                match &result {
+                    Ok(_) => key_label.commit(),
+                    Err(_) => key_label.roll_back(),
+                }
+            }
             let mut data = state.data.lock().unwrap();
             let outcome = match result {
                 Ok((bc, lease)) => {
@@ -1155,9 +1200,6 @@ impl BroadcastRegistry {
                     // admission retries from what is on disk. Rejected state stays fenced.
                     if error != BroadcastError::PersistenceFailed {
                         data.invalid = Some(error);
-                    }
-                    if let Some((labels, name)) = &key_labels {
-                        release_key_label(labels, name);
                     }
                     Err(error)
                 }
@@ -2116,9 +2158,9 @@ impl BroadcastRegistry {
         &self,
         name: &str,
         profiles: &BTreeMap<String, BroadcastOptions>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<KeyReservation>, String> {
         let Some((slot, explicit)) = self.wanted_key_label(name, profiles, true)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut labels = self.key_labels.lock().unwrap();
         match labels.get(&slot).filter(|held| held.holder != name) {
@@ -2127,22 +2169,26 @@ impl BroadcastRegistry {
                     "[keyname] {name}: takes its explicit key label over from broadcast {}",
                     held.holder
                 );
-                if let Some(publisher) = self.key_publisher.lock().unwrap().as_ref() {
-                    publisher.evict(&slot);
-                }
             }
             Some(held) => return Err(held.holder.clone()),
             None => {}
         }
         labels.retain(|_, held| held.holder != name);
-        labels.insert(
+        let mine = KeyLabel {
+            holder: name.to_owned(),
+            explicit,
+        };
+        let taken = labels
+            .insert(slot.clone(), mine)
+            .filter(|held| held.holder != name);
+        Ok(Some(KeyReservation {
+            labels: Arc::clone(&self.key_labels),
+            entries: Arc::clone(&self.by_name),
+            publisher: self.key_publisher.lock().unwrap().clone(),
+            name: name.to_owned(),
             slot,
-            KeyLabel {
-                holder: name.to_owned(),
-                explicit,
-            },
-        );
-        Ok(true)
+            taken,
+        }))
     }
 
     /// The label slot a new identity `name` would reserve under `profiles` and whether its

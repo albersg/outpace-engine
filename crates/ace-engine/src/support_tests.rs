@@ -838,7 +838,7 @@ async fn a_retired_declaration_starts_nothing() {
     let old = manager.register_support("ace", "local:old").await.unwrap();
     let epoch = old.intent().epoch;
     manager
-        .register_supports("ace", &[("local:new", 1)], std::slice::from_ref(&old))
+        .register_supports("ace", &[("local:new", None)], std::slice::from_ref(&old))
         .await
         .unwrap();
     let started = manager.acquire_declared_support(&old, epoch).await;

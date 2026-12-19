@@ -270,3 +270,63 @@ async fn a_new_source_name_is_checked_for_its_key_label_first() {
     assert_eq!(check("synthetic", &mut claimed), Ok(()));
     assert_eq!(registry.key_name("fresh"), None, "nothing was taken");
 }
+
+/// An explicit label taken over by an admission whose identity is never saved goes back to the
+/// broadcast that held it by default, which keeps publishing under it.
+#[tokio::test]
+async fn a_failed_admission_gives_a_taken_label_back() {
+    use crate::broadcast_persist::{
+        tests_pull206::persistence_observer, BroadcastPersist, PersistOperation,
+    };
+    let swarm = Swarm::new(1).await;
+    let seeds = SeedRegistry::new();
+    let dir = crate::test_dir::TestDir::new("key-label-rollback");
+    let observer = persistence_observer();
+    let registry = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
+        &dir,
+        observer.clone(),
+    ));
+    registry.set_options(profiles(&[("held", keyed())]));
+    registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending::<()>())));
+    registry.set_key_publisher(
+        Some(Arc::new(Publisher::new(
+            [7; 32],
+            swarm.start(),
+            PublishTimings::DEFAULT,
+        ))),
+        false,
+    );
+    registry.mint("held", &[], &seeds, STORE).await.unwrap();
+    announce(&registry, "held").await;
+    assert_eq!(publishing(&registry, "held").as_deref(), Some("held"));
+
+    registry.set_options(profiles(&[
+        ("held", keyed()),
+        ("synthetic-b", labelled("held")),
+    ]));
+    observer.fail_next(PersistOperation::FileSync);
+    assert!(matches!(
+        registry.mint("synthetic-b", &[], &seeds, STORE).await,
+        Err(BroadcastError::PersistenceFailed)
+    ));
+    assert_eq!(publishing(&registry, "held").as_deref(), Some("held"));
+    assert_eq!(registry.key_name("synthetic-b"), None);
+    let holder = |slot: &str| {
+        let labels = registry.key_labels.lock().unwrap();
+        labels.get(slot).map(|held| held.holder.clone())
+    };
+    assert_eq!(holder("held").as_deref(), Some("held"));
+
+    // Once its identity is saved, the explicit label is taken over after all.
+    registry
+        .mint("synthetic-b", &[], &seeds, STORE)
+        .await
+        .unwrap();
+    announce(&registry, "synthetic-b").await;
+    assert_eq!(
+        publishing(&registry, "synthetic-b").as_deref(),
+        Some("held")
+    );
+    assert_eq!(registry.key_name("held"), None, "one publisher per label");
+    registry.shutdown().await.unwrap();
+}

@@ -191,7 +191,7 @@ async fn a_declaration_retired_during_a_map_wait_opens_nothing() {
     }
     assert!(!attempt.is_finished(), "the attempt waits for the map");
     manager
-        .register_supports("test", &[("new", 1)], std::slice::from_ref(&old))
+        .register_supports("test", &[("new", None)], std::slice::from_ref(&old))
         .await
         .unwrap();
     drop(map);
@@ -202,4 +202,24 @@ async fn a_declaration_retired_during_a_map_wait_opens_nothing() {
     );
     assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(manager.shutdown().await);
+}
+
+/// A replacement continues the epochs of the declaration it replaces as they are when it is
+/// registered, a stop given to the old one just before included.
+#[tokio::test]
+async fn a_replacement_continues_the_epoch_it_replaces() {
+    let manager = manager();
+    let old = manager.register_support("test", "old").await.unwrap();
+    let stopped = manager.set_support_running(&old, false).await.unwrap();
+    let new = manager
+        .register_supports("test", &[("new", Some(&old))], std::slice::from_ref(&old))
+        .await
+        .unwrap();
+    assert_eq!(new[0].intent().epoch, stopped.epoch + 1);
+    assert!(new[0].intent().running);
+    let fresh = manager
+        .register_supports("test", &[("other", None)], &[])
+        .await
+        .unwrap();
+    assert_eq!(fresh[0].intent().epoch, 1);
 }
