@@ -159,3 +159,47 @@ async fn declared_manager_start_preserves_actual_provider_cause_and_releases_cap
     );
     assert_eq!(provider.legacy.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+struct CountingOpens(std::sync::atomic::AtomicUsize);
+#[async_trait::async_trait]
+impl crate::provider::StreamProvider for CountingOpens {
+    fn network(&self) -> &'static str {
+        "test"
+    }
+    async fn open(&self, _: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(ProviderError::NotFound)
+    }
+}
+
+/// A declaration retired while its attempt waits for the session map opens nothing.
+#[tokio::test]
+async fn a_declaration_retired_during_a_map_wait_opens_nothing() {
+    let provider = Arc::new(CountingOpens(0.into()));
+    let mut providers = ProviderRegistry::new();
+    providers.register(provider.clone());
+    let manager = StreamManager::new(providers);
+    let old = manager.register_support("test", "old").await.unwrap();
+    let epoch = old.intent().epoch;
+    let map = manager.sessions.lock().await;
+    let attempt = tokio::spawn({
+        let (manager, old) = (manager.clone(), old.clone());
+        async move { manager.acquire_declared_support(&old, epoch).await }
+    });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!attempt.is_finished(), "the attempt waits for the map");
+    manager
+        .register_supports("test", &[("new", 1)], std::slice::from_ref(&old))
+        .await
+        .unwrap();
+    drop(map);
+    let started = attempt.await.unwrap();
+    assert_eq!(
+        started.err().map(|failure| failure.kind),
+        Some(StartFailureKind::Cancelled)
+    );
+    assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(manager.shutdown().await);
+}

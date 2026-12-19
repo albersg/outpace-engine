@@ -1231,6 +1231,17 @@ impl StreamManager {
                 return Ok(acquire(s.clone()));
             }
         }
+        // The declaration can have been stopped or retired while this waited for the map; from
+        // here to the open nothing waits.
+        if support
+            .as_ref()
+            .is_some_and(|attempt| attempt.current().is_none())
+        {
+            return Err(ProviderStartFailure::new(
+                StartFailureKind::Cancelled,
+                ProviderError::NotFound,
+            ));
+        }
         let provider = self.registry.get(network).ok_or_else(|| {
             ProviderStartFailure::new(StartFailureKind::Cancelled, ProviderError::NotFound)
         })?;
