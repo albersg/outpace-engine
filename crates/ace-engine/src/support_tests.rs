@@ -877,7 +877,8 @@ impl StreamProvider for SlowStopProvider {
 }
 
 /// Shutdown while a reload waits for the source it replaces: the replacement that never
-/// started is not shown, and the service tells that the change was cut short.
+/// started is not shown, from the moment the reload is given up, and the service tells that
+/// the change was cut short.
 #[tokio::test]
 async fn a_replacement_cut_short_by_shutdown_is_not_shown() {
     let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
@@ -898,20 +899,18 @@ async fn a_replacement_cut_short_by_shutdown_is_not_shown() {
     tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
         .await
         .unwrap();
+    // While it waits, the replacement is shown as starting.
+    assert_eq!(service.status()[0].state, SupportState::Starting);
+    // The reload is given up, as a shutdown does, before the service itself stops.
+    applying.abort();
+    assert!(applying.await.unwrap_err().is_cancelled());
+    assert!(service.status().is_empty(), "{:?}", service.status());
+    assert!(service.replacing());
     let stopping = tokio::spawn({
         let service = service.clone();
         async move { service.shutdown().await }
     });
-    for _ in 0..1000 {
-        if service.status().is_empty() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(service.status().is_empty(), "{:?}", service.status());
-    assert!(service.replacing());
     gate.1.notify_one();
-    assert!(applying.await.unwrap().is_err());
     stopping.await.unwrap();
     assert!(manager.shutdown().await);
 }

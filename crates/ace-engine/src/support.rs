@@ -224,6 +224,12 @@ impl SupportService {
             self.replacing.store(!stopped.is_empty(), Ordering::Release);
             (started, stopped)
         };
+        // Until their workers start, the new declarations are shown only while this call runs:
+        // an error or a cancelled reload takes them out again at once.
+        let mut unstarted = Unstarted {
+            service: self,
+            entries: started.clone(),
+        };
         // The new sources may need the session slots of the old ones. Not under the lock:
         // commands and shutdown must not wait for a slow cleanup.
         let retired = futures::future::join_all(stopped.iter_mut().map(wait_cleanup));
@@ -234,6 +240,7 @@ impl SupportService {
         if self.closed.load(Ordering::Acquire) {
             return Err(ProviderError::NotFound);
         }
+        unstarted.entries.clear();
         for entry in started {
             self.start_worker(entry);
         }
@@ -385,6 +392,22 @@ impl SupportService {
             workers.clear();
         }
         self.cleanup.drain().await && !self.failed.load(Ordering::Acquire)
+    }
+}
+
+/// Declarations [`SupportService::apply`] published and has not started: dropped from the
+/// service with it.
+struct Unstarted<'a> {
+    service: &'a SupportService,
+    entries: Vec<Arc<Entry>>,
+}
+impl Drop for Unstarted<'_> {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut entries = self.service.entries.lock().unwrap();
+        entries.retain(|_, entry| !self.entries.iter().any(|other| Arc::ptr_eq(entry, other)));
     }
 }
 
