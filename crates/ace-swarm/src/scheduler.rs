@@ -163,8 +163,9 @@ impl ActivePeers {
         }
     }
 
-    /// Keep the half-timeout for an unmeasured pool. When a measured backup could
-    /// deliver quickly, allow it to cover a late primary after a grace period.
+    /// Keep the half-timeout for an unmeasured pool. When a measured backup is fast
+    /// relative to the timeout budget or the current owner, allow it to cover a late
+    /// request after an adaptive grace period.
     pub(crate) fn hedge_delay(
         &self,
         piece: u64,
@@ -172,24 +173,37 @@ impl ActivePeers {
         timeout: Duration,
     ) -> Duration {
         let half = timeout / 2;
-        let mut primary = None;
+        let mut primary = None::<u16>;
         let mut backup = u16::MAX;
         for peer in self.peers.values() {
             if peer.in_flight.contains(&piece) {
-                primary = Some(peer.delivery_ms);
+                if peer.delivery_ms != 0 {
+                    primary =
+                        Some(primary.map_or(peer.delivery_ms, |cur| cur.min(peer.delivery_ms)));
+                }
             } else if peer.delivery_ms != 0 && peer.has_request_room(piece, scheduler.max_in_flight)
             {
                 backup = backup.min(peer.delivery_ms);
             }
         }
-        let Some(primary) = primary.filter(|&ms| ms != 0) else {
+        let Some(primary) = primary else {
             return half;
         };
-        // Give a normally quick owner twice its observed delivery time. A much
-        // quicker backup can justify spending the spare slot before a slow owner.
-        let grace = primary.min(backup).max(125) as u64 * 2;
-        if backup <= 200 {
-            half.min(Duration::from_millis(grace))
+        if backup == u16::MAX {
+            return half;
+        }
+        // Give a normally quick owner twice its observed delivery time (at least 250 ms).
+        // Scale the backup threshold with `timeout` rather than a fixed LAN constant so
+        // higher-RTT paths still hedge early when a backup can finish well inside the
+        // remaining timeout, while avoiding early hedges onto sluggish backups behind a
+        // fast primary.
+        let grace = Duration::from_millis(primary.min(backup).max(125) as u64 * 2);
+        let backup_time = Duration::from_millis(backup as u64);
+        let worth_hedging = backup_time < half
+            && (backup_time <= timeout / 4
+                || backup_time <= Duration::from_millis(primary as u64 * 2));
+        if worth_hedging && grace.saturating_add(backup_time) <= timeout {
+            half.min(grace)
         } else {
             half
         }
@@ -506,11 +520,35 @@ impl ActivePeers {
 
     /// Find a backup for a piece with exactly one outstanding request. Select
     /// among covering peers with free in-flight and command slots in one scan.
+    #[cfg(test)]
     pub(crate) fn backup_peer(
         &self,
         piece: u64,
         scheduler: &Scheduler,
         head: u64,
+        has_queue_room: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        self.backup_peer_inner(piece, scheduler, head, true, has_queue_room)
+    }
+
+    /// Find a distinct backup peer for a cursor hedge even when a prior hedge already
+    /// added a second holder. Every peer currently holding `piece` is skipped.
+    pub(crate) fn hedge_backup_peer(
+        &self,
+        piece: u64,
+        scheduler: &Scheduler,
+        head: u64,
+        has_queue_room: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        self.backup_peer_inner(piece, scheduler, head, false, has_queue_room)
+    }
+
+    fn backup_peer_inner(
+        &self,
+        piece: u64,
+        scheduler: &Scheduler,
+        head: u64,
+        single_owner_only: bool,
         has_queue_room: impl Fn(u64) -> bool,
     ) -> Option<u64> {
         if !scheduler.is_requested(piece) {
@@ -520,7 +558,7 @@ impl ActivePeers {
         let mut best = None;
         for (&id, peer) in &self.peers {
             if peer.in_flight.contains(&piece) {
-                if has_owner {
+                if single_owner_only && has_owner {
                     return None;
                 }
                 has_owner = true;
@@ -1756,5 +1794,60 @@ mod tests {
         // A re-registered id that moved host is recounted on its new host.
         lone.insert(2, host_addr(8, 6000), win(0, 500));
         assert_eq!(lone.top_two_edges(), Some((500, Some(100))));
+    }
+
+    #[test]
+    fn hedge_delay_adapts_above_200ms_and_rejects_sluggish_backups() {
+        let timeout = Duration::from_millis(1_500);
+        let half = timeout / 2;
+        let setup = |primary_ms: u64, backup_ms: u64| {
+            let mut ap = unchoked_peers(&[(0, 10), (0, 10)]);
+            let mut s = Scheduler::new(4);
+            assert!(ap.claim(1, 5, &mut s));
+            assert!(ap.claim(1, 1, &mut s));
+            assert!(ap.claim(2, 2, &mut s));
+            ap.note_delivery(1, 1, Duration::from_millis(primary_ms));
+            ap.note_delivery(2, 2, Duration::from_millis(backup_ms));
+            (ap, s)
+        };
+
+        // Fast LAN keeps the 250 ms floor.
+        let (ap, s) = setup(80, 80);
+        assert_eq!(ap.hedge_delay(5, &s, timeout), Duration::from_millis(250));
+
+        // Moderate/high-RTT measured peers (e.g. 250 ms WAN/VPN) hedge at 2 * delivery
+        // instead of falling back to half-timeout (750 ms).
+        let (ap, s) = setup(250, 250);
+        assert_eq!(ap.hedge_delay(5, &s, timeout), Duration::from_millis(500));
+
+        let (ap, s) = setup(350, 350);
+        assert_eq!(ap.hedge_delay(5, &s, timeout), Duration::from_millis(700));
+
+        // Fast backup covers a slow primary.
+        let (ap, s) = setup(1_000, 250);
+        assert_eq!(ap.hedge_delay(5, &s, timeout), Duration::from_millis(500));
+
+        // Sluggish backup behind a fast primary stays on half-timeout.
+        let (ap, s) = setup(100, 600);
+        assert_eq!(ap.hedge_delay(5, &s, timeout), half);
+
+        // Shorter custom timeouts scale relative to timeout instead of a 200 ms constant.
+        let (ap, s) = setup(100, 200);
+        assert_eq!(
+            ap.hedge_delay(5, &s, Duration::from_millis(600)),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn hedge_backup_peer_selects_distinct_peer_after_first_hedge() {
+        let mut ap = unchoked_peers(&[(0, 10), (0, 10), (0, 10)]);
+        let mut s = Scheduler::new(4);
+        assert!(ap.claim(1, 5, &mut s));
+        assert!(ap.claim(2, 5, &mut s));
+        assert_eq!(ap.backup_peer(5, &s, 10, |_| true), None);
+        assert_eq!(ap.hedge_backup_peer(5, &s, 10, |_| true), Some(3));
+        assert!(ap.claim(3, 5, &mut s));
+        assert_eq!(ap.hedge_backup_peer(5, &s, 10, |_| true), None);
     }
 }
