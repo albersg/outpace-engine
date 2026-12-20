@@ -300,7 +300,7 @@ impl RepeatFilter {
             ..
         } = input;
         let base = self.held.len();
-        let data = if base == 0 {
+        let mut data = if base == 0 {
             input
         } else {
             let mut data = std::mem::take(&mut self.held);
@@ -349,13 +349,19 @@ impl RepeatFilter {
             loss.0 -= out.consumed;
         }
         self.stream_end = self.stream_end.saturating_sub(out.consumed);
-        self.held = data[out.consumed..].to_vec();
         out.bytes = match out.selected.as_slice() {
-            [all] if *all == (0..data.len()) => data,
+            [all] if *all == (0..data.len()) => {
+                debug_assert_eq!(out.consumed, data.len());
+                data
+            }
             ranges => {
                 let mut bytes = Vec::with_capacity(ranges.iter().map(Range::len).sum());
                 for range in ranges {
                     bytes.extend_from_slice(&data[range.clone()]);
+                }
+                if out.consumed < data.len() {
+                    data.drain(..out.consumed);
+                    self.held = data;
                 }
                 bytes
             }
