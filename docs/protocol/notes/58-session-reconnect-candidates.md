@@ -32,7 +32,8 @@ source addresses receive source priority; excess source announcements retain PEX
 priority within the same bound. Repeated announcements upgrade provenance but
 preserve failures and cooldowns. Invalid zero-port, unspecified, multicast and
 broadcast destinations are discarded; loopback/private peers remain usable for
-local deployments.
+local deployments, while globally routable senders may only refer globally
+routable destinations.
 
 Failures and stalled pools use a 1, 2, 4, 8-second exponential cooldown, capped at
 four seconds for priority sources. Contiguous media output resets a productive
