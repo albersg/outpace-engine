@@ -669,7 +669,11 @@ impl HlsPackager {
             }
             if let Some(packet) = result.packet {
                 self.feed_packet(st, &packet);
-            } else if ts_timing(&packet).discontinuity {
+            } else if ts_timing(&packet).discontinuity
+                && !(st.awaiting_access_point
+                    && ts_pid(&packet) != SDT_PID
+                    && (packet[3] >> 4) & 0x03 == 0b10)
+            {
                 st.deduplicate_source_marker = false;
             }
         }
@@ -732,7 +736,9 @@ impl HlsPackager {
                 let is_access_point = video_access || st.audio.is_adts_access_point(&packet);
                 let Some(prefix) = is_access_point.then(|| st.access.table_prefix()).flatten()
                 else {
-                    if duplicate_source_marker {
+                    if duplicate_source_marker
+                        && !(ts_pid(&packet) != SDT_PID && (packet[3] >> 4) & 0x03 == 0b10)
+                    {
                         st.deduplicate_source_marker = false;
                     }
                     st.cur.drain(..packet_offset + TS_PACKET);
@@ -4035,5 +4041,104 @@ mod tests {
         let p = clean_pkg(65_536);
         p.feed(&ts[join..]);
         assert!(p.is_ready(), "a late joiner must get a complete segment");
+    }
+
+    fn adaptation_only_discontinuity(pid: u16, cc: u8) -> Vec<u8> {
+        let mut packet = vec![0xff; TS_PACKET];
+        packet[0] = 0x47;
+        packet[1] = ((pid >> 8) as u8) & 0x1f;
+        packet[2] = pid as u8;
+        packet[3] = 0x20 | (cc & 0x0f);
+        packet[4] = 183;
+        packet[5] = 0x80;
+        packet
+    }
+
+    #[test]
+    fn adaptation_only_non_sdt_discontinuity_dropped_by_audio_keeps_dedup_token() {
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&audio_pmt(&[3, 15], VIDEO_PID));
+        // Arm dedup token after PMT is settled (so result.changed does not discard it).
+        {
+            let mut st = p.state.lock().unwrap();
+            st.awaiting_access_point = true;
+            st.deduplicate_source_marker = true;
+            // Confirm PID 0x0102 (non-selected MPEG audio track) is dropped by audio filter.
+            assert!(st
+                .audio
+                .observe(adaptation_only_discontinuity(0x0102, 1).try_into().unwrap())
+                .packet
+                .is_none());
+        }
+        p.feed(&adaptation_only_discontinuity(0x0102, 1));
+        let st = p.state.lock().unwrap();
+        assert!(st.awaiting_access_point);
+        assert!(
+            st.deduplicate_source_marker,
+            "adaptation-only non-SDT discontinuity dropped by audio filter must preserve dedup token"
+        );
+    }
+
+    #[test]
+    fn adaptation_only_non_sdt_discontinuity_in_scan_keeps_dedup_token() {
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.reset_for_gap(true);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.feed(&adaptation_only_discontinuity(VIDEO_PID, 2));
+        let st = p.state.lock().unwrap();
+        assert!(st.awaiting_access_point);
+        assert!(
+            st.deduplicate_source_marker,
+            "adaptation-only non-SDT discontinuity in scan() must preserve dedup token"
+        );
+    }
+
+    #[test]
+    fn sdt_and_payload_discontinuities_clear_dedup_token() {
+        // Negative case 1: SDT adaptation-only discontinuity in scan() clears dedup token.
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.reset_for_gap(true);
+        p.feed(&adaptation_only_discontinuity(SDT_PID, 3));
+        assert!(
+            !p.state.lock().unwrap().deduplicate_source_marker,
+            "SDT discontinuity must clear dedup token"
+        );
+
+        // Negative case 2: payload-bearing (afc == 0b11) discontinuity in scan() clears dedup token.
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.reset_for_gap(true);
+        p.feed(&pcr_packet(VIDEO_PID, 0, false, true, 0));
+        assert!(
+            !p.state.lock().unwrap().deduplicate_source_marker,
+            "payload-bearing non-access-point discontinuity in scan() must clear dedup token"
+        );
+
+        // Negative case 3: payload-bearing discontinuity dropped by audio filter clears dedup token.
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&audio_pmt(&[3, 15], VIDEO_PID));
+        {
+            let mut st = p.state.lock().unwrap();
+            st.awaiting_access_point = true;
+            st.deduplicate_source_marker = true;
+            assert!(st
+                .audio
+                .observe(pcr_packet(0x0102, 0, false, true, 0).try_into().unwrap())
+                .packet
+                .is_none());
+        }
+        p.feed(&pcr_packet(0x0102, 0, false, true, 0));
+        assert!(
+            !p.state.lock().unwrap().deduplicate_source_marker,
+            "payload-bearing discontinuity dropped by audio filter must clear dedup token"
+        );
     }
 }
