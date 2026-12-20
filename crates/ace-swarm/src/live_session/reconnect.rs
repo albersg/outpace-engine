@@ -8,6 +8,9 @@ pub(super) const MAX_CANDIDATES: usize = 1024;
 // A stream normally has one source. Bound priority announcements so bad sources cannot
 // place an arbitrarily long run of timeouts in front of healthy PEX/discovery peers.
 const MAX_SOURCES: usize = 8;
+/// How long an admitted upstream that dropped without ever unchoking us or
+/// producing output stays behind other candidates before retry.
+pub(super) const CHOKED_DROP_COOLDOWN: Duration = Duration::from_secs(45);
 /// How long a peer proven to send bytes failing the source signature (#561) stays out
 /// of reconnect and refill selection.
 pub(super) const REJECTED_PEER_COOLDOWN: Duration = Duration::from_secs(120);
@@ -297,6 +300,16 @@ impl SessionCandidates {
             c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
             c.retry_after(c.retry_at);
         }
+    }
+
+    /// True when at least one other candidate is immediately ready to dial.
+    /// Checking `retry_at <= now` excludes failure backoff, `rejected_until`,
+    /// `held_until`, and in-flight `attempting()` reservations in one invariant,
+    /// so an unreachable failing peer cannot trigger cooldown on the sole live peer.
+    pub(super) fn has_ready_alternative(&self, addr: SocketAddrV4, now: Instant) -> bool {
+        self.entries
+            .iter()
+            .any(|c| c.addr != addr && c.retry_at <= now)
     }
 
     /// Full-pool exploration survives productive output, which resets ordinary refill
@@ -712,5 +725,52 @@ mod private_policy_tests {
         }
         candidates.learn(allowed, CandidateKind::Discovered);
         assert_eq!(candidates.eligible(Instant::now()), vec![allowed]);
+    }
+
+    #[test]
+    fn has_ready_alternative_excludes_cooldowns_failures_rejections_and_attempts() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let b: SocketAddrV4 = "198.51.100.2:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        let now = Instant::now();
+        assert!(!candidates.has_ready_alternative(a, now));
+
+        // Ready alternative.
+        candidates.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        assert!(candidates.has_ready_alternative(a, now));
+
+        // Explicit cooldown (held_until).
+        candidates.cool_down(b, now + Duration::from_secs(10));
+        assert!(!candidates.has_ready_alternative(a, now));
+        assert!(candidates.has_ready_alternative(a, now + Duration::from_secs(10)));
+
+        // Failure backoff (retry_at > now, held_until == None).
+        let mut failing = SessionCandidates::default();
+        failing.learn(a, CandidateKind::Pex);
+        failing.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        failing.failed(b, now);
+        assert!(!failing.has_ready_alternative(a, now));
+        assert!(failing.has_ready_alternative(a, now + Duration::from_secs(1)));
+
+        // Rejection cooldown (rejected_until).
+        let mut rejected = SessionCandidates::default();
+        rejected.learn(a, CandidateKind::Pex);
+        rejected.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        rejected.rejected(b, now);
+        assert!(!rejected.has_ready_alternative(a, now));
+        assert!(rejected.has_ready_alternative(a, now + REJECTED_PEER_COOLDOWN));
+
+        // In-flight attempt reservation (attempting).
+        let mut in_flight = SessionCandidates::default();
+        in_flight.learn(a, CandidateKind::Pex);
+        in_flight.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        in_flight.attempting(b, now + Duration::from_secs(5));
+        assert!(!in_flight.has_ready_alternative(a, now));
+        assert!(in_flight.has_ready_alternative(a, now + Duration::from_secs(5)));
     }
 }

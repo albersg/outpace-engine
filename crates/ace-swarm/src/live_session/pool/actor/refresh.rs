@@ -7,6 +7,9 @@ use crate::live_session::continuity::within_received;
 
 /// Allow new upstreams time to unchoke and deliver.
 pub(super) const MIN_UPSTREAM_TENURE: Duration = Duration::from_secs(20);
+/// Grace period before a peer that has never unchoked us or produced output may
+/// be replaced when the pool is full and another producing peer covers the cursor.
+pub(super) const CHOKED_REPLACE_GRACE: Duration = Duration::from_secs(6);
 pub(super) const EVICTION_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_EVICTION_INTERVAL: Duration = Duration::from_secs(320);
 const STRETCHED_EVICTION_INTERVALS: [Duration; 2] =
@@ -78,11 +81,17 @@ pub(super) struct UpstreamView {
     pub(super) in_flight: usize,
     /// The peer has unchoked us.
     pub(super) unchoked: bool,
+    /// The peer has ever unchoked us during this admission.
+    pub(super) ever_unchoked: bool,
     /// The peer has contributed to our contiguous output.
     pub(super) produced_output: bool,
 }
 
 impl UpstreamView {
+    pub(super) fn is_choked_zero_output(&self) -> bool {
+        !self.ever_unchoked && !self.produced_output
+    }
+
     pub(super) fn covers(self, freshness: Freshness) -> bool {
         self.covers_at(freshness.next_needed, freshness.eviction_floor())
     }
@@ -278,14 +287,19 @@ impl UpstreamRefresh {
         }
     }
 
+    fn eligible_victim(&self, now: Instant, floor: u64, peer: &UpstreamView) -> bool {
+        let tenure = now.saturating_duration_since(self.tenure_start(peer.id));
+        (peer.max_piece < floor && tenure >= MIN_UPSTREAM_TENURE)
+            || (peer.is_choked_zero_output() && tenure >= CHOKED_REPLACE_GRACE)
+    }
+
     pub(super) fn victim_lags(
         &self,
         now: Instant,
         freshness: Freshness,
         victim: &UpstreamView,
     ) -> bool {
-        victim.max_piece < freshness.eviction_floor()
-            && now.saturating_duration_since(self.tenure_start(victim.id)) >= MIN_UPSTREAM_TENURE
+        self.eligible_victim(now, freshness.eviction_floor(), victim)
     }
 
     fn tenure_start(&self, id: u64) -> Instant {
@@ -312,12 +326,10 @@ impl UpstreamRefresh {
         let floor = freshness.eviction_floor();
         let victim = peers
             .iter()
-            .filter(|peer| peer.max_piece < floor)
-            .filter(|peer| {
-                now.saturating_duration_since(self.tenure_start(peer.id)) >= MIN_UPSTREAM_TENURE
-            })
+            .filter(|peer| self.eligible_victim(now, floor, peer))
             .min_by_key(|peer| {
                 (
+                    !peer.is_choked_zero_output(),
                     peer.unchoked,
                     peer.in_flight > 0,
                     peer.max_piece,
@@ -363,5 +375,21 @@ pub(super) fn covers_for_swap(
         && (can_skip || min <= freshness.next_needed)
         && max >= freshness.next_needed.max(freshness.admission_floor())
         && max > victim_max
+        && max <= u32::MAX as u64
+}
+
+/// Check whether a probed replacement may take over a persistent choked zero-output slot.
+/// Unlike a lagging incumbent, a choked peer never unchoked to serve its advertised window,
+/// so the replacement only needs to cover the cursor and reach the admission floor.
+pub(super) fn covers_for_choked_swap(freshness: Freshness, window: &WireLivePosition) -> bool {
+    let (Ok(min), Ok(max)) = (
+        u64::try_from(window.min_piece),
+        u64::try_from(window.max_piece),
+    ) else {
+        return false;
+    };
+    min <= max
+        && min <= freshness.next_needed
+        && max >= freshness.next_needed.max(freshness.admission_floor())
         && max <= u32::MAX as u64
 }

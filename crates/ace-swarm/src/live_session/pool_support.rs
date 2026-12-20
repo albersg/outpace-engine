@@ -747,12 +747,21 @@ pub(super) async fn handle_pool_peer_loss(
     peer_count: &AtomicU32,
 ) -> bool {
     let lost_producer = peers.get(&peer_id).is_some_and(|peer| peer.produced_output);
+    let choked_zero_output = !lost_producer
+        && peers.contains_key(&peer_id)
+        && !continuity.active_peers.ever_unchoked(peer_id);
     if let Some(lost) = drop_peer_runtime(peer_id, peers, continuity) {
         crate::alog!(
             "[ace] {lost}: upstream peer lost ({reason})",
             lost = candidates.policy().log_endpoint(lost),
             reason = reason
         );
+        if choked_zero_output {
+            let now = Instant::now();
+            if candidates.has_ready_alternative(lost, now) {
+                candidates.cool_down(lost, now + reconnect::CHOKED_DROP_COOLDOWN);
+            }
+        }
         record_pool_losses(candidates, loss_count, [lost]);
         let newly_lost = advance_pool_requests(peers, continuity, chunks_per_piece).await;
         record_pool_losses(candidates, loss_count, newly_lost);
