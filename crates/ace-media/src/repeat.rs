@@ -258,7 +258,8 @@ impl RepeatFilter {
     /// stopped: the jump may land in a copy that leads back there.
     pub fn reset(&mut self) {
         let held = std::mem::take(&mut self.holding);
-        self.held.clear();
+        // Release the buffer: a held tail keeps the capacity of the input it came from.
+        self.held = Vec::new();
         self.losses.clear();
         self.stream_end = 0;
         let loss_cut = self.loss_cut.take();
@@ -300,7 +301,7 @@ impl RepeatFilter {
             ..
         } = input;
         let base = self.held.len();
-        let data = if base == 0 {
+        let mut data = if base == 0 {
             input
         } else {
             let mut data = std::mem::take(&mut self.held);
@@ -349,13 +350,26 @@ impl RepeatFilter {
             loss.0 -= out.consumed;
         }
         self.stream_end = self.stream_end.saturating_sub(out.consumed);
-        self.held = data[out.consumed..].to_vec();
         out.bytes = match out.selected.as_slice() {
-            [all] if *all == (0..data.len()) => data,
+            [all] if *all == (0..data.len()) => {
+                debug_assert_eq!(out.consumed, data.len());
+                data
+            }
             ranges => {
                 let mut bytes = Vec::with_capacity(ranges.iter().map(Range::len).sum());
                 for range in ranges {
                     bytes.extend_from_slice(&data[range.clone()]);
+                }
+                if out.consumed < data.len() {
+                    // Keep the tail in place: the buffer's capacity takes the next input
+                    // without growing again. `reset` releases it. Growth can leave more
+                    // capacity than the tail and an input need; past `MAX_HELD` it is given
+                    // back, so a held tail never keeps more than that bound allocated.
+                    data.drain(..out.consumed);
+                    if data.capacity() > MAX_HELD {
+                        data.shrink_to_fit();
+                    }
+                    self.held = data;
                 }
                 bytes
             }
