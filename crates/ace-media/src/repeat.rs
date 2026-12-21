@@ -615,8 +615,11 @@ impl RepeatFilter {
             Expect::Copy(_) | Expect::Restart
                 if hash.is_some_and(|hash| self.follow_restart(current.dts, hash)) =>
             {
-                self.leave_out(current.dts, now, out);
-                return;
+                if !self.behind.as_ref().is_some_and(|b| b.looping) {
+                    self.leave_out(current.dts, now, out);
+                    return;
+                }
+                self.forward_held(at, out);
             }
             Expect::Restart => self.forward_held(at, out),
             Expect::Copy(_) => {
@@ -651,13 +654,17 @@ impl RepeatFilter {
             return false;
         };
         let cut = behind.cut.dts;
-        let mut same = self.frames.iter().filter(|frame| {
+        let mut same = self.frames.iter().rev().filter(|frame| {
             frame.hash == Some(hash) && (0..=MAX_BACK).contains(&clock_delta(frame.dts, cut))
         });
-        // A still picture is encoded the same way every time, which proves nothing.
-        let (Some(sent), None) = (same.next(), same.next()) else {
+        let Some(sent) = same.next() else {
             return false;
         };
+        // A still picture is encoded the same way every time, which proves nothing. A loop that
+        // is shown again was sent more than once, and is followed to know that it still loops.
+        if !behind.looping && same.next().is_some() {
+            return false;
+        }
         let shift = dts.wrapping_sub(sent.dts);
         let to_new_clock = |dts: &mut u64| *dts = dts.wrapping_add(shift) & CLOCK_MASK;
         to_new_clock(&mut behind.cut.dts);
@@ -689,7 +696,13 @@ impl RepeatFilter {
         let ahead = clock_delta(behind.cut.dts, dts);
         let skipping = behind.skipping.is_some();
         let (damaged, in_cut) = (behind.damaged, behind.in_cut);
-        let unknown = if is_restart(ahead) && !behind.forwarded && !behind.looping {
+        if self
+            .repeating_since
+            .is_some_and(|since| now.saturating_duration_since(since) > MAX_SKIPPING)
+        {
+            behind.looping = true;
+        }
+        let unknown = if is_restart(ahead) && !behind.forwarded {
             Expect::Restart
         } else {
             Expect::New
@@ -707,12 +720,6 @@ impl RepeatFilter {
                 self.behind = None;
             }
             return Expect::New;
-        }
-        if self
-            .repeating_since
-            .is_some_and(|since| now.saturating_duration_since(since) > MAX_SKIPPING)
-        {
-            behind.looping = true;
         }
         let sent = if ahead == 0 && skipping {
             return Expect::Cut;

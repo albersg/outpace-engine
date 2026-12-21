@@ -613,6 +613,13 @@ fn replay_capture() {
     }
 }
 
+/// Audio and video packets without their continuity counters.
+fn uncounted(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut packets: Vec<_> = media(bytes).into_iter().map(<[u8]>::to_vec).collect();
+    packets.iter_mut().for_each(|p| p[3] &= 0xf0);
+    packets
+}
+
 /// Audio and video packets only.
 fn media(bytes: &[u8]) -> Vec<&[u8]> {
     let packets = bytes.chunks(PKT);
@@ -753,6 +760,7 @@ fn every_restarted_clock_in_one_read_is_announced() {
         ]
         .concat();
         assert_eq!(unmark(&mut got.bytes, &want).len(), 2, "reads of {chunk}");
+        assert!(uncounted(&got.bytes) == uncounted(&aligned(&want)));
         assert_eq!(got.skipped.len(), 2);
         assert!(got.gaps.is_empty());
     }
@@ -768,7 +776,7 @@ fn a_clock_that_restarts_again_within_the_copy_is_followed() {
     let mut got = run(&raw);
     let want = [&a[..], &new].concat();
     assert_eq!(unmark(&mut got.bytes, &want).len(), 1);
-    assert_eq!(media(&got.bytes).len(), media(&aligned(&want)).len());
+    assert!(uncounted(&got.bytes) == uncounted(&aligned(&want)));
     assert!(got.gaps.is_empty());
     assert_eq!(got.skipped.len(), 1);
     // New video on another clock ends the copy as before.
@@ -784,5 +792,24 @@ fn an_adaptation_field_longer_than_the_packet_has_no_clock() {
     for (length, clock) in [(6, false), (7, true), (183, true), (184, false)] {
         packet[3..6].copy_from_slice(&[0x30, length, 0x10]);
         assert_eq!(has_pcr(&packet), clock, "{length}");
+    }
+}
+
+#[test]
+fn a_loop_that_restarts_its_clock_is_shown_again_after_a_while() {
+    // Ten seconds of video, or one frame, sent over and over with another clock each time.
+    for (frames, loops) in [(0..250, 20), (50..51, 3_000)] {
+        let part = |n: u64, frames| Source::new(1).frames(frames, (n % 2) * 1_000 * 90_000);
+        let first = Source::new(1).frames(0..250, 2_000 * 90_000);
+        let seconds = (frames.end - frames.start) as f64 / 25.0;
+        let one = part(0, frames.clone()).len();
+        let again: Vec<u8> = (0..loops).flat_map(|n| part(n, frames.clone())).collect();
+        let raw = [&first[..], &again].concat();
+        let got = run_at(&raw, PKT * 4, |at| {
+            Duration::from_secs_f64(at.saturating_sub(first.len()) as f64 / one as f64 * seconds)
+        });
+        let shown = (got.bytes.len() - first.len()) as f64 / one as f64 * seconds;
+        let left_out = loops as f64 * seconds - shown;
+        assert!((29.0..45.0).contains(&left_out), "{left_out} s left out");
     }
 }
