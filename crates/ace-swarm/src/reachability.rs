@@ -80,18 +80,42 @@ pub fn cross_check_ips(observed: Option<IpAddr>, mapped: Option<IpAddr>) -> Cros
     }
 }
 
+/// Most distinct `yourip` addresses the tally keeps. Any peer can report any address, so without
+/// a cap a long-running engine facing lying peers would grow the map forever, and `GET /engine`
+/// scans it under the monitor's lock on every poll. An honest swarm reports one or two
+/// addresses, so the cap never touches it.
+const YOURIP_TALLY_CAP: usize = 16;
+
 #[derive(Debug, Default)]
 struct YourIpTally {
     counts: HashMap<IpAddr, u64>,
+    /// Every observation, including those of addresses later evicted from `counts`.
     total: u64,
     last: Option<IpAddr>,
 }
 
 impl YourIpTally {
     fn observe(&mut self, ip: IpAddr) {
+        if !self.counts.contains_key(&ip) && self.counts.len() >= YOURIP_TALLY_CAP {
+            self.evict_least_reported();
+        }
         *self.counts.entry(ip).or_insert(0) += 1;
         self.total += 1;
         self.last = Some(ip);
+    }
+
+    /// Drop the address with the fewest reports to make room for a new one. The most recently
+    /// seen address is kept on a tie, mirroring [`YourIpTally::best`], so a corroborated address
+    /// is never the one to go while a less-reported one remains.
+    fn evict_least_reported(&mut self) {
+        let victim = self
+            .counts
+            .iter()
+            .min_by_key(|(ip, &count)| (count, Some(**ip) == self.last))
+            .map(|(&ip, _)| ip);
+        if let Some(ip) = victim {
+            self.counts.remove(&ip);
+        }
     }
 
     fn best(&self) -> Option<ObservedIp> {
@@ -256,6 +280,38 @@ mod tests {
         assert_eq!(obs.ip, ip(203, 0, 113, 7));
         assert_eq!(obs.agreeing, 3);
         assert_eq!(obs.total, 4);
+    }
+
+    #[test]
+    fn yourip_tally_stays_bounded_and_keeps_the_corroborated_address() {
+        let m = ReachabilityMonitor::new();
+        let honest = ip(203, 0, 113, 7);
+        m.observe_yourip(honest);
+        m.observe_yourip(honest);
+        // Many peers each lie with a different address: far more than the cap.
+        let liars = 4 * YOURIP_TALLY_CAP as u32;
+        for n in 0..liars {
+            m.observe_yourip(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)));
+            assert!(m.yourip.lock().unwrap().counts.len() <= YOURIP_TALLY_CAP);
+        }
+        assert_eq!(m.yourip.lock().unwrap().counts.len(), YOURIP_TALLY_CAP);
+        let obs = m.observed().unwrap();
+        assert_eq!(obs.ip, honest);
+        assert_eq!(obs.agreeing, 2);
+        assert_eq!(obs.total, 2 + u64::from(liars));
+    }
+
+    #[test]
+    fn a_full_yourip_tally_still_counts_an_address_it_already_holds() {
+        let m = ReachabilityMonitor::new();
+        for n in 0..YOURIP_TALLY_CAP as u32 {
+            m.observe_yourip(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)));
+        }
+        let first = IpAddr::V4(Ipv4Addr::from(0x0a00_0000));
+        m.observe_yourip(first);
+        assert_eq!(m.yourip.lock().unwrap().counts.len(), YOURIP_TALLY_CAP);
+        assert_eq!(m.observed().unwrap().ip, first);
+        assert_eq!(m.observed().unwrap().agreeing, 2);
     }
 
     #[test]
