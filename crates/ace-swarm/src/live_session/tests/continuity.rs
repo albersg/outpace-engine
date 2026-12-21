@@ -1230,7 +1230,7 @@ fn peer_chunk_times_stay_bounded_between_sweeps() {
     }
     assert_eq!(c.chunk_at.len(), 64, "the oldest are forgotten");
     assert_eq!(
-        c.chunk_at.last().map(|e| e.0),
+        c.chunk_at.back().map(|e| e.0),
         Some(299),
         "the newest is kept"
     );

@@ -3,6 +3,9 @@ use super::*;
 /// How many `(piece, peer)` chunk times are kept: about one piece per admitted peer. Past it the
 /// oldest is forgotten, which at worst asks a piece again as before.
 const CHUNK_CLOCKS: usize = 64;
+/// How many of the newest chunk times a chunk looks through for its own entry: about one per
+/// peer sending at once.
+const CHUNK_CLOCK_SEARCH: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResumeCursor {
@@ -217,7 +220,7 @@ impl Continuity {
                 #[cfg(test)]
                 contribution_observer: None,
                 requested_at: HashMap::new(),
-                chunk_at: Vec::new(),
+                chunk_at: std::collections::VecDeque::with_capacity(CHUNK_CLOCKS),
                 solo_high_water: BTreeMap::new(),
                 hedged_cursor: None,
                 next_needed_since: EffectiveInstant(now),
@@ -512,25 +515,31 @@ impl Continuity {
     /// stale. A piece below `piece` that the peer holds gets nothing from this chunk: a peer
     /// that keeps sending other pieces may never send it. Output alone no longer decides either.
     pub(super) fn note_peer_chunk(&mut self, peer_id: u64, piece: u64, now: EffectiveInstant) {
-        // The piece being received is nearly always the newest entry. An older entry moves to
-        // the end, so the list stays in order of last chunk and a full list forgets the peer
-        // and piece that went quiet longest.
-        match self
+        // The piece being received is nearly always the newest entry, and otherwise one of the
+        // few that the other admitted peers are sending. Only those are searched, so a chunk
+        // costs a few comparisons. A renewed entry moves to the back, so the list stays in
+        // order of last chunk and a full list forgets the entry quiet longest. An older copy
+        // of an entry renewed after it left the searched tail is only forgotten sooner.
+        if let Some(newest) = self
             .chunk_at
-            .iter()
-            .rposition(|entry| entry.0 == piece && entry.1 == peer_id)
+            .back_mut()
+            .filter(|newest| newest.0 == piece && newest.1 == peer_id)
         {
-            Some(last) if last + 1 == self.chunk_at.len() => self.chunk_at[last].2 = now,
-            Some(older) => {
-                self.chunk_at.remove(older);
-                self.chunk_at.push((piece, peer_id, now));
+            newest.2 = now;
+        } else {
+            let older = self
+                .chunk_at
+                .iter()
+                .rev()
+                .take(CHUNK_CLOCK_SEARCH)
+                .position(|entry| entry.0 == piece && entry.1 == peer_id);
+            if let Some(back) = older {
+                let at = self.chunk_at.len() - 1 - back;
+                self.chunk_at.remove(at);
+            } else if self.chunk_at.len() >= CHUNK_CLOCKS {
+                self.chunk_at.pop_front();
             }
-            None => {
-                if self.chunk_at.len() >= CHUNK_CLOCKS {
-                    self.chunk_at.remove(0);
-                }
-                self.chunk_at.push((piece, peer_id, now));
-            }
+            self.chunk_at.push_back((piece, peer_id, now));
         }
         // A restarted solo piece's new owner first sends again what an earlier owner sent.
         let replay = !self.solo_high_water.is_empty()

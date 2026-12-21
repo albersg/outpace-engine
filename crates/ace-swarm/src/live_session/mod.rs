@@ -790,7 +790,7 @@ pub(super) struct Continuity {
     /// (#824). Capped, and pruned of entries older than the request timeout on every timeout
     /// sweep. An entry outlives the cursor passing its piece: the pieces queued behind it are
     /// still on their way.
-    chunk_at: Vec<(u64, u64, EffectiveInstant)>,
+    chunk_at: std::collections::VecDeque<(u64, u64, EffectiveInstant)>,
     /// For each solo piece restarted after its owner went silent or left, the most distinct
     /// chunks any owner had delivered before its bytes were discarded. The next owner sends
     /// that prefix again; until it goes past this mark its chunks are not new progress for
