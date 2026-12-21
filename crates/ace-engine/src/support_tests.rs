@@ -774,3 +774,143 @@ async fn stale_permanent_error_does_not_disable_newer_service_start() {
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 }
+
+fn eight(prefix: &str) -> SupportSources {
+    let map: serde_json::Map<_, _> = (0..8)
+        .map(|n| (format!("s{n}"), format!("local:{prefix}{n}").into()))
+        .collect();
+    SupportSources::parse(Some(&serde_json::Value::Object(map).to_string())).unwrap()
+}
+
+fn epochs(service: &SupportService) -> Vec<(String, u64)> {
+    service
+        .status()
+        .into_iter()
+        .map(|status| (status.name, status.epoch))
+        .collect()
+}
+
+/// A full set of declarations can be replaced by another full set, and a refused one changes
+/// none of them.
+#[tokio::test]
+async fn a_full_set_is_replaced_whole_and_a_refused_set_changes_nothing() {
+    let provider = Arc::new(RejectingProvider(0.into()));
+    let mut registry = ProviderRegistry::new();
+    registry.register(provider.clone());
+    let manager = StreamManager::with_session_limit(registry, 8);
+    let service = SupportService::new(manager.clone(), Default::default());
+    service.apply(&eight("a")).await.unwrap();
+    assert_eq!(
+        epochs(&service),
+        (0..8).map(|n| (format!("s{n}"), 1)).collect::<Vec<_>>()
+    );
+    service.apply(&eight("b")).await.unwrap();
+    let changed = epochs(&service);
+    assert_eq!(
+        changed,
+        (0..8).map(|n| (format!("s{n}"), 2)).collect::<Vec<_>>()
+    );
+
+    let refused = SupportSources::parse(Some(r#"{"s0":"local:c0","s1":"local:reject"}"#)).unwrap();
+    assert!(service.apply(&refused).await.is_err());
+    assert_eq!(epochs(&service), changed);
+    // A ninth declaration never gets this far: the property refuses it.
+    let nine: serde_json::Map<_, _> = (0..9)
+        .map(|n| (format!("s{n}"), format!("local:b{n}").into()))
+        .collect();
+    assert!(SupportSources::parse(Some(&serde_json::Value::Object(nine).to_string())).is_err());
+    // Stopping to none leaves room for eight others.
+    service.apply(&SupportSources::default()).await.unwrap();
+    assert!(service.status().is_empty());
+    service.apply(&eight("d")).await.unwrap();
+    assert_eq!(service.count(), 8);
+    assert!(service.shutdown().await);
+    assert!(manager.shutdown().await);
+}
+
+/// A declaration a reload retired starts no new open, even while its worker still runs.
+#[tokio::test]
+async fn a_retired_declaration_starts_nothing() {
+    let provider = Arc::new(RejectingProvider(0.into()));
+    let mut registry = ProviderRegistry::new();
+    registry.register(provider.clone());
+    let manager = StreamManager::with_session_limit(registry, 2);
+    let old = manager.register_support("ace", "local:old").await.unwrap();
+    let epoch = old.intent().epoch;
+    manager
+        .register_supports("ace", &[("local:new", None)], std::slice::from_ref(&old))
+        .await
+        .unwrap();
+    let started = manager.acquire_declared_support(&old, epoch).await;
+    assert_eq!(
+        started.err().map(|failure| failure.kind),
+        Some(StartFailureKind::Cancelled)
+    );
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert!(manager.shutdown().await);
+}
+
+/// A source whose cleanup waits until the test lets it finish.
+struct SlowStop(Arc<(tokio::sync::Notify, tokio::sync::Notify)>);
+#[async_trait]
+impl TsSource for SlowStop {
+    async fn next(&mut self) -> Option<bytes::Bytes> {
+        std::future::pending().await
+    }
+    async fn shutdown(&mut self) {
+        self.0 .0.notify_one();
+        self.0 .1.notified().await;
+    }
+    fn stats(&self) -> crate::provider::SourceStats {
+        Default::default()
+    }
+}
+struct SlowStopProvider(Arc<(tokio::sync::Notify, tokio::sync::Notify)>);
+#[async_trait]
+impl StreamProvider for SlowStopProvider {
+    fn network(&self) -> &'static str {
+        "ace"
+    }
+    async fn open(&self, _: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        Ok(Box::new(SlowStop(self.0.clone())))
+    }
+}
+
+/// Shutdown while a reload waits for the source it replaces: the replacement that never
+/// started is not shown, from the moment the reload is given up, and the service tells that
+/// the change was cut short.
+#[tokio::test]
+async fn a_replacement_cut_short_by_shutdown_is_not_shown() {
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(SlowStopProvider(gate.clone())));
+    let manager = StreamManager::with_session_limit(registry, 2);
+    let service = SupportService::new(manager.clone(), Default::default());
+    let declare = |id: &str| {
+        SupportSources::parse(Some(&serde_json::json!({ "only": id }).to_string())).unwrap()
+    };
+    service.apply(&declare("local:first")).await.unwrap();
+    assert!(settle(&service, SupportState::Running, 1).await);
+    let applying = tokio::spawn({
+        let service = service.clone();
+        let next = declare("local:second");
+        async move { service.apply(&next).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .unwrap();
+    // While it waits, the replacement is shown as starting.
+    assert_eq!(service.status()[0].state, SupportState::Starting);
+    // The reload is given up, as a shutdown does, before the service itself stops.
+    applying.abort();
+    assert!(applying.await.unwrap_err().is_cancelled());
+    assert!(service.status().is_empty(), "{:?}", service.status());
+    assert!(service.replacing());
+    let stopping = tokio::spawn({
+        let service = service.clone();
+        async move { service.shutdown().await }
+    });
+    gate.1.notify_one();
+    stopping.await.unwrap();
+    assert!(manager.shutdown().await);
+}

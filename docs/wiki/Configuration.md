@@ -29,7 +29,8 @@ at the next start.
   timeshift budget, the VOD disk reserve, the discovery and broadcast policy such as catalog
   hosts, resolvers and the non-global opt-ins, and `OUTPACE_SEED_DEBUG`).
   Changes to the listeners (the HTTP, RTMP, SRT, peer and relay addresses and their settings, and
-  port mapping) wait for [`POST /engine/reload`](Properties#reloading), and every other change for
+  port mapping) and (edge) the declared pull and support sources wait for
+  [`POST /engine/reload`](Properties#reloading), and every other change for
   the next start. [Properties](Properties#what-takes-effect-at-once) lists them. The
   [Property Reference](Property-Reference) marks each property `now`, `reload` or `restart`.
   `POST /properties/save` writes those changes to the config file, so they apply after a
@@ -331,7 +332,7 @@ See [Broadcasting](Broadcasting).
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
 | `OUTPACE_BROADCAST_OPTIONS`<br>`broadcast.options` | `{}` | JSON object, at most 64 names and 262144 bytes | all | Per-broadcast title, bitrate, piece size, quality and categories, applied when a broadcast identity is created. From v1.5.0, also `register`, which opts one broadcast into catalog registration when it is created or resumed (ignored in private peer mode). |
-| `OUTPACE_BROADCAST_SOURCES`<br>`broadcast.sources` | `{}` | JSON object, at most 64 names and 256 KiB | all | HTTP(S) MPEG-TS sources to pull from and broadcast at startup. URLs can contain tokens, so treat this as a secret. An explicitly empty value is an error. |
+| `OUTPACE_BROADCAST_SOURCES`<br>`broadcast.sources` | `{}` | JSON object, at most 64 names and 256 KiB | all | HTTP(S) MPEG-TS sources to pull from and broadcast at startup. (edge) A change applies with a [reload](Broadcasting#changing-declared-sources). URLs can contain tokens, so treat this as a secret. An explicitly empty value is an error. |
 | `OUTPACE_BROADCAST_CATALOG_REGISTER`<br>`broadcast.catalog_register` | `false` | boolean | 1.3.0 | Register each public broadcast with the AceStream catalog, as the original engine does, so its catalog `acestream://` id plays on stock clients. Sends the transport descriptor to the catalog operator. Ignored in private peer mode. When off, broadcasts can still opt in one at a time (from v1.5.0): `outpace broadcast <name> --register`, `POST /broadcast/<name>/register` or a profile's `register` key. Turning the flag off doesn't clear such a saved choice. See [Broadcasting](Broadcasting#registering-with-the-acestream-catalog). |
 | `OUTPACE_BROADCAST_KEY_NAMES`<br>`broadcast.key_names` | `false` | boolean | 1.5.0 | Give every broadcast a self-certifying `key:` name, published in the BitTorrent DHT and kept across restarts. The ed25519 seed is created as `key-name.ed25519` in the data directory (owner-only) on first use; an unreadable or world-readable seed stops startup. (edge) Turned on over `PATCH /properties`, it loads the seed then. A seed it cannot load is logged as `[keyname] key names stay off` instead, and tried again at the next change to `broadcast.key_names` or `broadcast.options`. Ignored in private peer mode. When off, broadcasts can still opt in one at a time: `outpace broadcast <name> --key-name` or a profile's `key_name`/`key_label`. See [Broadcasting](Broadcasting#key-names). |
 | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`<br>`broadcast.sources_allow_non_global` | off | exact `1` | all | Let broadcast pull sources use private, loopback, CGNAT and IPv6 ULA addresses. Link-local and cloud-metadata addresses stay blocked. |
@@ -597,7 +598,7 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_SUPPORT_SOURCES`<br>`support.sources` | unset (off) | JSON object `{"name":"selector"}`, at most 8 entries and 64 KiB | all | Live streams to keep running and seeding with no viewer. Requires inbound serving and seeding. See [Support Sources and Operations](Support-Sources-and-Operations). |
+| `OUTPACE_SUPPORT_SOURCES`<br>`support.sources` | unset (off) | JSON object `{"name":"selector"}`, at most 8 entries and 64 KiB | all | Live streams to keep running and seeding with no viewer. Requires inbound serving and seeding. (edge) A change applies with a [reload](Support-Sources-and-Operations#changing-the-declarations). See [Support Sources and Operations](Support-Sources-and-Operations). |
 
 ## AceStream compatibility API
 

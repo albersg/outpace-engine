@@ -80,8 +80,9 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Keep media tests enabled without letting cloud-mirror downloads consume
-      # the whole test job. The helper uses scoped signed Canonical sources first and
-      # falls back to the kernel.org mirror only when the Canonical index fails.
+      # the whole test job. The helper uses scoped signed Canonical sources first,
+      # falls back to the kernel.org mirror when the Canonical index fails, and
+      # retries a failed package download once from a fresh index.
       - name: Install ffmpeg
         timeout-minutes: 7
         run: python3 tools/ci/install_media_tools.py

@@ -271,13 +271,36 @@ impl StreamManager {
         network: &str,
         id: &str,
     ) -> Result<Arc<crate::support_control::SupportControl>, ProviderError> {
-        let id = &*self.canonical_id(network, id);
-        if id.is_empty() || id.len() > 8192 {
-            return Err(ProviderError::Backend(
-                "invalid support registration".into(),
-            ));
+        let mut controls = self.register_supports(network, &[(id, None)], &[]).await?;
+        Ok(controls.remove(0))
+    }
+
+    /// The stream a declaration of `id` supports.
+    pub(crate) fn support_key(&self, network: &str, id: &str) -> StreamKey {
+        (network.into(), self.canonical_id(network, id).into_owned())
+    }
+
+    /// Register every `(id, first epoch)` of `declared` in place of `replaced`, or change
+    /// nothing. The replaced controls keep working until their workers have cleaned up.
+    pub(crate) async fn register_supports(
+        &self,
+        network: &str,
+        declared: &[(&str, Option<&Arc<crate::support_control::SupportControl>>)],
+        replaced: &[Arc<crate::support_control::SupportControl>],
+    ) -> Result<Vec<Arc<crate::support_control::SupportControl>>, ProviderError> {
+        let mut registered = Vec::with_capacity(declared.len());
+        for &(id, _) in declared {
+            let key = self.support_key(network, id);
+            if key.1.is_empty() || key.1.len() > 8192 {
+                return Err(ProviderError::Backend(
+                    "invalid support registration".into(),
+                ));
+            }
+            self.check_openable(network, &key.1)?;
+            registered.push(Arc::new(crate::support_control::SupportControl::new(
+                key, 1,
+            )));
         }
-        self.check_openable(network, id)?;
         let _finalizing = self.hls_finalization.lock().await;
         if self
             .shutting_down
@@ -287,15 +310,24 @@ impl StreamManager {
         }
         let mut controls = self.support_controls.lock().unwrap();
         controls.retain(|control| control.strong_count() > 0);
-        if controls.len() >= 8 {
+        let others = controls.iter().filter_map(Weak::upgrade).filter(|control| {
+            !control.is_retired() && !replaced.iter().any(|other| Arc::ptr_eq(other, control))
+        });
+        if others.count() + registered.len() > 8 {
             return Err(ProviderError::CapacityExhausted);
         }
-        let control = Arc::new(crate::support_control::SupportControl::new((
-            network.into(),
-            id.into(),
-        )));
-        controls.push(Arc::downgrade(&control));
-        Ok(control)
+        for control in replaced {
+            control.retire();
+        }
+        // Under the lock every running change takes, so a change to the old declaration made
+        // before this point is continued and none can follow it.
+        for (control, (_, previous)) in registered.iter().zip(declared) {
+            if let Some(previous) = previous {
+                control.continue_from(previous);
+            }
+        }
+        controls.extend(registered.iter().map(Arc::downgrade));
+        Ok(registered)
     }
 
     /// Explicit declaration control; ordinary viewer starts never call this.
@@ -308,6 +340,8 @@ impl StreamManager {
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
+            // A replaced declaration's intent is frozen: its successor continued its epochs.
+            || control.is_retired()
             || !self
                 .support_controls
                 .lock()
@@ -329,6 +363,8 @@ impl StreamManager {
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
+            // A replaced declaration's intent is frozen: its successor continued its epochs.
+            || control.is_retired()
             || !self
                 .support_controls
                 .lock()
@@ -348,7 +384,8 @@ impl StreamManager {
             let Some(control) = registered.upgrade() else {
                 return false;
             };
-            if key.is_none_or(|key| *key == control.key) {
+            // A replaced declaration's intent stays frozen at the epoch its successor continued.
+            if key.is_none_or(|key| *key == control.key) && !control.is_retired() {
                 control.set_running(false);
             }
             true
@@ -1205,6 +1242,17 @@ impl StreamManager {
                 };
                 return Ok(acquire(s.clone()));
             }
+        }
+        // The declaration can have been stopped or retired while this waited for the map; from
+        // here to the open nothing waits.
+        if support
+            .as_ref()
+            .is_some_and(|attempt| attempt.current().is_none())
+        {
+            return Err(ProviderStartFailure::new(
+                StartFailureKind::Cancelled,
+                ProviderError::NotFound,
+            ));
         }
         let provider = self.registry.get(network).ok_or_else(|| {
             ProviderStartFailure::new(StartFailureKind::Cancelled, ProviderError::NotFound)

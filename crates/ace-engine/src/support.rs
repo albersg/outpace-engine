@@ -1,7 +1,7 @@
 //! Owned autonomous support supervision; status never contains source selectors.
 use crate::start_failure::StartFailureKind;
 use crate::{
-    manager::{CleanupTracker, StreamManager, WorkerControl},
+    manager::{wait_cleanup, CleanupTracker, StreamManager, WorkerControl},
     provider::ProviderError,
     session::StreamSession,
     support_config::SupportSources,
@@ -78,123 +78,235 @@ struct Entry {
     cleanup_failed: AtomicBool,
     live: StdMutex<Option<LiveSession>>,
 }
+impl Entry {
+    fn new(name: &str, control: Arc<SupportControl>) -> Self {
+        let (status, _) = watch::channel(SupportStatus {
+            name: name.into(),
+            epoch: control.intent().epoch,
+            state: SupportState::Starting,
+            reason: None,
+            attempts: 0,
+            downloaded: 0,
+            retry_ms: 0,
+            transition_pending: false,
+            traffic: SupportTraffic::default(),
+        });
+        Self {
+            control,
+            status,
+            cleanup_failed: AtomicBool::new(false),
+            live: StdMutex::new(None),
+        }
+    }
+
+    /// The last published status, corrected for what changed since.
+    fn status(&self) -> SupportStatus {
+        let mut status = self.status.borrow().clone();
+        let intent = self.control.intent();
+        if self.cleanup_failed.load(Ordering::Acquire) {
+            status.state = SupportState::Error;
+            status.reason = Some("cleanup_unconfirmed");
+            status.epoch = intent.epoch;
+        } else if status.epoch != intent.epoch {
+            status.epoch = intent.epoch;
+            status.state = if intent.running {
+                SupportState::Starting
+            } else {
+                SupportState::Stopped
+            };
+            status.reason = Some("transition_pending");
+            status.transition_pending = true;
+        }
+        status
+    }
+}
 pub struct SupportService {
     manager: Arc<StreamManager>,
     seed_registry: SeedRegistry,
-    entries: BTreeMap<String, Arc<Entry>>,
-    workers: StdMutex<Vec<WorkerControl>>,
+    /// The running declarations, by name. Replaced by [`Self::apply`] only.
+    entries: StdMutex<BTreeMap<String, Arc<Entry>>>,
+    workers: StdMutex<BTreeMap<String, WorkerControl>>,
     cleanup: CleanupTracker,
     admission: Mutex<()>,
     closed: AtomicBool,
     failed: Arc<AtomicBool>,
+    /// An [`Self::apply`] has stopped the sources it replaces and not yet started the new ones.
+    replacing: AtomicBool,
 }
+/// How long [`SupportService::apply`] waits for the sources it stops before it starts the new
+/// ones. Their cleanup goes on afterwards, and shutdown still joins it.
+const RETIRE_GRACE: Duration = crate::broadcast::CLEANUP_GRACE;
+
 impl SupportService {
+    /// A service without declarations, which runs no task.
+    pub fn new(manager: Arc<StreamManager>, seed_registry: SeedRegistry) -> Arc<Self> {
+        Arc::new(Self {
+            manager,
+            seed_registry,
+            entries: StdMutex::default(),
+            workers: StdMutex::default(),
+            cleanup: CleanupTracker::default(),
+            admission: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            failed: Arc::new(AtomicBool::new(false)),
+            replacing: AtomicBool::new(false),
+        })
+    }
+
     pub async fn spawn(
         manager: Arc<StreamManager>,
         sources: &SupportSources,
         seed_registry: SeedRegistry,
     ) -> Result<Arc<Self>, ProviderError> {
-        let mut entries = BTreeMap::new();
-        for (name, id) in sources.iter() {
-            let control = manager.register_support("ace", id).await?;
-            let (status, _) = watch::channel(SupportStatus {
-                name: name.into(),
-                epoch: control.intent().epoch,
-                state: SupportState::Starting,
-                reason: None,
-                attempts: 0,
-                downloaded: 0,
-                retry_ms: 0,
-                transition_pending: false,
-                traffic: SupportTraffic::default(),
-            });
-            entries.insert(
-                name.into(),
-                Arc::new(Entry {
-                    control,
-                    status,
-                    cleanup_failed: AtomicBool::new(false),
-                    live: StdMutex::new(None),
-                }),
-            );
-        }
-        let service = Arc::new(Self {
-            manager,
-            seed_registry,
-            entries,
-            workers: StdMutex::new(Vec::new()),
-            cleanup: CleanupTracker::default(),
-            admission: Mutex::new(()),
-            closed: AtomicBool::new(false),
-            failed: Arc::new(AtomicBool::new(false)),
-        });
-        for entry in service.entries.values() {
-            let manager = service.manager.clone();
-            let entry = entry.clone();
-            let failed = service.failed.clone();
-            let worker = service.cleanup.spawn(move |cancel| async move {
-                let result = std::panic::AssertUnwindSafe(run(
-                    manager.clone(),
-                    entry.clone(),
-                    failed.clone(),
-                    cancel,
-                ))
-                .catch_unwind()
-                .await;
-                if result.is_err() {
-                    // A dropped logical pin is not proof of completed source cleanup.
-                    // Keep the manager owner and expose the uncertainty; never restart.
-                    fault(&entry, &failed);
-                    let _ = manager.set_support_running(&entry.control, false).await;
-                    let attempts = entry.status.borrow().attempts;
-                    publish(
-                        &entry,
-                        entry.control.intent().epoch,
-                        SupportState::Error,
-                        Some("cleanup_unconfirmed"),
-                        attempts,
-                        0,
-                    );
-                    crate::alog!("[support] worker failed; cleanup is unconfirmed");
-                }
-            });
-            service.workers.lock().unwrap().push(worker);
-        }
+        let service = Self::new(manager, seed_registry);
+        service.apply(sources).await?;
         Ok(service)
     }
+
+    /// Run exactly the declarations of `sources`: start the new ones, stop the removed ones and
+    /// restart the ones whose selector changed. The others are not touched, so one stopped by
+    /// hand stays stopped. On an error nothing has changed. One call at a time; dropping the
+    /// future is safe only when [`Self::shutdown`] follows.
+    pub(crate) async fn apply(&self, sources: &SupportSources) -> Result<(), ProviderError> {
+        let (started, mut stopped) = {
+            let _admission = self.admission.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(ProviderError::NotFound);
+            }
+            let current = self.entries.lock().unwrap().clone();
+            let declared: BTreeMap<&str, &str> = sources.iter().collect();
+            let keeps = |name: &str, entry: &Entry| {
+                declared
+                    .get(name)
+                    .is_some_and(|id| self.manager.support_key("ace", id) == entry.control.key)
+            };
+            let (kept, retired): (BTreeMap<_, _>, BTreeMap<_, _>) = current
+                .into_iter()
+                .partition(|(name, entry)| keeps(name, entry));
+            let (names, ids): (Vec<&str>, Vec<(&str, _)>) = declared
+                .iter()
+                .filter(|(name, _)| !kept.contains_key(**name))
+                .map(|(&name, &id)| {
+                    // Its epochs continue those of the declaration it replaces.
+                    (name, (id, retired.get(name).map(|old| &old.control)))
+                })
+                .unzip();
+            let replaced: Vec<_> = retired
+                .values()
+                .map(|entry| entry.control.clone())
+                .collect();
+            let controls = self
+                .manager
+                .register_supports("ace", &ids, &replaced)
+                .await?;
+            let started: Vec<Arc<Entry>> = names
+                .into_iter()
+                .zip(controls)
+                .map(|(name, control)| Arc::new(Entry::new(name, control)))
+                .collect();
+            let mut entries = kept;
+            entries.extend(
+                started
+                    .iter()
+                    .map(|entry| (entry.status.borrow().name.clone(), entry.clone())),
+            );
+            *self.entries.lock().unwrap() = entries;
+            let mut workers = self.workers.lock().unwrap();
+            // Dropping a worker's control cancels it and hands its join to the coordinator.
+            let stopped: Vec<_> = retired
+                .keys()
+                .filter_map(|name| workers.remove(name))
+                .map(|worker| worker.completion_receiver())
+                .collect();
+            self.replacing.store(!stopped.is_empty(), Ordering::Release);
+            (started, stopped)
+        };
+        // Until their workers start, the new declarations are shown only while this call runs:
+        // an error or a cancelled reload takes them out again at once.
+        let mut unstarted = Unstarted {
+            service: self,
+            entries: started.clone(),
+        };
+        // The new sources may need the session slots of the old ones. Not under the lock:
+        // commands and shutdown must not wait for a slow cleanup.
+        let retired = futures::future::join_all(stopped.iter_mut().map(wait_cleanup));
+        if tokio::time::timeout(RETIRE_GRACE, retired).await.is_err() {
+            crate::alog!("[support] a stopped source is still cleaning up");
+        }
+        let _admission = self.admission.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ProviderError::NotFound);
+        }
+        unstarted.entries.clear();
+        for entry in started {
+            self.start_worker(entry);
+        }
+        self.replacing.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn start_worker(&self, entry: Arc<Entry>) {
+        let name = entry.status.borrow().name.clone();
+        let manager = self.manager.clone();
+        let failed = self.failed.clone();
+        let worker = self.cleanup.spawn(move |cancel| async move {
+            let result = std::panic::AssertUnwindSafe(run(
+                manager.clone(),
+                entry.clone(),
+                failed.clone(),
+                cancel,
+            ))
+            .catch_unwind()
+            .await;
+            if result.is_err() {
+                // A dropped logical pin is not proof of completed source cleanup.
+                // Keep the manager owner and expose the uncertainty; never restart.
+                fault(&entry, &failed);
+                let _ = manager.set_support_running(&entry.control, false).await;
+                let attempts = entry.status.borrow().attempts;
+                publish(
+                    &entry,
+                    entry.control.intent().epoch,
+                    SupportState::Error,
+                    Some("cleanup_unconfirmed"),
+                    attempts,
+                    0,
+                );
+                crate::alog!("[support] worker failed; cleanup is unconfirmed");
+            }
+        });
+        self.workers.lock().unwrap().insert(name, worker);
+    }
+
+    fn entry(&self, name: &str) -> Option<Arc<Entry>> {
+        self.entries.lock().unwrap().get(name).cloned()
+    }
+
     pub(crate) fn declares(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
+        self.entry(name).is_some()
+    }
+
+    /// Whether an [`Self::apply`] stopped the sources it replaces and did not start the new
+    /// ones: shutdown interrupted it.
+    pub(crate) fn replacing(&self) -> bool {
+        self.replacing.load(Ordering::Acquire)
+    }
+
+    /// How many declarations there are.
+    pub(crate) fn count(&self) -> usize {
+        self.entries.lock().unwrap().len()
     }
 
     pub fn status(&self) -> Vec<SupportStatus> {
-        self.entries
-            .values()
-            .map(|entry| {
-                let mut status = entry.status.borrow().clone();
-                let intent = entry.control.intent();
-                if entry.cleanup_failed.load(Ordering::Acquire) {
-                    status.state = SupportState::Error;
-                    status.reason = Some("cleanup_unconfirmed");
-                    status.epoch = intent.epoch;
-                } else if status.epoch != intent.epoch {
-                    status.epoch = intent.epoch;
-                    status.state = if intent.running {
-                        SupportState::Starting
-                    } else {
-                        SupportState::Stopped
-                    };
-                    status.reason = Some("transition_pending");
-                    status.transition_pending = true;
-                }
-                status
-            })
-            .collect()
+        let entries = self.entries.lock().unwrap();
+        entries.values().map(|entry| entry.status()).collect()
     }
     /// [`Self::status`] with each running source's traffic (#746), read on demand: no
     /// background sampling beyond the worker's existing health check.
     pub async fn report(&self) -> Vec<SupportStatus> {
-        let mut statuses = self.status();
-        for (status, entry) in statuses.iter_mut().zip(self.entries.values()) {
+        let entries: Vec<_> = self.entries.lock().unwrap().values().cloned().collect();
+        let mut statuses: Vec<_> = entries.iter().map(|entry| entry.status()).collect();
+        for (status, entry) in statuses.iter_mut().zip(&entries) {
             if status.state != SupportState::Running {
                 continue;
             }
@@ -238,7 +350,7 @@ impl SupportService {
     }
     pub async fn stop(&self, name: &str) -> Result<SupportIntent, ProviderError> {
         let _admission = self.admission.lock().await;
-        let entry = self.entries.get(name).ok_or(ProviderError::NotFound)?;
+        let entry = self.entry(name).ok_or(ProviderError::NotFound)?;
         self.manager
             .set_support_running(&entry.control, false)
             .await
@@ -248,7 +360,7 @@ impl SupportService {
         if self.closed.load(Ordering::Acquire) {
             return Err(ProviderError::NotFound);
         }
-        let entry = self.entries.get(name).ok_or(ProviderError::NotFound)?;
+        let entry = self.entry(name).ok_or(ProviderError::NotFound)?;
         if entry.cleanup_failed.load(Ordering::Acquire) {
             return Err(ProviderError::Backend(
                 "support cleanup is unconfirmed".into(),
@@ -268,14 +380,31 @@ impl SupportService {
             let _admission = self.admission.lock().await;
             self.closed.store(true, Ordering::Release);
             let mut workers = self.workers.lock().unwrap();
-            for worker in workers.iter() {
-                worker.cancellation_signal().send_replace(true);
-            }
-            for mut worker in workers.drain(..) {
-                worker.transfer();
-            }
+            // A declaration an interrupted reload published but never started is not shown.
+            self.entries
+                .lock()
+                .unwrap()
+                .retain(|name, _| workers.contains_key(name));
+            // Dropping a worker's control cancels it and hands its join to the coordinator.
+            workers.clear();
         }
         self.cleanup.drain().await && !self.failed.load(Ordering::Acquire)
+    }
+}
+
+/// Declarations [`SupportService::apply`] published and has not started: dropped from the
+/// service with it.
+struct Unstarted<'a> {
+    service: &'a SupportService,
+    entries: Vec<Arc<Entry>>,
+}
+impl Drop for Unstarted<'_> {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut entries = self.service.entries.lock().unwrap();
+        entries.retain(|_, entry| !self.entries.iter().any(|other| Arc::ptr_eq(entry, other)));
     }
 }
 
