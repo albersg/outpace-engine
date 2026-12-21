@@ -780,9 +780,11 @@ pub(super) struct Continuity {
     /// When each still-outstanding piece was (re-)requested — drives per-piece retransmission
     /// independent of the whole-pool stale timer.
     requested_at: HashMap<u64, EffectiveInstant>,
-    /// The cursor piece that already received its one backup, even if a holder left.
+    /// The cursor piece currently being hedged and how many backups were sent for it.
     /// It is not cleared: playback only moves forward, so the next cursor is another piece.
     hedged_cursor: Option<u64>,
+    cursor_hedges: u8,
+    cursor_hedge_at: Option<EffectiveInstant>,
     /// When the playback cursor (`reasm.next_needed()`) last advanced. If it stays put past the
     /// configured request timeout and no upstream window still covers it, the piece was evicted
     /// and we skip forward rather than freeze.
