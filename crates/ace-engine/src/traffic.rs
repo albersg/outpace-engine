@@ -274,11 +274,13 @@ impl State {
             self.linger(&coordinator, kind);
             merge(coordinator, kind);
         }
-        // A broadcast that took over a lingering coordinator's store counts its uploads from
-        // now on, through the store's total.
+        // A broadcast that took over a retired session's lingering coordinator counts its
+        // uploads from now on, through the store's total. A retired broadcast's own lingering
+        // coordinator stays: a leech lease still holding the store keeps it broadcast-owned.
         if let Some(seeds) = seeds.filter(|_| !self.lingering.is_empty()) {
-            self.lingering
-                .retain(|(coordinator, _)| !seeds.broadcast_owns(coordinator));
+            self.lingering.retain(|(coordinator, kind)| {
+                *kind == TrafficKind::Broadcast || !seeds.broadcast_owns(coordinator)
+            });
         }
         // A running session sharing a lingering coordinator decides its kind.
         for (coordinator, kind) in &self.lingering {
@@ -537,6 +539,14 @@ impl EngineTraffic {
                 traffic.ingested(),
                 uploaded,
             );
+            // The broadcast's cursor has just counted these coordinators. A retired session
+            // still lingering on one (the broadcast took its store over between two reads)
+            // must not count the same bytes again.
+            state.lingering.retain(|(lingering, _)| {
+                !coordinators
+                    .iter()
+                    .any(|captured| Arc::ptr_eq(captured, lingering))
+            });
             state.settle_finished_lingering();
             if !traffic.cursor.retired.load(Ordering::Relaxed) {
                 for (coordinator, (finished, total)) in coordinators.iter().zip(read) {
