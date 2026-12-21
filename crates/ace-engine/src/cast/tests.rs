@@ -221,6 +221,118 @@ async fn a_play_failing_after_the_uri_was_set_stops_the_renderer_and_ends_its_st
     assert_eq!(actions, ["SetAVTransportURI", "Play", "Stop"]);
 }
 
+/// The renderer actions a fake renderer saw, without their service prefix.
+fn action_names(seen: Vec<(String, String)>) -> Vec<String> {
+    seen.into_iter()
+        .map(|(a, _)| {
+            a.split('#')
+                .nth(1)
+                .unwrap()
+                .trim_end_matches('"')
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_dropped_play_request_still_cleans_up_a_failed_play() {
+    // The client goes away while the renderer is still answering SetAVTransportURI; Play then
+    // fails. The sequence must still run to its end: the cast is removed and the renderer,
+    // which may have opened the stream, is told to Stop.
+    let (addr, renderer) =
+        fake_renderer_paced(vec![(200, OK, 300), (500, "busy", 0), (200, OK, 0)]).await;
+    let cast = Arc::new(service("192.168.1.2:6878"));
+    cast.insert_target_for_test(test_support::target("t1", addr));
+    let (hold, released) = tokio::sync::oneshot::channel::<()>();
+    let request = cast.play_detached("t1", "ace", "x", "t", hold);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), request)
+            .await
+            .is_err(),
+        "the request is dropped mid-sequence"
+    );
+    assert_eq!(
+        cast.state.lock().unwrap().casts.len(),
+        1,
+        "the cast is registered while the renderer is still talking"
+    );
+    let actions = action_names(
+        tokio::time::timeout(Duration::from_secs(5), renderer)
+            .await
+            .expect("the sequence goes on without its request")
+            .unwrap(),
+    );
+    assert_eq!(actions, ["SetAVTransportURI", "Play", "Stop"]);
+    tokio::time::timeout(Duration::from_secs(1), released)
+        .await
+        .expect("the held viewer is released when the sequence ends")
+        .unwrap_err();
+    assert!(cast.state.lock().unwrap().casts.is_empty());
+}
+
+#[tokio::test]
+async fn a_dropped_play_request_still_starts_playback_it_registered() {
+    let (addr, renderer) = fake_renderer_paced(vec![(200, OK, 300), (200, OK, 0)]).await;
+    let cast = Arc::new(service("192.168.1.2:6878"));
+    cast.insert_target_for_test(test_support::target("t1", addr));
+    let request = cast.play_detached("t1", "ace", "x", "t", ());
+    assert!(tokio::time::timeout(Duration::from_millis(100), request)
+        .await
+        .is_err());
+    let actions = action_names(
+        tokio::time::timeout(Duration::from_secs(5), renderer)
+            .await
+            .expect("the sequence goes on without its request")
+            .unwrap(),
+    );
+    assert_eq!(actions, ["SetAVTransportURI", "Play"]);
+    let token = cast.state.lock().unwrap().casts[0].token.clone();
+    assert!(
+        cast.open_stream(&token).is_some(),
+        "the registered cast is the one the renderer plays"
+    );
+}
+
+#[tokio::test]
+async fn a_play_dropped_while_waiting_for_the_renderer_leaves_nothing_queued() {
+    // The first play holds the renderer's operation lock while the renderer is slow. A second
+    // play to the same renderer is dropped while it waits: it must not queue a sequence that
+    // runs later, and its held viewer must be released at once.
+    let (addr, renderer) = fake_renderer_paced(vec![(200, OK, 400), (200, OK, 0)]).await;
+    let cast = Arc::new(service("192.168.1.2:6878"));
+    cast.insert_target_for_test(test_support::target("t1", addr));
+    let first = tokio::spawn({
+        let cast = cast.clone();
+        async move { cast.play_detached("t1", "ace", "x", "t", ()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (hold, released) = tokio::sync::oneshot::channel::<()>();
+    let second = cast.play_detached("t1", "ace", "y", "t", hold);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), second)
+            .await
+            .is_err(),
+        "the second request is dropped while the first holds the renderer"
+    );
+    tokio::time::timeout(Duration::from_millis(100), released)
+        .await
+        .expect("a play dropped before it held the renderer releases its viewer at once")
+        .unwrap_err();
+    first.await.unwrap().unwrap();
+    let actions = action_names(
+        tokio::time::timeout(Duration::from_secs(5), renderer)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(actions, ["SetAVTransportURI", "Play"]);
+    // Nothing else reaches the renderer once the first play is done.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let casts = &cast.state.lock().unwrap().casts;
+    assert_eq!(casts.len(), 1);
+    assert_eq!(casts[0].id, "x");
+}
+
 #[tokio::test]
 async fn a_lost_set_av_transport_uri_reply_is_followed_by_a_stop() {
     // The renderer closes the connection without answering: it may still have the URI.
