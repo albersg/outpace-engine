@@ -16,6 +16,9 @@
 //! exactly once lately, what is remembered moves to the new clock and the copy is followed as
 //! above. The first program clock reference after it is marked as a discontinuity.
 //!
+//! Packets are compared one by one, so a copy is only found if its media is split into packets
+//! the same way. One that was packetized again passes through.
+//!
 //! Nothing is held back while the clock advances. One frame is held while a copy is being
 //! checked, and the packets around a loss until the next video frame starts, because
 //! emitters cut inside a packet and that is how a repeat usually begins.
