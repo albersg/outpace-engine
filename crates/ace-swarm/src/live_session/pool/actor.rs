@@ -21,6 +21,8 @@ mod output_bench;
 #[cfg(test)]
 mod output_schedules;
 mod probe;
+#[cfg(test)]
+mod progress_tests;
 mod publication;
 mod reciprocal;
 #[cfg(test)]
@@ -1342,7 +1344,7 @@ impl PoolActor<'_> {
             {
                 return PieceOutcome::Skip;
             }
-            let outcome = match self.continuity.reasm.add_live_chunk(
+            let outcome = match self.continuity.reasm.add_live_chunk_with_progress(
                 piece,
                 lc.chunk,
                 self.info.chunk_length,
@@ -1363,6 +1365,15 @@ impl PoolActor<'_> {
                         "[ace] {addr}: dropped piece {piece} block: {e:?}",
                         addr = self.seed.peer_policy.log_endpoint(addr)
                     );
+                    // A block refused before it wrote anything (a bad offset or length) leaves
+                    // the piece as it was. Its offsets are what tells a new chunk from a repeat,
+                    // so keep them: dropping them would make the same valid prefix new again
+                    // after every bad block. The outstanding request stays and times out as
+                    // usual. A piece whose assembly failed no longer holds a partial and is
+                    // released below.
+                    if !signature_rejected && self.continuity.reasm.has_partial(piece) {
+                        return PieceOutcome::Skip;
+                    }
                     // Read the evidence before the piece's bookkeeping is released.
                     let solo_owner = signature_rejected
                         && !self.continuity.solo.is_empty()
@@ -1422,10 +1433,17 @@ impl PoolActor<'_> {
                 }
             }
             if outcome.contributed {
-                if !self.continuity.solo.is_empty() {
-                    self.continuity
-                        .solo
-                        .touch(piece, self.continuity.output_clock.now(Instant::now()));
+                // Only an offset the piece did not hold before is progress: a repeat adds no
+                // bytes, and the chunk-count bookkeeping below is cleared as it fills.
+                if outcome.fresh {
+                    // Late or unsolicited bytes may still help assembly, but only
+                    // a holder can demonstrate progress on an outstanding request.
+                    if self.continuity.active_peers.has_in_flight(peer_id, piece) {
+                        self.continuity.note_peer_chunk(peer_id, piece, received_at);
+                    }
+                    if !self.continuity.solo.is_empty() {
+                        self.continuity.solo.touch(piece, received_at);
+                    }
                 }
                 self.continuity
                     .piece_producers

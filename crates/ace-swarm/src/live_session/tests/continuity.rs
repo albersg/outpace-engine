@@ -1114,3 +1114,328 @@ fn an_admitted_peer_claim_widens_requests_but_not_the_trusted_head() {
     assert_eq!(c.head, 100);
     assert_eq!(c.request_head(), 200);
 }
+
+/// #824: a due piece is left alone while the peer that holds it delivers a chunk of it or of
+/// a piece below it, unless another peer can take it. A piece below the delivered one, and
+/// another peer's pieces, get nothing from the chunk.
+#[test]
+fn a_due_piece_is_left_alone_only_while_its_holder_delivers_it_or_a_piece_below() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    c.register_active_peer(1, test_addr(), win(100, 110));
+    c.set_peer_unchoked(1, true);
+    let next = c.reasm.next_needed();
+    let mut held: Vec<u64> = c
+        .active_peers
+        .assign(&mut c.scheduler, next, 110)
+        .iter()
+        .map(|a| a.piece)
+        .collect();
+    held.sort();
+    assert!(held.len() >= 3, "{held:?}");
+    let (below, delivered, above) = (held[0], held[1], held[2]);
+    let old = c.output_clock.now(Instant::now());
+    for &piece in &held {
+        c.requested_at.insert(piece, old);
+    }
+    let timeout = c.live_recovery.request_timeout();
+    let due = |c: &mut Continuity, at, room: usize| {
+        let mut pieces = c.timed_out_requests(at);
+        c.leave_arriving_pieces(&mut pieces, at, |_| room);
+        pieces.sort();
+        pieces
+    };
+    let at = old + timeout;
+    assert_eq!(due(&mut c, at, 0), held, "nobody delivered");
+
+    c.note_peer_chunk(1, delivered, old + timeout / 2);
+    let expected: Vec<u64> = held.iter().copied().filter(|&p| p < delivered).collect();
+    assert_eq!(
+        due(&mut c, at, 0),
+        expected,
+        "the delivered piece and those above it are protected, those below are not"
+    );
+    assert!(expected.contains(&below) && !expected.contains(&above));
+    assert!(c.chunk_at.iter().any(|e| e.0 == delivered && e.1 == 1));
+
+    assert_eq!(
+        due(&mut c, old + timeout / 2 + timeout, 0),
+        held,
+        "a whole timeout after its last chunk the peer is silent"
+    );
+    assert!(c.chunk_at.is_empty(), "stale entries are pruned");
+    assert_eq!(c.requested_at[&below], old, "the clock is kept");
+}
+
+#[test]
+fn a_peer_chunk_does_not_protect_another_peers_pieces() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    let next = c.reasm.next_needed();
+    let assigned = c.active_peers.assign(&mut c.scheduler, next, 110);
+    let held_by = |id: u64| -> Vec<u64> {
+        let mut pieces: Vec<u64> = assigned
+            .iter()
+            .filter(|a| a.peer_id == id)
+            .map(|a| a.piece)
+            .collect();
+        pieces.sort();
+        pieces
+    };
+    let (first, second) = (held_by(1), held_by(2));
+    assert!(
+        !first.is_empty() && !second.is_empty(),
+        "{first:?} {second:?}"
+    );
+    let old = c.output_clock.now(Instant::now());
+    for a in &assigned {
+        c.requested_at.insert(a.piece, old);
+    }
+    // Peer 1 delivers its lowest piece: everything it holds is protected, peer 2's is not.
+    let timeout = c.live_recovery.request_timeout();
+    c.note_peer_chunk(1, first[0], old + timeout / 2);
+    let at = old + timeout;
+    let mut due = c.timed_out_requests(at);
+    c.leave_arriving_pieces(&mut due, at, |_| 0);
+    due.sort();
+    assert_eq!(due, second);
+
+    // With a peer that can take them, the protected pieces are due too: the cross-peer retry.
+    let mut due = c.timed_out_requests(at);
+    c.leave_arriving_pieces(&mut due, at, |_| 64);
+    due.sort();
+    let mut every: Vec<u64> = assigned.iter().map(|a| a.piece).collect();
+    every.sort();
+    assert_eq!(due, every);
+}
+
+#[test]
+fn a_peer_chunk_time_does_not_outlive_its_pool() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    c.register_active_peer(1, test_addr(), win(100, 110));
+    c.note_peer_chunk(1, 100, c.output_clock.now(Instant::now()));
+    assert!(c.chunk_at.iter().any(|e| e.0 == 100 && e.1 == 1));
+    c.resume(test_addr(), 100, 110);
+    assert!(c.chunk_at.is_empty(), "peer ids restart with each pool");
+}
+
+#[test]
+fn peer_chunk_times_stay_bounded_between_sweeps() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    let now = c.output_clock.now(Instant::now());
+    for piece in 0..300 {
+        c.note_peer_chunk(1, piece, now);
+    }
+    assert_eq!(c.chunk_at.len(), 64, "the oldest are forgotten");
+    assert_eq!(
+        c.chunk_at.back().map(|e| e.0),
+        Some(299),
+        "the newest is kept"
+    );
+}
+
+#[test]
+fn pending_retries_spend_backup_slots_in_piece_order() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    let next = c.reasm.next_needed();
+    let now = c.output_clock.now(Instant::now());
+    for piece in next..=next + 2 {
+        assert!(c.active_peers.claim(1, piece, &mut c.scheduler));
+    }
+    // A previous sweep could not dispatch the middle piece. Its timer and slots are gone.
+    c.active_peers.reissue(&mut c.scheduler, next + 1);
+    c.active_peers.release_everywhere(next + 1);
+    c.note_peer_chunk(1, next, now);
+    let mut due = vec![next + 2, next];
+    c.leave_arriving_pieces(&mut due, now, |_| 2);
+    assert_eq!(due, vec![next]);
+    let mut due = vec![next + 2, next];
+    c.leave_arriving_pieces(&mut due, now, |_| 3);
+    assert_eq!(due, vec![next, next + 2]);
+}
+
+#[test]
+fn a_previous_holder_cannot_back_up_a_retry_after_plain_fallback() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    let piece = c.reasm.next_needed();
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+        assert!(c.active_peers.claim(id, piece, &mut c.scheduler));
+    }
+    c.active_peers.reissue(&mut c.scheduler, piece);
+    c.active_peers.release_everywhere(piece);
+    assert!(c.active_peers.claim(1, piece, &mut c.scheduler));
+    let now = c.output_clock.now(Instant::now());
+    c.note_peer_chunk(1, piece, now);
+    let mut due = vec![piece];
+    c.leave_arriving_pieces(&mut due, now, |_| 1);
+    assert!(due.is_empty());
+}
+
+/// A restarted solo piece's next owner first sends again what the last owner sent. Those
+/// chunks are new to the emptied piece but are not progress, so a pool whose solo piece is
+/// handed over again and again still goes stale. A chunk past the old mark is progress.
+#[test]
+fn a_solo_prefix_sent_again_after_a_handover_does_not_renew_the_stale_clock() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    let piece = c.reasm.next_needed() + 1;
+    let start = c.output_clock.now(Instant::now());
+    for chunk in 0..2 {
+        assert!(
+            c.reasm
+                .add_live_chunk_with_progress(piece, chunk, 1, [0; 8], b"a")
+                .unwrap()
+                .fresh
+        );
+        c.note_peer_chunk(1, piece, start);
+    }
+    assert_eq!(c.last_chunk, Some(start));
+    for handover in 1..=3u32 {
+        c.restart_solo_piece(piece);
+        let at = start + Duration::from_secs(3 * u64::from(handover));
+        for chunk in 0..2 {
+            let outcome = c
+                .reasm
+                .add_live_chunk_with_progress(piece, chunk, 1, [0; 8], b"a")
+                .unwrap();
+            assert!(outcome.fresh, "the emptied piece takes the prefix again");
+            c.note_peer_chunk(u64::from(handover) + 1, piece, at);
+        }
+        assert_eq!(
+            c.last_chunk,
+            Some(start),
+            "handover {handover} replayed the prefix"
+        );
+    }
+    let later = start + Duration::from_secs(10);
+    c.reasm.add_live_chunk(piece, 2, 1, [0; 8], b"a").unwrap();
+    c.note_peer_chunk(4, piece, later);
+    assert_eq!(
+        c.last_chunk,
+        Some(later),
+        "a chunk past the old mark is progress"
+    );
+}
+
+#[test]
+fn a_parked_solo_piece_takes_its_owners_slot_before_a_backup() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    let next = c.reasm.next_needed();
+    let (held, parked) = (next, next + 1);
+    assert!(c.active_peers.claim(1, held, &mut c.scheduler));
+    let now = c.output_clock.now(Instant::now());
+    // Peer 2 owns a solo piece that is not in flight: the next assignment reissues it to
+    // peer 2 before any retry is placed.
+    assert!(c.solo.mark(parked));
+    c.solo.assign(parked, 2, test_addr(), now);
+    c.note_peer_chunk(1, held, now);
+    let mut due = vec![held];
+    c.leave_arriving_pieces(&mut due, now, |_| 1);
+    assert!(due.is_empty(), "peer 2's one slot goes to its solo piece");
+    let mut due = vec![held];
+    c.leave_arriving_pieces(&mut due, now, |_| 2);
+    assert_eq!(due, vec![held], "with a second slot peer 2 can back it up");
+}
+
+#[test]
+fn a_due_piece_that_is_also_a_pending_retry_takes_one_backup_slot() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    let next = c.reasm.next_needed();
+    let (orphan, arriving) = (next, next + 1);
+    for piece in [orphan, arriving] {
+        assert!(c.active_peers.claim(1, piece, &mut c.scheduler));
+    }
+    // An earlier retry of `orphan` left peer 1, and its timer outlived the holder.
+    c.active_peers.reissue(&mut c.scheduler, orphan);
+    c.active_peers.release_everywhere(orphan);
+    let now = c.output_clock.now(Instant::now());
+    c.note_peer_chunk(1, arriving, now);
+    let mut due = vec![arriving, orphan];
+    c.leave_arriving_pieces(&mut due, now, |_| 2);
+    assert_eq!(due, vec![orphan, arriving], "peer 2 has a slot for each");
+}
+
+#[test]
+fn a_due_piece_nobody_holds_takes_no_retry_slot() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    let next = c.reasm.next_needed();
+    let (orphan, arriving) = (next, next + 1);
+    assert!(c.active_peers.claim(1, arriving, &mut c.scheduler));
+    let now = c.output_clock.now(Instant::now());
+    c.note_peer_chunk(1, arriving, now);
+    // `orphan` has a timer but no holder and no retry history: plain assignment places it
+    // after the retries.
+    let mut due = vec![arriving, orphan];
+    c.leave_arriving_pieces(&mut due, now, |_| 1);
+    assert_eq!(due, vec![orphan, arriving]);
+}
+
+#[test]
+fn a_full_chunk_clock_list_forgets_the_entry_quiet_longest() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    let now = c.output_clock.now(Instant::now());
+    for piece in 0..64 {
+        c.note_peer_chunk(1, piece, now);
+    }
+    // Piece 0 gets another chunk, so piece 1 is now the quietest.
+    c.note_peer_chunk(1, 0, now + Duration::from_millis(1));
+    c.note_peer_chunk(1, 64, now + Duration::from_millis(2));
+    assert_eq!(c.chunk_at.len(), 64);
+    assert!(c.chunk_at.iter().any(|e| e.0 == 0), "recently renewed");
+    assert!(!c.chunk_at.iter().any(|e| e.0 == 1), "quiet longest");
+}
+
+#[test]
+fn a_parked_solo_piece_its_owner_can_no_longer_request_takes_no_slot() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    let next = c.reasm.next_needed();
+    let (parked, held) = (next, next + 1);
+    c.register_active_peer(1, test_addr(), win(next as i64, 110));
+    c.set_peer_unchoked(1, true);
+    // Peer 2's window has moved past its parked piece, so the reissue cannot give it back.
+    c.register_active_peer(2, test_addr(), win(held as i64, 110));
+    c.set_peer_unchoked(2, true);
+    assert!(c.active_peers.claim(1, held, &mut c.scheduler));
+    let now = c.output_clock.now(Instant::now());
+    assert!(c.solo.mark(parked));
+    c.solo.assign(parked, 2, test_addr(), now);
+    c.note_peer_chunk(1, held, now);
+    let mut due = vec![held];
+    c.leave_arriving_pieces(&mut due, now, |_| 1);
+    assert_eq!(due, vec![held], "peer 2's one slot is free to back it up");
+}
+
+#[test]
+fn interleaved_chunks_from_every_admitted_peer_keep_one_clock_each() {
+    let config = LiveRecoveryConfig {
+        max_active_upstreams: 12,
+        ..LiveRecoveryConfig::default()
+    };
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, config);
+    let start = c.output_clock.now(Instant::now());
+    for round in 0..20u64 {
+        for peer in 0..12u64 {
+            c.note_peer_chunk(peer, 100 + peer, start + Duration::from_millis(round));
+        }
+    }
+    assert_eq!(c.chunk_at.len(), 12, "no copies of a renewed entry");
+}
