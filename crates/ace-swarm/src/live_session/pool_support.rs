@@ -366,15 +366,11 @@ pub(super) async fn advance_pool_requests(
     continuity: &mut Continuity,
     chunks_per_piece: u16,
 ) -> Vec<SocketAddrV4> {
-    if continuity.playback_hold() {
-        return Vec::new();
-    }
-    // Requests proceed during the initial corroboration interval (#521): only output
-    // waits for the decision. A newer window later raises the floor and drops these.
-    continuity.skip_far_behind_live(continuity.output_clock.now(Instant::now()));
-    // Only this actor produces commands; workers can only release these slots.
-    // Keep snapshot, selection and enqueue free of awaits.
-    let mut queue_slots = peers
+    advance_with_slots(peers, continuity, chunks_per_piece, None)
+}
+
+fn command_slots(peers: &BTreeMap<u64, PeerRuntime>) -> BTreeMap<u64, usize> {
+    peers
         .iter()
         .map(|(&id, peer)| {
             let slots = if peer.commands.is_closed() {
@@ -384,7 +380,24 @@ pub(super) async fn advance_pool_requests(
             };
             (id, slots)
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect()
+}
+
+fn advance_with_slots(
+    peers: &mut BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+    chunks_per_piece: u16,
+    slots: Option<BTreeMap<u64, usize>>,
+) -> Vec<SocketAddrV4> {
+    if continuity.playback_hold() {
+        return Vec::new();
+    }
+    // Requests proceed during the initial corroboration interval (#521): only output
+    // waits for the decision. A newer window later raises the floor and drops these.
+    continuity.skip_far_behind_live(continuity.output_clock.now(Instant::now()));
+    // Only this actor produces commands; workers can only release these slots.
+    // Keep snapshot, selection and enqueue free of awaits.
+    let mut queue_slots = slots.unwrap_or_else(|| command_slots(peers));
     let request_head = continuity.request_head();
     let next_needed = continuity.reasm.next_needed();
     // The tracker is empty on the normal path, so scheduling stays the single assign
@@ -607,6 +620,14 @@ pub(super) fn take_ready_with_stats(
     ready
 }
 
+/// How many more request commands peer `id` can take: none when it is gone or closed.
+fn queue_room(peers: &BTreeMap<u64, PeerRuntime>, id: u64) -> usize {
+    peers
+        .get(&id)
+        .filter(|peer| !peer.commands.is_closed())
+        .map_or(0, |peer| peer.commands.capacity())
+}
+
 /// Spend a spare request slot on the cursor without restarting its timeout, up to
 /// [`Continuity::MAX_CURSOR_HEDGES`] distinct backups spaced by `hedge_delay`.
 fn hedge_cursor_request(
@@ -634,11 +655,7 @@ fn hedge_cursor_request(
         piece,
         &continuity.scheduler,
         continuity.request_head(),
-        |id| {
-            peers
-                .get(&id)
-                .is_some_and(|peer| !peer.commands.is_closed() && peer.commands.capacity() > 0)
-        },
+        |id| queue_room(peers, id) > 0,
     ) else {
         return;
     };
@@ -700,7 +717,28 @@ pub(super) async fn retransmit_stalled_requests(
         changed = true;
     }
     hedge_cursor_request(peers, continuity, chunks_per_piece, now);
-    let timed_out = continuity.timed_out_requests(now);
+    // Expiring parked owners must not reserve a backup slot in this sweep.
+    let silent = continuity.release_silent_solo(now);
+    if !silent.is_empty() {
+        crate::alog!(
+            "[ace] handing over {} solo piece(s) whose peer stayed silent > {:?} (from {})",
+            silent.len(),
+            continuity.live_recovery.solo_silence_timeout(),
+            continuity.reasm.next_needed()
+        );
+        changed = true;
+    }
+    let mut timed_out = continuity.timed_out_requests(now);
+    // A worker can drain its queue between prediction and placement. Use one
+    // snapshot for both, taken lazily so idle sweeps allocate nothing.
+    let slots = std::cell::OnceCell::new();
+    continuity.leave_arriving_pieces(&mut timed_out, now, |id| {
+        slots
+            .get_or_init(|| command_slots(peers))
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    });
     if !timed_out.is_empty() {
         let request_timeout = continuity.live_recovery.request_timeout();
         crate::alog!(
@@ -717,18 +755,8 @@ pub(super) async fn retransmit_stalled_requests(
         }
         changed = true;
     }
-    let silent = continuity.release_silent_solo(now);
-    if !silent.is_empty() {
-        crate::alog!(
-            "[ace] handing over {} solo piece(s) whose peer stayed silent > {:?} (from {})",
-            silent.len(),
-            continuity.live_recovery.solo_silence_timeout(),
-            continuity.reasm.next_needed()
-        );
-        changed = true;
-    }
     if changed {
-        let mut lost = advance_pool_requests(peers, continuity, chunks_per_piece).await;
+        let mut lost = advance_with_slots(peers, continuity, chunks_per_piece, slots.into_inner());
         let mut released = false;
         for piece in timed_out.into_iter().chain(silent) {
             if !continuity.requested_at.contains_key(&piece) {
