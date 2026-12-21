@@ -143,7 +143,9 @@ most players retry on their own.
 When the next piece needed for playback is still missing after half the request timeout
 (750 ms by default), Outpace can ask one other peer. The backup needs free request and
 command slots and must advertise that piece. Both peers can send blocks until the piece
-completes, so this can use extra bandwidth for that piece. A solo signature refetch uses
+completes, so this can use extra bandwidth for that piece. (edge) If the piece is still
+missing one hedge delay later and the request has not timed out, Outpace can ask a second
+peer that does not hold the request yet, so up to three peers can be sending it. A solo signature refetch uses
 only its assigned peer.
 
 Check the stream's `/status` while it stalls:
@@ -198,7 +200,9 @@ Check the stream's `/status` while it stalls:
   that wait, at most once every 10 seconds. If a slot opens, ordinary refill takes priority.
 - Outpace favors peers with shorter recent whole-piece delivery times for the next
   three pieces. A measured fast backup can be asked for the cursor piece as early as
-  250 ms with the default timeout. Later pieces use available slots and window coverage.
+  250 ms with the default timeout. (edge) The threshold scales with the request timeout
+  instead of a fixed 200 ms, so a backup measured at up to a quarter of the timeout, or
+  within twice the owner's delivery time, also counts as fast on slower links. Later pieces use available slots and window coverage.
 - `lag.head_pieces` climbing steadily: Outpace is falling further behind the live edge.
   Its peers may be slow to deliver, or the cursor may be stuck waiting for a missing piece
   while the edge moves on. A small, steady value is normal. Treat a growing value as a reason

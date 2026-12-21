@@ -3609,3 +3609,209 @@ async fn unchoked_or_productive_drop_keeps_normal_failed_backoff() {
     let (_, retry_at) = candidates.failure_snapshot(addr1).unwrap();
     assert!(retry_at < before + Duration::from_secs(5));
 }
+
+#[tokio::test]
+async fn adaptive_cursor_hedge_rehedges_once_on_second_distinct_backup_and_stops() {
+    let policy = LiveRecoveryConfig {
+        max_piece_advance: 4,
+        ..default_live_recovery()
+    };
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, policy);
+    let (mut peers, mut commands) = (BTreeMap::new(), Vec::new());
+    for id in 1..=4u64 {
+        let addr = SocketAddrV4::new([127, 0, 0, 1].into(), id as u16);
+        let (peer, rx) = test_pool_peer(addr);
+        peers.insert(id, peer);
+        commands.push(rx);
+        c.register_active_peer(id, addr, live_pos(7, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    // Seed 250 ms measured delivery on all four peers, then narrow back to 7..=10.
+    for id in 1..=4u64 {
+        let sample_piece = 100 + id;
+        assert!(c.active_peers.claim(id, sample_piece, &mut c.scheduler));
+        c.active_peers
+            .note_delivery(id, sample_piece, Duration::from_millis(250));
+        c.active_peers.complete_everywhere(sample_piece);
+        c.scheduler.on_drop(sample_piece);
+        c.active_peers.update_window(id, 7, 10);
+    }
+    advance_pool_requests(&mut peers, &mut c, 32).await;
+    // Drain initial assignments.
+    for rx in &mut commands {
+        while rx.try_recv().is_ok() {}
+    }
+    let started = c.requested_at[&7];
+    // Before 500 ms: no hedge.
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(499)).0,
+    )
+    .await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+
+    // At 500 ms: first hedge fires on a distinct backup (2 holders total).
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(500)).0,
+    )
+    .await;
+    let first_hedge_peers: Vec<usize> = commands
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, rx)| match rx.try_recv() {
+            Ok(PeerCommand::RequestPiece { piece: 7, .. }) => Some(i + 1),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_hedge_peers.len(), 1);
+    assert_eq!(c.active_peers.in_flight_peers(7), 2);
+    assert_eq!(c.cursor_hedges, 1);
+
+    // Before 1000 ms: no second hedge.
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(999)).0,
+    )
+    .await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+
+    // At 1000 ms: second hedge fires on a second distinct backup (3 holders total).
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(1000)).0,
+    )
+    .await;
+    let second_hedge_peers: Vec<usize> = commands
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, rx)| match rx.try_recv() {
+            Ok(PeerCommand::RequestPiece { piece: 7, .. }) => Some(i + 1),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(second_hedge_peers.len(), 1);
+    assert_ne!(second_hedge_peers[0], first_hedge_peers[0]);
+    assert_eq!(c.active_peers.in_flight_peers(7), 3);
+    assert_eq!(c.cursor_hedges, 2);
+
+    // At 1499 ms: cap reached, no third hedge even though a fourth peer has room.
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(1499)).0,
+    )
+    .await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+    assert_eq!(c.active_peers.in_flight_peers(7), 3);
+    assert_eq!(
+        c.cursor_hedge_wait((started + Duration::from_millis(1499)).0),
+        None
+    );
+
+    shutdown_peer_runtimes(&mut peers).await;
+}
+
+#[tokio::test]
+async fn adaptive_cursor_hedge_rehedge_waits_full_delay_after_timeout_retransmit() {
+    let policy = LiveRecoveryConfig {
+        max_piece_advance: 4,
+        ..default_live_recovery()
+    };
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, policy);
+    let (mut peers, mut commands) = (BTreeMap::new(), Vec::new());
+    for id in 1..=4u64 {
+        let addr = SocketAddrV4::new([127, 0, 0, 1].into(), id as u16);
+        let (peer, rx) = test_pool_peer(addr);
+        peers.insert(id, peer);
+        commands.push(rx);
+        c.register_active_peer(id, addr, live_pos(7, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    for id in 1..=4u64 {
+        let sample_piece = 100 + id;
+        assert!(c.active_peers.claim(id, sample_piece, &mut c.scheduler));
+        c.active_peers
+            .note_delivery(id, sample_piece, Duration::from_millis(250));
+        c.active_peers.complete_everywhere(sample_piece);
+        c.scheduler.on_drop(sample_piece);
+        c.active_peers.update_window(id, 7, 10);
+    }
+    advance_pool_requests(&mut peers, &mut c, 32).await;
+    for rx in &mut commands {
+        while rx.try_recv().is_ok() {}
+    }
+    let started = c.requested_at[&7];
+    let hedge1_at = started + Duration::from_millis(500);
+    retransmit_stalled_requests(&mut peers, &mut c, 32, hedge1_at.0).await;
+    let first_hedge_peers: Vec<usize> = commands
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, rx)| match rx.try_recv() {
+            Ok(PeerCommand::RequestPiece { piece: 7, .. }) => Some(i + 1),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_hedge_peers.len(), 1);
+    assert_eq!(c.cursor_hedges, 1);
+    assert_eq!(c.cursor_hedge_at, Some(hedge1_at));
+
+    // Simulate a timeout retransmit advancing requested_at[7] past cursor_hedge_at
+    // (and keep prefetch pieces fresh so only cursor hedge timing is observed).
+    let new_started = hedge1_at + Duration::from_millis(800);
+    for at in c.requested_at.values_mut() {
+        *at = new_started;
+    }
+    assert_eq!(
+        c.cursor_hedge_request(),
+        Some((7, new_started, new_started))
+    );
+    assert_eq!(
+        c.cursor_hedge_wait((new_started + Duration::from_millis(200)).0),
+        Some(Duration::from_millis(300)),
+    );
+
+    // Without clamping base to started, elapsed >= 500 ms from hedge1_at would fire immediately.
+    retransmit_stalled_requests(&mut peers, &mut c, 32, new_started.0).await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (new_started + Duration::from_millis(499)).0,
+    )
+    .await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+    assert_eq!(c.cursor_hedges, 1);
+
+    // After one full hedge_delay from new_started, the second hedge fires on a distinct backup.
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (new_started + Duration::from_millis(500)).0,
+    )
+    .await;
+    let second_hedge_peers: Vec<usize> = commands
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, rx)| match rx.try_recv() {
+            Ok(PeerCommand::RequestPiece { piece: 7, .. }) => Some(i + 1),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(second_hedge_peers.len(), 1);
+    assert_ne!(second_hedge_peers[0], first_hedge_peers[0]);
+    assert_eq!(c.cursor_hedges, 2);
+
+    shutdown_peer_runtimes(&mut peers).await;
+}

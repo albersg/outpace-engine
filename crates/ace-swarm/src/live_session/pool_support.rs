@@ -615,7 +615,8 @@ pub(super) fn take_ready_with_stats(
     ready
 }
 
-/// Spend one spare request slot on the cursor without restarting its timeout.
+/// Spend a spare request slot on the cursor without restarting its timeout, up to
+/// [`Continuity::MAX_CURSOR_HEDGES`] distinct backups spaced by `hedge_delay`.
 fn hedge_cursor_request(
     peers: &BTreeMap<u64, PeerRuntime>,
     continuity: &mut Continuity,
@@ -625,20 +626,19 @@ fn hedge_cursor_request(
     if peers.len() < 2 {
         return;
     }
-    let Some((piece, started)) = continuity.cursor_hedge_request() else {
+    let Some((piece, started, hedge_base)) = continuity.cursor_hedge_request() else {
         return;
     };
-    let elapsed = now.duration_since(started);
     let timeout = continuity.live_recovery.request_timeout();
-    if elapsed >= timeout
-        || elapsed
+    if now.duration_since(started) >= timeout
+        || now.duration_since(hedge_base)
             < continuity
                 .active_peers
                 .hedge_delay(piece, &continuity.scheduler, timeout)
     {
         return;
     }
-    let Some(id) = continuity.active_peers.backup_peer(
+    let Some(id) = continuity.active_peers.hedge_backup_peer(
         piece,
         &continuity.scheduler,
         continuity.request_head(),
@@ -664,7 +664,13 @@ fn hedge_cursor_request(
         })
         .is_ok()
     {
-        continuity.hedged_cursor = Some(piece);
+        if continuity.hedged_cursor == Some(piece) {
+            continuity.cursor_hedges = continuity.cursor_hedges.saturating_add(1);
+        } else {
+            continuity.hedged_cursor = Some(piece);
+            continuity.cursor_hedges = 1;
+        }
+        continuity.cursor_hedge_at = Some(now);
     } else {
         continuity.active_peers.cancel_assignment(id, piece);
     }
