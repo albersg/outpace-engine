@@ -427,6 +427,12 @@ pub(crate) fn complete_pat(packet: &[u8]) -> bool {
         .is_ok_and(|packet| section(packet, 0x00, 9, None).is_ok())
 }
 
+/// True when a PMT elementary stream entry describes a recognized audio codec.
+pub(crate) fn is_pmt_audio_stream(stream_type: u8, desc: &[u8]) -> bool {
+    audio_codec(stream_type, desc)
+        .is_some_and(|codec| codec.first.is_some() && !codec.unrecognized_audio)
+}
+
 /// First recognized audio PID in a complete PMT whose entries can all be identified as audio.
 /// An unknown stream type may carry video, so it cannot establish an audio-only program.
 pub(crate) fn audio_only_pmt_pid(packet: &[u8], program: u16) -> Option<u16> {
