@@ -266,6 +266,11 @@ The list covers the peers the stream downloads from. Peers that only download fr
 through the seeding listener are not listed; `peers_served` on `/status` counts reciprocal
 serving only, as before.
 
+(edge) Outpace only dials a `pex` or `source_announce` address from a peer at a public
+address when that address is public too. A public peer can't point Outpace at loopback,
+private, link-local, CGNAT or other special-purpose addresses. A peer on loopback or your
+LAN can still refer other local addresses, so local and LAN setups keep working.
+
 **Peer addresses are visible to anyone who can reach the API.** Keep `OUTPACE_BIND` on a
 trusted interface (the default is loopback) if that matters to you.
 

@@ -117,7 +117,7 @@ fn normalize(path: &Path) -> Option<PathBuf> {
     }
     Some(result)
 }
-fn endpoint_allowed(addr: SocketAddrV4, allow_loopback: bool) -> bool {
+pub(super) fn endpoint_allowed(addr: SocketAddrV4, allow_loopback: bool) -> bool {
     let ip = addr.ip();
     let octets = ip.octets();
     addr.port() != 0
@@ -132,7 +132,10 @@ fn endpoint_allowed(addr: SocketAddrV4, allow_loopback: bool) -> bool {
                 || octets[0] == 0
                 || octets[0] >= 240
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-                || (octets[0] == 198 && (18..=19).contains(&octets[1]))))
+                || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+                // IETF protocol assignments and the retired 6to4 relay anycast prefix.
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)))
 }
 fn sweep(slots: &mut HashMap<PathBuf, Slot>) {
     // Join only known-finished handles: a filesystem stall never blocks async teardown.
