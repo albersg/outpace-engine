@@ -758,7 +758,8 @@ pub(super) async fn handle_pool_peer_loss(
         );
         if choked_zero_output {
             let now = Instant::now();
-            if candidates.has_ready_alternative(lost, now) {
+            let active = |addr| peers.values().any(|peer| peer.addr == addr);
+            if candidates.has_ready_alternative(lost, now, active) {
                 candidates.cool_down(lost, now + reconnect::CHOKED_DROP_COOLDOWN);
             }
         }

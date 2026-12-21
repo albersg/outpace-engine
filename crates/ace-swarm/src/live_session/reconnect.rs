@@ -306,10 +306,16 @@ impl SessionCandidates {
     /// Checking `retry_at <= now` excludes failure backoff, `rejected_until`,
     /// `held_until`, and in-flight `attempting()` reservations in one invariant,
     /// so an unreachable failing peer cannot trigger cooldown on the sole live peer.
-    pub(super) fn has_ready_alternative(&self, addr: SocketAddrV4, now: Instant) -> bool {
+    /// `active` names the endpoints already connected, which refill never dials either.
+    pub(super) fn has_ready_alternative(
+        &self,
+        addr: SocketAddrV4,
+        now: Instant,
+        active: impl Fn(SocketAddrV4) -> bool,
+    ) -> bool {
         self.entries
             .iter()
-            .any(|c| c.addr != addr && c.retry_at <= now)
+            .any(|c| c.addr != addr && c.retry_at <= now && !active(c.addr))
     }
 
     /// Full-pool exploration survives productive output, which resets ordinary refill
@@ -728,23 +734,39 @@ mod private_policy_tests {
     }
 
     #[test]
+    fn an_active_peer_is_not_a_ready_alternative() {
+        // Two connected peers and no standby: losing one has no replacement to dial.
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let b: SocketAddrV4 = "198.51.100.2:8622".parse().unwrap();
+        let c: SocketAddrV4 = "198.51.100.3:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        candidates.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        assert!(!candidates.has_ready_alternative(a, now, |addr| addr == b));
+        candidates.learn(c, CandidateKind::Pex);
+        let now = Instant::now();
+        assert!(candidates.has_ready_alternative(a, now, |addr| addr == b));
+    }
+
+    #[test]
     fn has_ready_alternative_excludes_cooldowns_failures_rejections_and_attempts() {
         let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
         let b: SocketAddrV4 = "198.51.100.2:8622".parse().unwrap();
         let mut candidates = SessionCandidates::default();
         candidates.learn(a, CandidateKind::Pex);
         let now = Instant::now();
-        assert!(!candidates.has_ready_alternative(a, now));
+        assert!(!candidates.has_ready_alternative(a, now, |_| false));
 
         // Ready alternative.
         candidates.learn(b, CandidateKind::Pex);
         let now = Instant::now();
-        assert!(candidates.has_ready_alternative(a, now));
+        assert!(candidates.has_ready_alternative(a, now, |_| false));
 
         // Explicit cooldown (held_until).
         candidates.cool_down(b, now + Duration::from_secs(10));
-        assert!(!candidates.has_ready_alternative(a, now));
-        assert!(candidates.has_ready_alternative(a, now + Duration::from_secs(10)));
+        assert!(!candidates.has_ready_alternative(a, now, |_| false));
+        assert!(candidates.has_ready_alternative(a, now + Duration::from_secs(10), |_| false));
 
         // Failure backoff (retry_at > now, held_until == None).
         let mut failing = SessionCandidates::default();
@@ -752,8 +774,8 @@ mod private_policy_tests {
         failing.learn(b, CandidateKind::Pex);
         let now = Instant::now();
         failing.failed(b, now);
-        assert!(!failing.has_ready_alternative(a, now));
-        assert!(failing.has_ready_alternative(a, now + Duration::from_secs(1)));
+        assert!(!failing.has_ready_alternative(a, now, |_| false));
+        assert!(failing.has_ready_alternative(a, now + Duration::from_secs(1), |_| false));
 
         // Rejection cooldown (rejected_until).
         let mut rejected = SessionCandidates::default();
@@ -761,8 +783,8 @@ mod private_policy_tests {
         rejected.learn(b, CandidateKind::Pex);
         let now = Instant::now();
         rejected.rejected(b, now);
-        assert!(!rejected.has_ready_alternative(a, now));
-        assert!(rejected.has_ready_alternative(a, now + REJECTED_PEER_COOLDOWN));
+        assert!(!rejected.has_ready_alternative(a, now, |_| false));
+        assert!(rejected.has_ready_alternative(a, now + REJECTED_PEER_COOLDOWN, |_| false));
 
         // In-flight attempt reservation (attempting).
         let mut in_flight = SessionCandidates::default();
@@ -770,7 +792,7 @@ mod private_policy_tests {
         in_flight.learn(b, CandidateKind::Pex);
         let now = Instant::now();
         in_flight.attempting(b, now + Duration::from_secs(5));
-        assert!(!in_flight.has_ready_alternative(a, now));
-        assert!(in_flight.has_ready_alternative(a, now + Duration::from_secs(5)));
+        assert!(!in_flight.has_ready_alternative(a, now, |_| false));
+        assert!(in_flight.has_ready_alternative(a, now + Duration::from_secs(5), |_| false));
     }
 }
