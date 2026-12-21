@@ -8,6 +8,9 @@ pub(super) const MAX_CANDIDATES: usize = 1024;
 // A stream normally has one source. Bound priority announcements so bad sources cannot
 // place an arbitrarily long run of timeouts in front of healthy PEX/discovery peers.
 const MAX_SOURCES: usize = 8;
+/// How long an admitted upstream that dropped without ever unchoking us or
+/// producing output stays behind other candidates before retry.
+pub(super) const CHOKED_DROP_COOLDOWN: Duration = Duration::from_secs(45);
 /// How long a peer proven to send bytes failing the source signature (#561) stays out
 /// of reconnect and refill selection.
 pub(super) const REJECTED_PEER_COOLDOWN: Duration = Duration::from_secs(120);
@@ -51,6 +54,14 @@ struct Candidate {
     /// Like a rejection, later retry bookkeeping (a productive-output reset, say) cannot
     /// make the peer eligible before it.
     held_until: Option<Instant>,
+    /// `held_until` comes from [`SessionCandidates::cool_down_choked`] alone, so refill may
+    /// lift it when nothing else is left to dial.
+    choked_hold: bool,
+    /// The live-edge part of `held_until` (#601), which releasing a choked hold must keep.
+    edge_until: Option<Instant>,
+    /// End of the ordinary failure backoff set by [`SessionCandidates::failed`], kept apart
+    /// from the holds so releasing a choked hold cannot cut it short.
+    backoff_until: Option<Instant>,
     /// How the address was first learned. Reported only (#700): later upgrades of `kind`
     /// and the source-announce limit never change it, and it never ranks the peer.
     origin: super::PeerSource,
@@ -147,6 +158,9 @@ impl SessionCandidates {
             retry_at: rejected_until.unwrap_or(now),
             rejected_until,
             held_until: None,
+            choked_hold: false,
+            edge_until: None,
+            backoff_until: None,
             origin,
         });
         true
@@ -310,9 +324,58 @@ impl SessionCandidates {
     /// its window was behind the live edge (#601), which says nothing about the link.
     pub(super) fn cool_down(&mut self, addr: SocketAddrV4, until: Instant) {
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            c.choked_hold = false;
+            c.edge_until = Some(c.edge_until.map_or(until, |old| old.max(until)));
             c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
             c.retry_after(c.retry_at);
         }
+    }
+
+    /// [`Self::cool_down`] for a peer that dropped without ever unchoking us or producing
+    /// output. Unlike a live-edge cooldown, refill lifts it with
+    /// [`Self::release_choked_holds`] when no other candidate is left to dial.
+    pub(super) fn cool_down_choked(&mut self, addr: SocketAddrV4, until: Instant) {
+        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            // A longer hold already there keeps the flag only if it is a choked hold too: a
+            // live-edge cooldown clears it and is never lifted early.
+            c.choked_hold = c.held_until.is_none_or(|old| old <= until || c.choked_hold);
+            c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
+            c.retry_after(c.retry_at);
+        }
+    }
+
+    /// Lift every hold set only by [`Self::cool_down_choked`]: the alternative that justified
+    /// it is gone, and waiting would leave the pool with nothing to dial. Returns whether
+    /// any hold was lifted; a live-edge cooldown or failure backoff beneath it still runs.
+    pub(super) fn release_choked_holds(&mut self, now: Instant) -> bool {
+        let mut released = false;
+        for c in &mut self.entries {
+            if c.choked_hold && c.held_until.is_some_and(|until| until > now) {
+                // A live-edge cooldown under the choked hold still runs to its end.
+                c.held_until = c.edge_until.filter(|until| *until > now);
+                c.choked_hold = false;
+                // Only the hold goes: a failure backoff still running stays.
+                c.retry_after(c.backoff_until.map_or(now, |until| until.max(now)));
+                released = true;
+            }
+        }
+        released
+    }
+
+    /// True when at least one other candidate is immediately ready to dial.
+    /// Checking `retry_at <= now` excludes failure backoff, `rejected_until`,
+    /// `held_until`, and in-flight `attempting()` reservations in one invariant,
+    /// so an unreachable failing peer cannot trigger cooldown on the sole live peer.
+    /// `active` names the endpoints already connected, which refill never dials either.
+    pub(super) fn has_ready_alternative(
+        &self,
+        addr: SocketAddrV4,
+        now: Instant,
+        active: impl Fn(SocketAddrV4) -> bool,
+    ) -> bool {
+        self.entries
+            .iter()
+            .any(|c| c.addr != addr && c.retry_at <= now && !active(c.addr))
     }
 
     /// Full-pool exploration survives productive output, which resets ordinary refill
@@ -349,9 +412,10 @@ impl SessionCandidates {
             } else {
                 8
             };
-            c.retry_after(
-                now + Duration::from_secs((1u64 << c.failures.saturating_sub(1).min(3)).min(cap)),
-            );
+            let until =
+                now + Duration::from_secs((1u64 << c.failures.saturating_sub(1).min(3)).min(cap));
+            c.backoff_until = Some(until);
+            c.retry_after(until);
         }
     }
 
@@ -383,6 +447,7 @@ impl SessionCandidates {
         }
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
             c.failures = 0;
+            c.backoff_until = None;
             c.retry_after(Instant::now());
         }
     }
@@ -774,5 +839,132 @@ mod private_policy_tests {
         }
         candidates.learn(allowed, CandidateKind::Discovered);
         assert_eq!(candidates.eligible(Instant::now()), vec![allowed]);
+    }
+
+    #[test]
+    fn only_a_choked_hold_is_lifted_when_nothing_else_can_be_dialled() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let b: SocketAddrV4 = "198.51.100.2:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        candidates.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        candidates.cool_down(b, now + Duration::from_secs(30));
+        assert!(candidates.eligible(now).is_empty());
+        assert!(candidates.release_choked_holds(now));
+        assert_eq!(candidates.eligible(now), vec![a]);
+        assert!(
+            !candidates.release_choked_holds(now),
+            "the live-edge hold stays"
+        );
+        // A live-edge cooldown on a choked-held peer makes its hold a regular one.
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        candidates.cool_down(a, now + Duration::from_secs(10));
+        assert!(!candidates.release_choked_holds(now));
+    }
+
+    #[test]
+    fn releasing_a_choked_hold_keeps_a_shorter_live_edge_cooldown() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        let now = Instant::now();
+        candidates.cool_down(a, now + Duration::from_secs(10));
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        assert!(candidates.release_choked_holds(now));
+        assert!(candidates.eligible(now + Duration::from_secs(9)).is_empty());
+        assert_eq!(candidates.eligible(now + Duration::from_secs(10)), vec![a]);
+    }
+
+    #[test]
+    fn a_shorter_choked_hold_over_a_longer_one_stays_releasable() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        let now = Instant::now();
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        candidates.cool_down_choked(a, now + Duration::from_secs(1));
+        assert!(candidates.release_choked_holds(now));
+        assert_eq!(candidates.eligible(now), vec![a]);
+    }
+
+    #[test]
+    fn releasing_a_choked_hold_keeps_the_failure_backoff() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        let now = Instant::now();
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        candidates.failed(a, now);
+        assert!(candidates.release_choked_holds(now));
+        assert!(
+            candidates.eligible(now).is_empty(),
+            "the one-second failure backoff still runs"
+        );
+        assert_eq!(candidates.eligible(now + Duration::from_secs(1)), vec![a]);
+    }
+
+    #[test]
+    fn an_active_peer_is_not_a_ready_alternative() {
+        // Two connected peers and no standby: losing one has no replacement to dial.
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let b: SocketAddrV4 = "198.51.100.2:8622".parse().unwrap();
+        let c: SocketAddrV4 = "198.51.100.3:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        candidates.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        assert!(!candidates.has_ready_alternative(a, now, |addr| addr == b));
+        candidates.learn(c, CandidateKind::Pex);
+        let now = Instant::now();
+        assert!(candidates.has_ready_alternative(a, now, |addr| addr == b));
+    }
+
+    #[test]
+    fn has_ready_alternative_excludes_cooldowns_failures_rejections_and_attempts() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let b: SocketAddrV4 = "198.51.100.2:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        let now = Instant::now();
+        assert!(!candidates.has_ready_alternative(a, now, |_| false));
+
+        // Ready alternative.
+        candidates.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        assert!(candidates.has_ready_alternative(a, now, |_| false));
+
+        // Explicit cooldown (held_until).
+        candidates.cool_down(b, now + Duration::from_secs(10));
+        assert!(!candidates.has_ready_alternative(a, now, |_| false));
+        assert!(candidates.has_ready_alternative(a, now + Duration::from_secs(10), |_| false));
+
+        // Failure backoff (retry_at > now, held_until == None).
+        let mut failing = SessionCandidates::default();
+        failing.learn(a, CandidateKind::Pex);
+        failing.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        failing.failed(b, now);
+        assert!(!failing.has_ready_alternative(a, now, |_| false));
+        assert!(failing.has_ready_alternative(a, now + Duration::from_secs(1), |_| false));
+
+        // Rejection cooldown (rejected_until).
+        let mut rejected = SessionCandidates::default();
+        rejected.learn(a, CandidateKind::Pex);
+        rejected.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        rejected.rejected(b, now);
+        assert!(!rejected.has_ready_alternative(a, now, |_| false));
+        assert!(rejected.has_ready_alternative(a, now + REJECTED_PEER_COOLDOWN, |_| false));
+
+        // In-flight attempt reservation (attempting).
+        let mut in_flight = SessionCandidates::default();
+        in_flight.learn(a, CandidateKind::Pex);
+        in_flight.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        in_flight.attempting(b, now + Duration::from_secs(5));
+        assert!(!in_flight.has_ready_alternative(a, now, |_| false));
+        assert!(in_flight.has_ready_alternative(a, now + Duration::from_secs(5), |_| false));
     }
 }

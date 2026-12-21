@@ -170,21 +170,34 @@ pub(super) fn spawn_candidate_connects(mut inputs: CandidateConnectInputs<'_>) {
     if !inputs.include_discovered && sources + pex == 0 {
         return;
     }
-    let active = inputs
+    let active: HashSet<SocketAddrV4> = inputs
         .peers
         .values()
         .map(|peer| peer.addr)
         .chain(inputs.held)
         .collect();
     let now = Instant::now();
+    let include_discovered = inputs.include_discovered;
+    let list = |candidates: &SessionCandidates| {
+        if include_discovered {
+            candidates.eligible(now)
+        } else {
+            candidates.eligible_learned(now)
+        }
+    };
+    let mut eligible = list(inputs.candidates);
+    // A choked peer's cooldown assumed another candidate to dial. If that one is gone too,
+    // dial the choked peer again rather than leave the pool waiting.
+    if inputs.pending.is_empty()
+        && inputs.tasks.is_empty()
+        && eligible.iter().all(|addr| active.contains(addr))
+        && inputs.candidates.release_choked_holds(now)
+    {
+        eligible = list(inputs.candidates);
+    }
     let cohort = inputs
         .candidates
         .exploration_cohort(now, &active, inputs.pending);
-    let eligible = if inputs.include_discovered {
-        inputs.candidates.eligible(now)
-    } else {
-        inputs.candidates.eligible_learned(now)
-    };
     for addr in eligible {
         if Some(inputs.candidates.explorations(addr)) != cohort {
             continue;
@@ -774,6 +787,7 @@ pub(super) async fn retransmit_stalled_requests(
 }
 
 /// Shared terminal path, after the generation's queued reliable events are handled.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // terminal pool path already threads the shared state
 pub(super) async fn handle_pool_peer_loss(
     peer_id: u64,
@@ -785,13 +799,52 @@ pub(super) async fn handle_pool_peer_loss(
     loss_count: &mut usize,
     peer_count: &AtomicU32,
 ) -> bool {
+    handle_pool_peer_loss_with(
+        peer_id,
+        reason,
+        peers,
+        continuity,
+        chunks_per_piece,
+        candidates,
+        loss_count,
+        peer_count,
+        |_| false,
+    )
+    .await
+}
+
+/// [`handle_pool_peer_loss`] for a pool that also holds endpoints refill will not dial yet:
+/// `unavailable` names them (an activation's socket, admissions still deferred), so they do
+/// not count as a ready alternative when deciding a choked peer's cooldown.
+#[allow(clippy::too_many_arguments)] // terminal pool path already threads the shared state
+pub(super) async fn handle_pool_peer_loss_with(
+    peer_id: u64,
+    reason: PeerLossReason,
+    peers: &mut BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+    chunks_per_piece: u16,
+    candidates: &mut SessionCandidates,
+    loss_count: &mut usize,
+    peer_count: &AtomicU32,
+    unavailable: impl Fn(SocketAddrV4) -> bool,
+) -> bool {
     let lost_producer = peers.get(&peer_id).is_some_and(|peer| peer.produced_output);
+    let choked_zero_output = !lost_producer
+        && peers.contains_key(&peer_id)
+        && !continuity.active_peers.ever_unchoked(peer_id);
     if let Some(lost) = drop_peer_runtime(peer_id, peers, continuity) {
         crate::alog!(
             "[ace] {lost}: upstream peer lost ({reason})",
             lost = candidates.policy().log_endpoint(lost),
             reason = reason
         );
+        if choked_zero_output {
+            let now = Instant::now();
+            let active = |addr| unavailable(addr) || peers.values().any(|peer| peer.addr == addr);
+            if candidates.has_ready_alternative(lost, now, active) {
+                candidates.cool_down_choked(lost, now + reconnect::CHOKED_DROP_COOLDOWN);
+            }
+        }
         record_pool_losses(candidates, loss_count, [lost]);
         let newly_lost = advance_pool_requests(peers, continuity, chunks_per_piece).await;
         record_pool_losses(candidates, loss_count, newly_lost);

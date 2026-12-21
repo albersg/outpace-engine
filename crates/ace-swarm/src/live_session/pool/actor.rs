@@ -1051,7 +1051,9 @@ impl PoolActor<'_> {
             PeerEvent::Lost {
                 peer_id, reason, ..
             } => {
-                if handle_pool_peer_loss(
+                let held = self.activation.as_ref().map(|job| job.addr);
+                let deferred = &self.learned_pending;
+                if handle_pool_peer_loss_with(
                     peer_id,
                     reason,
                     &mut self.peers,
@@ -1060,6 +1062,7 @@ impl PoolActor<'_> {
                     self.candidates,
                     &mut self.loss_count,
                     self.peer_count,
+                    |addr| held == Some(addr) || deferred.contains(&addr),
                 )
                 .await
                     && !self.has_work_without_peers()
@@ -1517,7 +1520,9 @@ impl PoolActor<'_> {
         );
         // The ordinary loss path also refreshes stale source transports when the
         // last producer goes; an empty pool ends after this message is handled.
-        handle_pool_peer_loss(
+        let held = self.activation.as_ref().map(|job| job.addr);
+        let deferred = &self.learned_pending;
+        handle_pool_peer_loss_with(
             peer_id,
             PeerLossReason::SignatureRejected,
             &mut self.peers,
@@ -1526,6 +1531,7 @@ impl PoolActor<'_> {
             self.candidates,
             &mut self.loss_count,
             self.peer_count,
+            |addr| held == Some(addr) || deferred.contains(&addr),
         )
         .await;
         self.candidates.rejected(addr, Instant::now());

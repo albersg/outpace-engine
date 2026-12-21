@@ -68,6 +68,7 @@ struct ActivePeer {
     min_piece: u64,
     max_piece: u64,
     unchoked: bool,
+    ever_unchoked: bool,
     in_flight: BTreeSet<u64>,
     delivery_ms: u16,
 }
@@ -127,6 +128,7 @@ impl ActivePeers {
                 min_piece: window.min_piece.max(0) as u64,
                 max_piece: window.max_piece.max(0) as u64,
                 unchoked: false,
+                ever_unchoked: false,
                 in_flight: BTreeSet::new(),
                 delivery_ms: 0,
             },
@@ -212,6 +214,9 @@ impl ActivePeers {
     pub fn set_unchoked(&mut self, id: u64, unchoked: bool) {
         if let Some(peer) = self.peers.get_mut(&id) {
             peer.unchoked = unchoked;
+            if unchoked {
+                peer.ever_unchoked = true;
+            }
         }
     }
 
@@ -705,6 +710,11 @@ impl ActivePeers {
     /// Whether peer `id` has unchoked us.
     pub fn is_unchoked(&self, id: u64) -> bool {
         self.peers.get(&id).is_some_and(|peer| peer.unchoked)
+    }
+
+    /// Whether peer `id` has ever unchoked us during this admission.
+    pub fn ever_unchoked(&self, id: u64) -> bool {
+        self.peers.get(&id).is_some_and(|peer| peer.ever_unchoked)
     }
 
     /// A piece finished: clear it from every peer's in-flight set (it may be tracked against
