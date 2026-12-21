@@ -40,6 +40,9 @@ struct Candidate {
     /// Like a rejection, later retry bookkeeping (a productive-output reset, say) cannot
     /// make the peer eligible before it.
     held_until: Option<Instant>,
+    /// `held_until` comes from [`SessionCandidates::cool_down_choked`] alone, so refill may
+    /// lift it when nothing else is left to dial.
+    choked_hold: bool,
     /// How the address was first learned. Reported only (#700): later upgrades of `kind`
     /// and the source-announce limit never change it, and it never ranks the peer.
     origin: super::PeerSource,
@@ -135,6 +138,7 @@ impl SessionCandidates {
             retry_at: rejected_until.unwrap_or(now),
             rejected_until,
             held_until: None,
+            choked_hold: false,
             origin,
         });
     }
@@ -297,9 +301,37 @@ impl SessionCandidates {
     /// its window was behind the live edge (#601), which says nothing about the link.
     pub(super) fn cool_down(&mut self, addr: SocketAddrV4, until: Instant) {
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            c.choked_hold = false;
             c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
             c.retry_after(c.retry_at);
         }
+    }
+
+    /// [`Self::cool_down`] for a peer that dropped without ever unchoking us or producing
+    /// output. Unlike a live-edge cooldown, refill lifts it with
+    /// [`Self::release_choked_holds`] when no other candidate is left to dial.
+    pub(super) fn cool_down_choked(&mut self, addr: SocketAddrV4, until: Instant) {
+        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            c.choked_hold = c.held_until.is_none_or(|old| old <= until);
+            c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
+            c.retry_after(c.retry_at);
+        }
+    }
+
+    /// Lift every hold set only by [`Self::cool_down_choked`]: the alternative that justified
+    /// it is gone, and waiting would leave the pool with nothing to dial. Returns whether
+    /// any candidate became ready.
+    pub(super) fn release_choked_holds(&mut self, now: Instant) -> bool {
+        let mut released = false;
+        for c in &mut self.entries {
+            if c.choked_hold && c.held_until.is_some_and(|until| until > now) {
+                c.held_until = None;
+                c.choked_hold = false;
+                c.retry_after(now);
+                released = true;
+            }
+        }
+        released
     }
 
     /// True when at least one other candidate is immediately ready to dial.
@@ -731,6 +763,29 @@ mod private_policy_tests {
         }
         candidates.learn(allowed, CandidateKind::Discovered);
         assert_eq!(candidates.eligible(Instant::now()), vec![allowed]);
+    }
+
+    #[test]
+    fn only_a_choked_hold_is_lifted_when_nothing_else_can_be_dialled() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let b: SocketAddrV4 = "198.51.100.2:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        candidates.learn(b, CandidateKind::Pex);
+        let now = Instant::now();
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        candidates.cool_down(b, now + Duration::from_secs(30));
+        assert!(candidates.eligible(now).is_empty());
+        assert!(candidates.release_choked_holds(now));
+        assert_eq!(candidates.eligible(now), vec![a]);
+        assert!(
+            !candidates.release_choked_holds(now),
+            "the live-edge hold stays"
+        );
+        // A live-edge cooldown on a choked-held peer makes its hold a regular one.
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        candidates.cool_down(a, now + Duration::from_secs(10));
+        assert!(!candidates.release_choked_holds(now));
     }
 
     #[test]

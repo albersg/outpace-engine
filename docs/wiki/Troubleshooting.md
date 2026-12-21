@@ -179,11 +179,13 @@ Check the stream's `/status` while it stalls:
   A regular swap requires a fresher, unchoked candidate and another proven upstream
   that still covers the next piece. The lag threshold is five pieces. The decision uses
   the edge independent upstreams agree on, capped at the newest piece Outpace has received.
-  (edge) An upstream that has neither unchoked Outpace nor delivered anything after
-  6 seconds is replaced first, by an unchoked candidate that covers the next piece and
-  reaches the admission floor, even when that candidate is not fresher. When such a peer
-  drops, Outpace waits 45 seconds before dialling it again, but only if another candidate
-  is ready to dial, so a small swarm never waits on it.
+  (edge) While another upstream that has delivered output and unchoked Outpace still
+  covers the next piece, an upstream that has neither unchoked Outpace nor delivered
+  anything after 6 seconds is the first one considered for a swap. It can be replaced by
+  an unchoked candidate that covers the next piece and reaches the admission floor, even
+  when that candidate is not fresher. When such a peer drops while another candidate is
+  ready to dial, Outpace holds it back for up to 45 seconds. If nothing else is left to
+  dial before then, it is dialled again right away.
   If the next piece stays outstanding for two request timeouts without output, Outpace
   can probe a fresher candidate even while the current windows still cover that piece.
   The candidate must deliver the next piece before it replaces an upstream.

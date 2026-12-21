@@ -170,21 +170,34 @@ pub(super) fn spawn_candidate_connects(mut inputs: CandidateConnectInputs<'_>) {
     if !inputs.include_discovered && sources + pex == 0 {
         return;
     }
-    let active = inputs
+    let active: HashSet<SocketAddrV4> = inputs
         .peers
         .values()
         .map(|peer| peer.addr)
         .chain(inputs.held)
         .collect();
     let now = Instant::now();
+    let include_discovered = inputs.include_discovered;
+    let list = |candidates: &SessionCandidates| {
+        if include_discovered {
+            candidates.eligible(now)
+        } else {
+            candidates.eligible_learned(now)
+        }
+    };
+    let mut eligible = list(inputs.candidates);
+    // A choked peer's cooldown assumed another candidate to dial. If that one is gone too,
+    // dial the choked peer again rather than leave the pool waiting.
+    if inputs.pending.is_empty()
+        && inputs.tasks.is_empty()
+        && eligible.iter().all(|addr| active.contains(addr))
+        && inputs.candidates.release_choked_holds(now)
+    {
+        eligible = list(inputs.candidates);
+    }
     let cohort = inputs
         .candidates
         .exploration_cohort(now, &active, inputs.pending);
-    let eligible = if inputs.include_discovered {
-        inputs.candidates.eligible(now)
-    } else {
-        inputs.candidates.eligible_learned(now)
-    };
     for addr in eligible {
         if Some(inputs.candidates.explorations(addr)) != cohort {
             continue;
@@ -760,7 +773,7 @@ pub(super) async fn handle_pool_peer_loss(
             let now = Instant::now();
             let active = |addr| peers.values().any(|peer| peer.addr == addr);
             if candidates.has_ready_alternative(lost, now, active) {
-                candidates.cool_down(lost, now + reconnect::CHOKED_DROP_COOLDOWN);
+                candidates.cool_down_choked(lost, now + reconnect::CHOKED_DROP_COOLDOWN);
             }
         }
         record_pool_losses(candidates, loss_count, [lost]);
