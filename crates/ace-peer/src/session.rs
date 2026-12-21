@@ -577,6 +577,7 @@ impl PeerSession<TcpStream> {
 /// can't stall a connecting task indefinitely.
 pub async fn connect(addr: &str) -> Result<PeerSession<TcpStream>> {
     let stream = with_timeout(DEFAULT_PEER_TIMEOUT, TcpStream::connect(addr)).await??;
+    let _ = stream.set_nodelay(true);
     Ok(PeerSession::new(stream))
 }
 
@@ -1984,6 +1985,16 @@ mod tests {
             .is_err());
         client_task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn connect_enables_tcp_nodelay() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+    let session = connect(&addr.to_string()).await.unwrap();
+    assert_eq!(session.get_ref().nodelay().ok(), Some(true));
+    drop(accept.await.unwrap());
 }
 
 #[cfg(test)]
