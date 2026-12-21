@@ -791,6 +791,12 @@ pub(super) struct Continuity {
     /// sweep. An entry outlives the cursor passing its piece: the pieces queued behind it are
     /// still on their way.
     chunk_at: Vec<(u64, u64, EffectiveInstant)>,
+    /// For each solo piece restarted after its owner went silent or left, the most distinct
+    /// chunks any owner had delivered before its bytes were discarded. The next owner sends
+    /// that prefix again; until it goes past this mark its chunks are not new progress for
+    /// the stale clock, so repeated handovers cannot keep a stuck pool alive. Pruned with
+    /// the cursor and cleared with the pool.
+    solo_high_water: BTreeMap<u64, usize>,
     /// The cursor piece that already received its one backup, even if a holder left.
     /// It is not cleared: playback only moves forward, so the next cursor is another piece.
     hedged_cursor: Option<u64>,

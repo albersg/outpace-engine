@@ -306,6 +306,14 @@ impl PieceReassembler {
         self.partial.contains_key(&index)
     }
 
+    /// How many distinct block offsets `index` holds while it is still a partial piece: `0`
+    /// once it is complete, passed, or was never started.
+    pub fn partial_blocks(&self, index: u64) -> usize {
+        self.partial
+            .get(&index)
+            .map_or(0, |piece| piece.filled_offsets.len())
+    }
+
     /// Discard only incomplete bytes for a rejected piece before requesting it again.
     /// The emit cursor and completed, authenticated pieces remain unchanged.
     pub fn discard_partial(&mut self, index: u64) {

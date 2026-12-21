@@ -218,6 +218,7 @@ impl Continuity {
                 contribution_observer: None,
                 requested_at: HashMap::new(),
                 chunk_at: Vec::new(),
+                solo_high_water: BTreeMap::new(),
                 hedged_cursor: None,
                 next_needed_since: EffectiveInstant(now),
                 head: max_piece,
@@ -265,6 +266,7 @@ impl Continuity {
         self.scheduler.clear_in_flight();
         self.active_peers = ActivePeers::new();
         self.chunk_at.clear();
+        self.solo_high_water.clear();
         self.received_chunks.clear();
         // Peer ids restart with each pool, so no solo owner survives; its partial goes too.
         for piece in self.solo.release_all() {
@@ -399,6 +401,13 @@ impl Continuity {
     /// fetches every chunk itself, and requeue it. Peer slots are left to the caller,
     /// so a silent owner's held slot steers the retry to another peer.
     pub(super) fn restart_solo_piece(&mut self, piece: u64) {
+        let next_needed = self.reasm.next_needed();
+        self.solo_high_water.retain(|&p, _| p >= next_needed);
+        let held = self.reasm.partial_blocks(piece);
+        if held > 0 {
+            let high = self.solo_high_water.entry(piece).or_insert(0);
+            *high = (*high).max(held);
+        }
         self.reasm.discard_partial(piece);
         self.received_chunks.remove(&piece);
         self.piece_producers.remove(&piece);
@@ -503,14 +512,19 @@ impl Continuity {
     /// stale. A piece below `piece` that the peer holds gets nothing from this chunk: a peer
     /// that keeps sending other pieces may never send it. Output alone no longer decides either.
     pub(super) fn note_peer_chunk(&mut self, peer_id: u64, piece: u64, now: EffectiveInstant) {
-        // The piece being received is nearly always the newest entry.
+        // The piece being received is nearly always the newest entry. An older entry moves to
+        // the end, so the list stays in order of last chunk and a full list forgets the peer
+        // and piece that went quiet longest.
         match self
             .chunk_at
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.0 == piece && entry.1 == peer_id)
+            .iter()
+            .rposition(|entry| entry.0 == piece && entry.1 == peer_id)
         {
-            Some(entry) => entry.2 = now,
+            Some(last) if last + 1 == self.chunk_at.len() => self.chunk_at[last].2 = now,
+            Some(older) => {
+                self.chunk_at.remove(older);
+                self.chunk_at.push((piece, peer_id, now));
+            }
             None => {
                 if self.chunk_at.len() >= CHUNK_CLOCKS {
                     self.chunk_at.remove(0);
@@ -518,7 +532,16 @@ impl Continuity {
                 self.chunk_at.push((piece, peer_id, now));
             }
         }
-        self.last_chunk = Some(now);
+        // A restarted solo piece's new owner first sends again what an earlier owner sent.
+        let replay = !self.solo_high_water.is_empty()
+            && self.solo_high_water.get(&piece).is_some_and(|&high| {
+                // A piece the chunk completed holds no partial: that is progress.
+                let held = self.reasm.partial_blocks(piece);
+                held != 0 && held <= high
+            });
+        if !replay {
+            self.last_chunk = Some(now);
+        }
     }
 
     /// Whether a peer that holds `piece` delivered a chunk of `piece`, or of a lower piece,
@@ -555,6 +578,23 @@ impl Continuity {
         let next_needed = self.reasm.next_needed();
         due.sort_unstable();
         let mut reserved = BTreeMap::new();
+        // A parked solo piece is placed with its owner before any retry, so its slot is spoken
+        // for first, with the same checks that placement makes.
+        if !self.solo.is_empty() {
+            for (piece, owner) in self.solo.owned_peers() {
+                if piece < next_needed
+                    || piece > head
+                    || self.scheduler.is_completed(piece)
+                    || self.active_peers.has_in_flight(owner, piece)
+                {
+                    continue;
+                }
+                let taken = reserved.get(&owner).copied().unwrap_or(0);
+                if queue_room(owner) > taken {
+                    reserved.insert(owner, taken + 1);
+                }
+            }
+        }
         let mut pending = self
             .active_peers
             .pending_retries(&self.scheduler, next_needed)
@@ -576,8 +616,20 @@ impl Continuity {
         due.retain(|&piece| {
             // Merge the two sorted streams without allocating a second batch. An
             // older retry has no timer, but still gets first choice of backup slots.
-            while let Some(earlier) = pending.next_if(|&p| p < piece) {
-                reserve(earlier);
+            // A due piece that is also a pending retry (its holder left after a
+            // retry) takes one slot, not two.
+            let mut pending_retry = false;
+            while let Some(earlier) = pending.next_if(|&p| p <= piece) {
+                if earlier == piece {
+                    pending_retry = true;
+                } else {
+                    reserve(earlier);
+                }
+            }
+            // A due piece nobody holds and no retry remembers is placed by plain
+            // assignment after every retry, so it takes no retry's slot.
+            if !pending_retry && self.active_peers.in_flight_peers(piece) == 0 {
+                return true;
             }
             reserve(piece) || !self.piece_is_arriving(piece, now)
         });
@@ -640,6 +692,7 @@ impl Continuity {
         self.active_peers.prune_below(floor);
         self.requested_at.retain(|&p, _| p >= floor);
         self.received_chunks.retain(|&p, _| p >= floor);
+        self.solo_high_water.retain(|&p, _| p >= floor);
         self.piece_producers.retain(|&p, _| p >= floor);
         self.solo.prune_below(floor);
         self.next_needed_since = now;
@@ -673,6 +726,7 @@ impl Continuity {
         self.active_peers.prune_below(target);
         self.requested_at.retain(|&p, _| p >= target);
         self.received_chunks.retain(|&p, _| p >= target);
+        self.solo_high_water.retain(|&p, _| p >= target);
         self.piece_producers.retain(|&p, _| p >= target);
         self.solo.prune_below(target);
         self.next_needed_since = now;
