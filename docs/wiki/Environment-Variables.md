@@ -53,7 +53,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_BROADCAST_OPTIONS`](Configuration#broadcasting-and-ingest) | `broadcast.options` | `{}` | all | Per-broadcast metadata profiles (JSON), plus the catalog `register` opt-in from v1.5.0. |
 | [`OUTPACE_BROADCAST_CATALOG_REGISTER`](Configuration#broadcasting-and-ingest) | `broadcast.catalog_register` | `false` | 1.3.0 | Register every public broadcast with the AceStream catalog. Without it, single broadcasts can still opt in (`outpace broadcast --register`, edge). |
 | [`OUTPACE_BROADCAST_KEY_NAMES`](Configuration#broadcasting-and-ingest) | `broadcast.key_names` | `false` | 1.5.0 | Give every broadcast a self-certifying [key name](Broadcasting#key-names) published in the DHT. Without it, single broadcasts can opt in (`--key-name`, a profile's `key_name`). |
-| [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `broadcast.sources` | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON). Treat as a secret. |
+| [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `broadcast.sources` | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON); (edge) a change applies with a reload. Treat as a secret. |
 | [`OUTPACE_CACHE_DIR`](Configuration#storage-and-cache) | `store.cache.dir` | `<data dir>/cache` | all | Disk-cache root. Wiped at startup. |
 | [`OUTPACE_CACHE_TYPE`](Configuration#storage-and-cache) | `store.cache.type` | `memory` | all | Where seeding pieces are kept: `memory` or `disk`. |
 | [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts) | `discovery.catalog_hosts` | built-in hosts | 1.5.0 | Catalog endpoints for content-id and infohash lookups, tried in order and replacing the built-in list: comma-separated `host[:port]`, port `8081` by default, at most 8. |
@@ -124,7 +124,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_SRT_MAX_CONNECTIONS`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.max_connections` | `4` | srt build | Simultaneous SRT connections, 1–16. |
 | [`OUTPACE_SRT_PASSPHRASE_FILE`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.passphrase_file` | unset | srt build | SRT passphrase file. Required with `OUTPACE_SRT_BIND`. |
 | [`OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`](Configuration#live-recovery-advanced) | `stream.recovery.stale_upstream_timeout_ms` | `12000` | all | Rebuild the peer pool after this long without progress. |
-| [`OUTPACE_SUPPORT_SOURCES`](Configuration#support-sources) | `support.sources` | unset (off) | all | Streams kept running and seeding with no viewer (JSON). |
+| [`OUTPACE_SUPPORT_SOURCES`](Configuration#support-sources) | `support.sources` | unset (off) | all | Streams kept running and seeding with no viewer (JSON); (edge) a change applies with a reload. |
 | [`OUTPACE_TRACKER_ALLOW_NON_GLOBAL`](Configuration#discovery-trackers-and-resolution) | `discovery.tracker_allow_non_global` | off | all | Exact `1`: allow announcing to trackers on private addresses. |
 | [`OUTPACE_TRACKERS`](Configuration#broadcasting-and-ingest) | `discovery.trackers` | built-in public tracker | all | Trackers written into new broadcasts. From v1.5.0, also extra trackers for content-id lookups through the peer-metadata fallback. |
 | [`OUTPACE_VOD_DISK_RESERVE_BYTES`](Configuration#vod-free-space-check) | `store.vod_disk_reserve_bytes` | 256 MiB | 1.2.0 | Free space a disk-cached VOD download must leave. For multi-file VOD, v1.5.0 and later apply the check to the selected file's covering pieces. |

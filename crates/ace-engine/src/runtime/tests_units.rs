@@ -1,6 +1,6 @@
 //! Reloads of a running engine, over its own HTTP API and real loopback listeners.
 
-use super::super::{build_runtime, serve_http_until};
+use super::super::{build_runtime, serve_http_until, EngineRuntime};
 use super::*;
 use crate::healthcheck::recorded_address;
 use crate::test_dir::TestDir;
@@ -31,11 +31,20 @@ async fn with_engine<F: Future<Output = Engine>>(
     adjust: impl FnOnce(&mut Config, &TestDir),
     test: impl FnOnce(Engine) -> F,
 ) {
+    with_runtime(adjust, |_| {}, test).await;
+}
+
+/// [`with_engine`] that also changes the built runtime before it serves.
+async fn with_runtime<F: Future<Output = Engine>>(
+    adjust: impl FnOnce(&mut Config, &TestDir),
+    prepare: impl FnOnce(&mut EngineRuntime),
+    test: impl FnOnce(Engine) -> F,
+) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let metrics = tokio::runtime::Handle::current().metrics();
             let before = metrics.num_alive_tasks();
-            let engine = test(Engine::start(adjust).await).await;
+            let engine = test(Engine::start(adjust, prepare).await).await;
             let (dir, http) = (engine.dir, engine.http);
             engine.stop.send(()).unwrap();
             timeout(LIMIT, engine.serving)
@@ -62,7 +71,10 @@ async fn until(mut done: impl FnMut() -> bool) {
 }
 
 impl Engine {
-    async fn start(adjust: impl FnOnce(&mut Config, &TestDir)) -> Self {
+    async fn start(
+        adjust: impl FnOnce(&mut Config, &TestDir),
+        prepare: impl FnOnce(&mut EngineRuntime),
+    ) -> Self {
         let dir = TestDir::new("units");
         let mut config = Config {
             bind: ANY.parse().unwrap(),
@@ -76,7 +88,8 @@ impl Engine {
             ..Config::default()
         };
         adjust(&mut config, &dir);
-        let runtime = build_runtime(config, vec![]).await.unwrap();
+        let mut runtime = build_runtime(config, vec![]).await.unwrap();
+        prepare(&mut runtime);
         let broadcasts = runtime.broadcasts.clone();
         let announced = runtime.announce_port_tx.subscribe();
         let reachability = runtime.reachability_tx.subscribe();
@@ -607,6 +620,10 @@ async fn casting_uses_the_current_http_address() {
             network: summary.network(),
             cast: cast.clone(),
             data_dir: config.data_dir.clone(),
+            support: crate::support::SupportService::new(
+                runtime.manager.clone(),
+                runtime.seed_registry.clone(),
+            ),
         },
         &config,
     );
@@ -818,3 +835,6 @@ async fn http_stays_when_its_new_address_cannot_be_recorded() {
     )
     .await;
 }
+
+#[path = "tests_declarations.rs"]
+mod declarations;

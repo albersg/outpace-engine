@@ -1127,3 +1127,45 @@ async fn pull206_queued_http_attach_returns_503_while_detach_holds_real_disk_fen
         serde_json::json!({"error":{"code":"broadcast_service_stopping"}})
     );
 }
+
+#[tokio::test]
+async fn a_failed_identity_save_can_be_retried() {
+    let dir = temp_dir();
+    let observer = persistence_observer();
+    let registry = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
+        &dir,
+        observer.clone(),
+    ));
+    let seed = SeedRegistry::new();
+
+    observer.fail_next(PersistOperation::FileSync);
+    assert!(matches!(
+        registry.mint("retry-save", &[], &seed, 2 << 20).await,
+        Err(BroadcastError::PersistenceFailed)
+    ));
+    let minted = registry
+        .mint("retry-save", &[], &seed, 2 << 20)
+        .await
+        .expect("a new identity is minted once the save works");
+    let reserved = minted.cursor.reserved_until();
+    let identity = minted.infohash;
+    registry.shutdown().await.unwrap();
+
+    // A resumed identity whose reservation save fails keeps its saved fence on retry.
+    let observer = persistence_observer();
+    let resumed = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
+        &dir,
+        observer.clone(),
+    ));
+    observer.fail_next(PersistOperation::FileSync);
+    assert!(matches!(
+        resumed.mint("retry-save", &[], &seed, 2 << 20).await,
+        Err(BroadcastError::PersistenceFailed)
+    ));
+    let again = resumed
+        .mint("retry-save", &[], &seed, 2 << 20)
+        .await
+        .expect("the saved identity resumes once the save works");
+    assert_eq!(again.infohash, identity);
+    assert!(again.cursor.start_piece() >= reserved);
+}

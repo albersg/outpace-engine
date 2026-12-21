@@ -118,12 +118,12 @@ Columns:
 | `broadcast.ingest.srt.passphrase_file` | `OUTPACE_SRT_PASSPHRASE_FILE` | `path` | `(unset)` | reload | reload (srt) | local-access | File holding the SRT passphrase. |
 | `broadcast.ingest.srt.latency_ms` | `OUTPACE_SRT_LATENCY_MS` | `uint (ms)` | `120` | reload | reload (srt) |  | SRT receive latency. |
 | `broadcast.ingest.srt.max_connections` | `OUTPACE_SRT_MAX_CONNECTIONS` | `uint (connections)` | `4` | reload | reload (srt) |  | Concurrent SRT publishers. |
-| `broadcast.sources` | `OUTPACE_BROADCAST_SOURCES` | `map` | `{}` | restart | reload (broadcast_sources) | secret | Declared pull sources, by broadcast name. |
+| `broadcast.sources` | `OUTPACE_BROADCAST_SOURCES` | `map` | `{}` | reload | reload (broadcast_sources) | secret | Declared pull sources, by broadcast name. |
 | `broadcast.sources_allow_non_global` | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE` | `bool` | `false` | now (new source attachments and reconnects) | live (new source attachments and reconnects) |  | Allow pull sources on non-global addresses (env: exact `1`). |
 | `broadcast.options` | `OUTPACE_BROADCAST_OPTIONS` | `map` | `{}` | now (new identity admissions) | live (new identity admissions) |  | Origination profiles, by broadcast name. |
 | `broadcast.catalog_register` | `OUTPACE_BROADCAST_CATALOG_REGISTER` | `bool` | `false` | now | live (now) |  | Register public broadcasts with the AceStream catalog. |
 | `broadcast.key_names` | `OUTPACE_BROADCAST_KEY_NAMES` | `bool` | `false` | now (new identity admissions) | live (new identity admissions) |  | Give every broadcast a self-certifying `key:` name. |
-| `support.sources` | `OUTPACE_SUPPORT_SOURCES` | `map` | `(unset)` | restart | reload (support) | secret | Autonomous support sources. |
+| `support.sources` | `OUTPACE_SUPPORT_SOURCES` | `map` | `(unset)` | reload | reload (support) | secret | Autonomous support sources. |
 | `cast.enabled` | `OUTPACE_ENABLE_CAST` | `bool` | `false` | now | live (now) |  | Serve the DLNA/UPnP casting routes. |
 | `proxy.url` | `OUTPACE_PROXY` | `string` | `(unset)` | restart | restart | secret | Outbound SOCKS5 proxy URL. |
 | `proxy.mode` | `OUTPACE_PROXY_MODE` | `enum(off, on, fallback)` | `"off"` | restart | restart |  | When peer, tracker and catalog connections use the proxy. |

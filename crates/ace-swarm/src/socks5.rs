@@ -322,9 +322,11 @@ async fn negotiate(
 }
 
 async fn open_proxy(host: &str, port: u16) -> Result<TcpStream, Socks5Error> {
-    TcpStream::connect((host, port))
+    let stream = TcpStream::connect((host, port))
         .await
-        .map_err(|_| Socks5Error::ProxyConnect)
+        .map_err(|_| Socks5Error::ProxyConnect)?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 /// Open a TCP connection to `target` through the proxy at `proxy_host:proxy_port`.
@@ -823,5 +825,43 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, Socks5Error::Reply(REPLY_COMMAND_NOT_SUPPORTED));
+    }
+
+    #[tokio::test]
+    async fn open_proxy_connect_and_udp_associate_enable_tcp_nodelay() {
+        let echo = echo_server().await;
+        let (addr, _seen) = proxy(NO_AUTH).await;
+        let stream = connect(
+            "127.0.0.1",
+            addr.port(),
+            None,
+            TargetAddr::Ip(echo),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.nodelay().ok(), Some(true));
+        drop(stream);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let raw = open_proxy("127.0.0.1", raw_addr.port()).await.unwrap();
+        assert_eq!(raw.nodelay().ok(), Some(true));
+        drop(raw);
+        drop(accept.await.unwrap());
+
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let (udp_addr, _seen) = proxy(FakeProxy {
+            relay: Some(relay_addr),
+            ..NO_AUTH
+        })
+        .await;
+        let (control, _got) =
+            udp_associate("127.0.0.1", udp_addr.port(), None, Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert_eq!(control.nodelay().ok(), Some(true));
     }
 }
