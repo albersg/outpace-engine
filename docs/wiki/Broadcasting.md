@@ -465,7 +465,9 @@ If a producer finishes with a short final piece and another producer attaches, l
 can still read that final piece in order while it remains in the store.
 Local playback works while announcements are still propagating and when inbound peer listening
 is disabled, including behind routers without NAT hairpin support. Deleting the broadcast ends
-its local playback sessions and (edge) disconnects the inbound peers it was serving.
+its local playback sessions and (edge) disconnects the inbound peers it was serving, unless a
+running stream still uses the same store; a piece already being sent still finishes (see
+[Seeding and Peers](Seeding-and-Peers#what-the-limits-dont-do)).
 
 The descriptor-hash `acestream://` link that Outpace prints (labelled Outpace-only when a
 catalog link is printed too) uses the descriptor's own hash as its content id. Other Outpace
