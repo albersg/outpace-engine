@@ -76,9 +76,9 @@ pub struct RepeatOutput {
     /// Where `bytes` goes on exactly from what was forwarded before the last
     /// [`reset`](RepeatFilter::reset), because the copy led back there.
     pub rejoined: Option<usize>,
-    /// Offset in `bytes` of a packet that got the discontinuity indicator, because its clock
+    /// Offsets in `bytes` of packets that got the discontinuity indicator, because their clock
     /// reference is the first one after a copy on a restarted clock.
-    pub marked: Option<usize>,
+    pub marked: Vec<usize>,
 }
 
 impl RepeatOutput {
@@ -323,7 +323,7 @@ impl RepeatFilter {
             data
         };
         let mut out = RepeatOutput {
-            marked: self.mark_clock.then_some(0),
+            marked: Vec::from_iter(self.mark_clock.then_some(0)),
             ..RepeatOutput::default()
         };
         let mut losses = losses.into_iter().peekable();
@@ -378,17 +378,16 @@ impl RepeatFilter {
                 bytes
             }
         };
-        if let Some(from) = out.marked.take() {
-            let packets = out.bytes[from..]
-                .as_chunks_mut::<TS_PACKET_LEN>()
-                .0
-                .iter_mut();
-            if let Some((i, packet)) = packets.enumerate().find(|(_, packet)| has_pcr(&packet[..]))
-            {
-                packet[5] |= 0x80;
-                out.marked = Some(from + i * TS_PACKET_LEN);
+        for from in std::mem::take(&mut out.marked) {
+            let packets = out.bytes[from..].as_chunks::<TS_PACKET_LEN>().0;
+            let clock = packets.iter().position(|packet| has_pcr(packet));
+            self.mark_clock = clock.is_none();
+            if let Some(at) = clock.map(|i| from + i * TS_PACKET_LEN) {
+                out.bytes[at + 5] |= 0x80;
+                if out.marked.last() != Some(&at) {
+                    out.marked.push(at);
+                }
             }
-            self.mark_clock = out.marked.is_none();
         }
         out
     }
@@ -518,7 +517,7 @@ impl RepeatFilter {
             out.mark(0);
         } else {
             if behind.restarted {
-                out.marked.get_or_insert(out.len());
+                out.marked.push(out.len());
             }
             if exact && interrupted {
                 out.rejoined = Some(out.len());
@@ -648,7 +647,7 @@ impl RepeatFilter {
     /// Whether the frame the clock jumped to is a copy with other timestamps. If so, move what
     /// is remembered to the new clock, so the rest of the copy is found by its time again.
     fn follow_restart(&mut self, dts: u64, hash: u64) -> bool {
-        let Some(behind) = self.behind.as_mut().filter(|b| b.skipping.is_none()) else {
+        let Some(behind) = &mut self.behind else {
             return false;
         };
         let cut = behind.cut.dts;
@@ -663,6 +662,8 @@ impl RepeatFilter {
         let to_new_clock = |dts: &mut u64| *dts = dts.wrapping_add(shift) & CLOCK_MASK;
         to_new_clock(&mut behind.cut.dts);
         behind.restarted = true;
+        behind.reached = None;
+        behind.in_cut = false;
         for frame in &mut self.frames {
             to_new_clock(&mut frame.dts);
         }
@@ -688,7 +689,7 @@ impl RepeatFilter {
         let ahead = clock_delta(behind.cut.dts, dts);
         let skipping = behind.skipping.is_some();
         let (damaged, in_cut) = (behind.damaged, behind.in_cut);
-        let unknown = if is_restart(ahead) && !skipping && !behind.forwarded && !behind.looping {
+        let unknown = if is_restart(ahead) && !behind.forwarded && !behind.looping {
             Expect::Restart
         } else {
             Expect::New
@@ -742,7 +743,9 @@ fn is_restart(step: i64) -> bool {
 
 /// Whether an adaptation field carries a program clock reference.
 fn has_pcr(packet: &[u8]) -> bool {
-    packet[3] & 0x20 != 0 && packet[4] >= 7 && packet[5] & 0x10 != 0
+    packet[3] & 0x20 != 0
+        && (7..TS_PACKET_LEN as u8 - 4).contains(&packet[4])
+        && packet[5] & 0x10 != 0
 }
 
 /// Signed distance between two 33-bit clock values.

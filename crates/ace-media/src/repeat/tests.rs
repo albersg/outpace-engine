@@ -734,3 +734,55 @@ fn every_cut_position_is_seamless_on_a_restarted_clock() {
         assert!(got.gaps.is_empty() && got.skipped.len() == 1);
     }
 }
+
+#[test]
+fn every_restarted_clock_in_one_read_is_announced() {
+    let part = |range, clock| Source::new(1).frames(range, clock);
+    let raw = [
+        part(0..100, 2_000 * 90_000),
+        part(50..150, 1_000 * 90_000),
+        part(100..200, 0),
+    ]
+    .concat();
+    for chunk in [raw.len(), 7_777] {
+        let mut got = run_at(&raw, chunk, |_| Duration::ZERO);
+        let want = [
+            part(0..100, 2_000 * 90_000),
+            part(100..150, 1_000 * 90_000),
+            part(150..200, 0),
+        ]
+        .concat();
+        assert_eq!(unmark(&mut got.bytes, &want).len(), 2, "reads of {chunk}");
+        assert_eq!(got.skipped.len(), 2);
+        assert!(got.gaps.is_empty());
+    }
+}
+
+#[test]
+fn a_clock_that_restarts_again_within_the_copy_is_followed() {
+    let part = |range, clock| Source::new(1).frames(range, clock);
+    let a = part(0..200, 2_000 * 90_000);
+    let new = part(200..300, 0);
+    // The first copy stops at frame 125, and the next one has yet another clock.
+    let raw = [&a[..], &part(50..125, 1_000 * 90_000), &part(75..300, 0)].concat();
+    let mut got = run(&raw);
+    let want = [&a[..], &new].concat();
+    assert_eq!(unmark(&mut got.bytes, &want).len(), 1);
+    assert_eq!(media(&got.bytes).len(), media(&aligned(&want)).len());
+    assert!(got.gaps.is_empty());
+    assert_eq!(got.skipped.len(), 1);
+    // New video on another clock ends the copy as before.
+    let b = Source::new(2).frames(0..100, 0);
+    let got = run(&[&a[..], &part(50..125, 1_000 * 90_000), &b].concat());
+    assert_same(&got.bytes, &aligned(&[&a[..], &b].concat()));
+    assert_eq!((got.gaps, got.skipped.len()), (vec![a.len()], 1));
+}
+
+#[test]
+fn an_adaptation_field_longer_than_the_packet_has_no_clock() {
+    let mut packet = [0u8; PKT];
+    for (length, clock) in [(6, false), (7, true), (183, true), (184, false)] {
+        packet[3..6].copy_from_slice(&[0x30, length, 0x10]);
+        assert_eq!(has_pcr(&packet), clock, "{length}");
+    }
+}
