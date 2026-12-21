@@ -317,8 +317,10 @@ pub struct VideoAccessPointState {
     allow_mpeg2: bool,
     preserve_transport_identity: bool,
     pmt_pid: Option<u16>,
+    pcr_pid: Option<u16>,
     video_pid: Option<u16>,
     video_codec: Option<VideoCodec>,
+    audio_pids: Vec<u16>,
     audio_only_pid: Option<u16>,
     audio_pat_valid: bool,
     cached_pat: Option<Vec<u8>>,
@@ -417,8 +419,10 @@ impl VideoAccessPointState {
             let pmt_pid = mapping.map(|(_, pid)| pid);
             if self.pmt_pid != pmt_pid || self.program_number != program {
                 self.cached_pmt = None;
+                self.pcr_pid = None;
                 self.video_pid = None;
                 self.video_codec = None;
+                self.audio_pids.clear();
                 self.audio_only_pid = None;
             }
             self.audio_pat_valid =
@@ -429,11 +433,13 @@ impl VideoAccessPointState {
     }
 
     fn observe_pmt(&mut self, packet: &[u8]) {
-        if let Some(video) = parse_pmt_video(packet, self.program_number, self.allow_mpeg2) {
+        if let Some(streams) = parse_pmt_streams(packet, self.program_number, self.allow_mpeg2) {
             self.cached_pmt = Some(packet.to_vec());
-            self.video_pid = video.map(|(pid, _)| pid);
-            self.video_codec = video.map(|(_, codec)| codec);
-            self.audio_only_pid = if video.is_none() {
+            self.pcr_pid = streams.pcr_pid;
+            self.video_pid = streams.video.map(|(pid, _)| pid);
+            self.video_codec = streams.video.map(|(_, codec)| codec);
+            self.audio_pids = streams.audio_pids;
+            self.audio_only_pid = if streams.video.is_none() {
                 self.program_number
                     .and_then(|program| crate::audio::audio_only_pmt_pid(packet, program))
             } else {
@@ -445,6 +451,26 @@ impl VideoAccessPointState {
                     .as_deref()
                     .is_some_and(crate::audio::complete_pat);
         }
+    }
+
+    /// Distinct active media and PCR PIDs announced by the current PMT (video, audio, PCR).
+    fn media_pids(&self) -> Vec<u16> {
+        let mut pids = Vec::with_capacity(self.audio_pids.len() + 2);
+        let mut push_unique = |pid: u16| {
+            if pid != 0x1fff && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        };
+        if let Some(video) = self.video_pid {
+            push_unique(video);
+        }
+        for &audio in &self.audio_pids {
+            push_unique(audio);
+        }
+        if let Some(pcr) = self.pcr_pid {
+            push_unique(pcr);
+        }
+        pids
     }
 
     fn starts_audio_pes(&self, packet: &[u8]) -> bool {
@@ -492,8 +518,17 @@ pub struct KeyframeGate {
     filter_sdt: bool,
     // Belongs to this client's emitted PID, not the table cache or recovery run.
     next_sdt_counter: u8,
+    /// Last emitted continuity counter per PID (bounded to [`MAX_TRACKED_CC_PIDS`]).
+    /// Cleared on full [`reset`](Self::reset); preserved across same-stream
+    /// [`rearm_for_discontinuity`](Self::rearm_for_discontinuity).
+    last_cc: Vec<(u16, u8)>,
+    /// Index of the `last_cc` entry recorded last (see [`record_cc_at`]).
+    last_cc_hit: usize,
     mark_discontinuity: bool,
 }
+
+/// Bound on PIDs tracked for continuity counters so a malformed stream cannot grow memory.
+const MAX_TRACKED_CC_PIDS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateResume {
@@ -560,6 +595,8 @@ impl KeyframeGate {
             scanned: 0,
             max_scan_packets,
             next_sdt_counter: 0,
+            last_cc: Vec::new(),
+            last_cc_hit: 0,
             mark_discontinuity: false,
         }
     }
@@ -589,13 +626,17 @@ impl KeyframeGate {
         self.locked = false;
         self.scanned = 0;
         self.access.reset();
+        self.last_cc.clear();
         self.mark_discontinuity = false;
     }
 
     /// Re-arm after known media loss and mark the first resumed access point so MPEG-TS
     /// decoders reset continuity/timestamp state at the same boundary.
     pub fn reset_for_discontinuity(&mut self) {
+        // The viewer keeps the counters it was sent: the markers continue them.
+        let last_cc = std::mem::take(&mut self.last_cc);
         self.reset();
+        self.last_cc = last_cc;
         self.mark_discontinuity = true;
     }
 
@@ -645,6 +686,7 @@ impl KeyframeGate {
                 } else {
                     forwarded.push(i..i + TS_PACKET_LEN);
                 }
+                record_cc_at(&mut self.last_cc, &mut self.last_cc_hit, pkt);
                 out.extend_from_slice(pkt);
                 i += TS_PACKET_LEN;
                 continue;
@@ -653,14 +695,35 @@ impl KeyframeGate {
             if self.access.observe_mut(pkt) || self.access.starts_audio_pes(pkt) {
                 // Hand the player the tables before the starting media packet.
                 append_gate_tables(&self.access, &mut self.next_sdt_counter, &mut out);
-                append_resumed_packet(&mut self.mark_discontinuity, None, pkt, &mut out);
+                let extra_pids = if self.mark_discontinuity {
+                    self.access.media_pids()
+                } else {
+                    Vec::new()
+                };
+                append_resumed_packet(
+                    &mut self.mark_discontinuity,
+                    None,
+                    &extra_pids,
+                    &self.last_cc,
+                    self.access.pmt_pid,
+                    pkt,
+                    &mut out,
+                );
                 self.locked = true;
                 resumed = Some(GateResume::AccessPoint);
             } else if self.scanned >= self.max_scan_packets {
                 // Prefer a known media PID for the PID-specific discontinuity indicator.
+                let extra_pids = if self.mark_discontinuity {
+                    self.access.media_pids()
+                } else {
+                    Vec::new()
+                };
                 append_resumed_packet(
                     &mut self.mark_discontinuity,
                     self.access.video_pid.or(self.access.audio_only_pid),
+                    &extra_pids,
+                    &self.last_cc,
+                    self.access.pmt_pid,
                     pkt,
                     &mut out,
                 );
@@ -670,6 +733,7 @@ impl KeyframeGate {
                 withheld_bytes += TS_PACKET_LEN;
             }
             if self.locked {
+                record_cc_at(&mut self.last_cc, &mut self.last_cc_hit, pkt);
                 if let Some(last) = forwarded.last_mut().filter(|last| last.end == i) {
                     last.end += TS_PACKET_LEN;
                 } else {
@@ -708,9 +772,58 @@ fn append_gate_tables(
     out.extend_from_slice(&prefix);
 }
 
+fn is_psi_pid(pid: u16, pmt_pid: Option<u16>) -> bool {
+    matches!(pid, 0x0000 | 0x0001 | 0x0002 | 0x0010..=0x0014) || pmt_pid == Some(pid)
+}
+
+#[cfg(test)]
+fn record_cc(last_cc: &mut Vec<(u16, u8)>, packet: &[u8]) {
+    record_cc_at(last_cc, &mut 0, packet);
+}
+
+/// Record `packet`'s continuity counter. `hit` is the index of the last PID recorded:
+/// packets of one PID come in runs, so most packets update that entry without a search.
+fn record_cc_at(last_cc: &mut Vec<(u16, u8)>, hit: &mut usize, packet: &[u8]) {
+    let pid = ts_pid(packet);
+    let has_payload = matches!((packet[3] >> 4) & 0x03, 0b01 | 0b11);
+    if let Some(entry) = last_cc.get_mut(*hit).filter(|entry| entry.0 == pid) {
+        if has_payload {
+            entry.1 = packet[3] & 0x0f;
+        }
+        return;
+    }
+    if pid == 0x1fff {
+        return;
+    }
+    let cc = packet[3] & 0x0f;
+    if let Some(at) = last_cc.iter().position(|entry| entry.0 == pid) {
+        *hit = at;
+        if has_payload {
+            last_cc[at].1 = cc;
+        }
+    } else {
+        if last_cc.len() >= MAX_TRACKED_CC_PIDS {
+            last_cc.remove(0);
+        }
+        *hit = last_cc.len();
+        last_cc.push((pid, cc));
+    }
+}
+
+fn lookup_cc(last_cc: &[(u16, u8)], pid: u16) -> Option<u8> {
+    last_cc
+        .iter()
+        .rev()
+        .find(|entry| entry.0 == pid)
+        .map(|entry| entry.1)
+}
+
 fn append_resumed_packet(
     mark_discontinuity: &mut bool,
     marker_pid: Option<u16>,
+    extra_pids: &[u16],
+    last_cc: &[(u16, u8)],
+    pmt_pid: Option<u16>,
     packet: &[u8],
     out: &mut Vec<u8>,
 ) {
@@ -719,16 +832,35 @@ fn append_resumed_packet(
         return;
     }
 
-    let marker_pid = marker_pid.unwrap_or_else(|| ts_pid(packet));
-    if marker_pid != ts_pid(packet) {
-        out.extend_from_slice(&discontinuity_packet(marker_pid, packet[3] & 0x0f));
+    let resumed_pid = ts_pid(packet);
+    // ISO/IEC 13818-1 discontinuity_indicator is per-PID. Signal every other active
+    // elementary/PCR PID using that PID's own last emitted continuity counter so
+    // adaptation-only markers do not violate continuity on audio or PCR tracks.
+    // A malformed PMT can name a PSI PID (PAT, or the PMT itself) as a media or PCR PID;
+    // a marker is never sent on one.
+    let markable = |pid: u16| pid != 0x1fff && pid != resumed_pid && !is_psi_pid(pid, pmt_pid);
+    for (idx, &pid) in extra_pids.iter().enumerate() {
+        if markable(pid) && !extra_pids[..idx].contains(&pid) {
+            let cc = lookup_cc(last_cc, pid).unwrap_or(0);
+            out.extend_from_slice(&discontinuity_packet(pid, cc));
+        }
+    }
+    if let Some(m) = marker_pid {
+        if markable(m) && !extra_pids.contains(&m) {
+            let cc = lookup_cc(last_cc, m).unwrap_or(0);
+            out.extend_from_slice(&discontinuity_packet(m, cc));
+        }
+    }
+
+    if resumed_pid == 0x1fff || is_psi_pid(resumed_pid, pmt_pid) {
         out.extend_from_slice(packet);
         return;
     }
 
     let mut resumed = packet.to_vec();
     if !set_discontinuity_indicator(&mut resumed) {
-        out.extend_from_slice(&discontinuity_packet(ts_pid(packet), packet[3] & 0x0f));
+        let cc = lookup_cc(last_cc, resumed_pid).unwrap_or(packet[3] & 0x0f);
+        out.extend_from_slice(&discontinuity_packet(resumed_pid, cc));
     }
     out.extend_from_slice(&resumed);
 }
@@ -1026,26 +1158,36 @@ enum VideoCodec {
     Hevc,
 }
 
-/// Parse a PMT packet, returning the elementary PID and codec of the first recognized video
-/// stream: H.264 (`0x1b`), HEVC (`0x24`), or MPEG-2 (`0x02`) when enabled.
-fn parse_pmt_video(
-    pkt: &[u8],
-    program: Option<u16>,
-    allow_mpeg2: bool,
-) -> Option<Option<(u16, VideoCodec)>> {
+struct PmtStreams {
+    pcr_pid: Option<u16>,
+    video: Option<(u16, VideoCodec)>,
+    audio_pids: Vec<u16>,
+}
+
+/// Parse a PMT packet, returning its PCR PID, the first recognized video stream
+/// (H.264 `0x1b`, HEVC `0x24`, or MPEG-2 `0x02` when enabled), and recognized audio PIDs.
+fn parse_pmt_streams(pkt: &[u8], program: Option<u16>, allow_mpeg2: bool) -> Option<PmtStreams> {
     let (sec, end) = current_psi_section(pkt, 0x02, 13)?;
     let table_program = u16::from_be_bytes([pkt[sec + 3], pkt[sec + 4]]);
     if program != Some(table_program) {
         return None;
     }
+    let raw_pcr = u16::from_be_bytes([*pkt.get(sec + 8)? & 0x1F, *pkt.get(sec + 9)?]);
+    let pcr_pid = (raw_pcr != 0x1FFF).then_some(raw_pcr);
     let program_info_length =
         ((pkt.get(sec + 10)? & 0x0F) as usize) << 8 | *pkt.get(sec + 11)? as usize;
     let mut pos = sec + 12 + program_info_length;
     let mut video = None;
+    let mut audio_pids = Vec::new();
     while pos + 5 <= end {
         let stream_type = pkt[pos];
         let epid = (((pkt[pos + 1] & 0x1F) as u16) << 8) | pkt[pos + 2] as u16;
         let es_info_length = ((pkt[pos + 3] & 0x0F) as usize) << 8 | pkt[pos + 4] as usize;
+        let desc_end = pos + 5 + es_info_length;
+        if desc_end > end {
+            return None;
+        }
+        let desc = &pkt[pos + 5..desc_end];
         if video.is_none() {
             video = match stream_type {
                 0x02 if allow_mpeg2 => Some((epid, VideoCodec::Mpeg2)),
@@ -1054,9 +1196,16 @@ fn parse_pmt_video(
                 _ => None,
             };
         }
-        pos += 5 + es_info_length;
+        if crate::audio::is_pmt_audio_stream(stream_type, desc) && !audio_pids.contains(&epid) {
+            audio_pids.push(epid);
+        }
+        pos = desc_end;
     }
-    (pos == end).then_some(video)
+    (pos == end).then_some(PmtStreams {
+        pcr_pid,
+        video,
+        audio_pids,
+    })
 }
 
 /// Start offset of the PSI section within a table packet (skips payload offset + pointer_field).
@@ -2537,10 +2686,13 @@ mod tests {
             .map(|packet| packet.as_slice())
             .collect();
 
-        assert_eq!(packets.len(), 2);
+        assert_eq!(packets.len(), 3);
         assert_eq!(pid_of(packets[0]), VIDEO_PID);
         assert!(ts_timing(packets[0].try_into().unwrap()).discontinuity);
-        assert_eq!(packets[1], audio);
+        assert_eq!(pid_of(packets[1]), AUDIO_PID);
+        assert_eq!(packets[1][3] & 0x0f, audio[3] & 0x0f);
+        assert!(ts_timing(packets[1].try_into().unwrap()).discontinuity);
+        assert_eq!(packets[2], audio);
     }
 
     #[test]
@@ -3457,5 +3609,435 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn pmt_av_pcr(pmt_pid: u16, video_pid: u16, audio_pid: u16, pcr_pid: u16) -> Vec<u8> {
+        let section_length = 5 + 4 + 5 + 5 + 4;
+        let mut s = vec![0x02u8];
+        s.push(0xB0 | ((section_length >> 8) as u8 & 0x0F));
+        s.push((section_length & 0xFF) as u8);
+        s.extend_from_slice(&[0x00, 0x01]);
+        s.push(0xC1);
+        s.push(0x00);
+        s.push(0x00);
+        s.extend_from_slice(&[0xE0 | ((pcr_pid >> 8) as u8 & 0x1F), (pcr_pid & 0xFF) as u8]);
+        s.extend_from_slice(&[0xF0, 0x00]);
+        s.push(0x1B);
+        s.extend_from_slice(&[
+            0xE0 | ((video_pid >> 8) as u8 & 0x1F),
+            (video_pid & 0xFF) as u8,
+        ]);
+        s.extend_from_slice(&[0xF0, 0x00]);
+        s.push(0x0F);
+        s.extend_from_slice(&[
+            0xE0 | ((audio_pid >> 8) as u8 & 0x1F),
+            (audio_pid & 0xFF) as u8,
+        ]);
+        s.extend_from_slice(&[0xF0, 0x00]);
+        s.extend_from_slice(&[0, 0, 0, 0]);
+        psi(pmt_pid, &s)
+    }
+
+    fn with_cc(mut pkt: Vec<u8>, cc: u8) -> Vec<u8> {
+        pkt[3] = (pkt[3] & 0xF0) | (cc & 0x0F);
+        pkt
+    }
+
+    #[test]
+    fn discontinuity_marker_uses_target_pid_cc_not_resumed_packet_cc() {
+        let mut gate = KeyframeGate::with_max_scan_packets(1);
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, VIDEO_PID),
+                with_cc(random_access_packet(VIDEO_PID), 7),
+                with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 11),
+            ]
+            .concat(),
+        );
+        gate.rearm_for_discontinuity();
+        let out = gate.push(&with_cc(ts(AUDIO_PID, false, false, &[0xBB; 16]), 3));
+        let packets: Vec<&[u8]> = out
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .map(|p| p.as_slice())
+            .collect();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(pid_of(packets[0]), VIDEO_PID);
+        assert_eq!(
+            packets[0][3] & 0x0F,
+            7,
+            "marker must carry video CC 7, not audio CC 3"
+        );
+        assert!(ts_timing(packets[0].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[1]), AUDIO_PID);
+        assert_eq!(
+            packets[1][3] & 0x0F,
+            11,
+            "resumed audio marker must carry prior audio CC 11"
+        );
+        assert!(ts_timing(packets[1].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[2]), AUDIO_PID);
+        assert_eq!(packets[2][3] & 0x0F, 3);
+    }
+
+    #[test]
+    fn a_pmt_naming_psi_pids_gets_no_marker_on_them() {
+        // A malformed PMT names the PAT as its PCR PID and the PMT itself as an audio PID.
+        let mut gate = KeyframeGate::with_max_scan_packets(1);
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, PMT_PID, 0x0000),
+                random_access_packet(VIDEO_PID),
+            ]
+            .concat(),
+        );
+        gate.rearm_for_discontinuity();
+        let out = gate.push(&random_access_packet(VIDEO_PID));
+        for packet in out.as_chunks::<TS_PACKET_LEN>().0 {
+            let pid = pid_of(packet);
+            assert!(
+                pid != 0x0000 && pid != PMT_PID || !ts_timing(packet).discontinuity,
+                "no discontinuity marker on PSI PID {pid:#x}"
+            );
+        }
+    }
+
+    /// The committed vector: PAT, a PMT naming video (also the PCR PID) and audio, a video
+    /// random access point with CC 7 and an audio packet with CC 11. A viewer resuming after a
+    /// gap gets a discontinuity marker on each elementary PID that continues its CC, and none
+    /// on a PSI PID.
+    #[test]
+    fn the_resume_vector_marks_every_elementary_pid_and_no_psi_pid() {
+        let vector = include_bytes!("../../../tests/vectors/media/resume-markers.ts");
+        let mut gate = KeyframeGate::new();
+        gate.push(vector);
+        gate.rearm_for_discontinuity();
+        let out = gate.push(&with_cc(random_access_packet(VIDEO_PID), 8));
+        let packets = out.as_chunks::<TS_PACKET_LEN>().0;
+        for packet in packets {
+            let pid = pid_of(packet);
+            assert!(
+                pid != 0x0000 && pid != PMT_PID || !ts_timing(packet).discontinuity,
+                "no discontinuity marker on PSI PID {pid:#x}"
+            );
+        }
+        let audio_marker = packets
+            .iter()
+            .find(|packet| pid_of(packet.as_slice()) == AUDIO_PID)
+            .expect("the audio PID gets a marker");
+        assert!(ts_timing(audio_marker).discontinuity);
+        assert_eq!(
+            audio_marker[3] & 0x0F,
+            11,
+            "the marker continues the audio CC"
+        );
+        let video = packets
+            .iter()
+            .find(|packet| pid_of(packet.as_slice()) == VIDEO_PID)
+            .expect("the access point is sent");
+        assert!(
+            ts_timing(video).discontinuity,
+            "the access point carries the marker"
+        );
+    }
+
+    #[test]
+    fn a_full_discontinuity_reset_keeps_the_viewers_counters() {
+        let mut gate = KeyframeGate::new();
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, VIDEO_PID),
+                with_cc(random_access_packet(VIDEO_PID), 7),
+                with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 11),
+            ]
+            .concat(),
+        );
+        // The HTTP viewer path re-arms with a full reset, so the tables come again.
+        gate.reset_for_discontinuity();
+        let out = gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, VIDEO_PID),
+                with_cc(random_access_packet(VIDEO_PID), 2),
+            ]
+            .concat(),
+        );
+        let audio_marker = out
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .find(|packet| pid_of(packet.as_slice()) == AUDIO_PID)
+            .expect("the audio PID gets a marker");
+        assert!(ts_timing(audio_marker).discontinuity);
+        assert_eq!(
+            audio_marker[3] & 0x0F,
+            11,
+            "the marker continues the audio CC sent"
+        );
+    }
+
+    #[test]
+    fn discontinuity_signals_all_active_elementary_and_pcr_pids() {
+        const PCR_PID: u16 = 0x0103;
+        let mut gate = KeyframeGate::new();
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, PCR_PID),
+                with_cc(random_access_packet(VIDEO_PID), 5),
+                with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 9),
+                with_cc(ts(PCR_PID, false, false, &[0xBB; 16]), 12),
+            ]
+            .concat(),
+        );
+        gate.rearm_for_discontinuity();
+        let out = gate.push(&with_cc(random_access_packet(VIDEO_PID), 6));
+        let packets: Vec<&[u8]> = out
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .map(|p| p.as_slice())
+            .collect();
+        assert_eq!(
+            packets.len(),
+            5,
+            "PAT + PMT + audio/PCR markers + resumed video"
+        );
+        assert_eq!(pid_of(packets[0]), 0);
+        assert_eq!(pid_of(packets[1]), PMT_PID);
+        assert_eq!(pid_of(packets[2]), AUDIO_PID);
+        assert_eq!(packets[2][3] & 0x0F, 9);
+        assert!(ts_timing(packets[2].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[3]), PCR_PID);
+        assert_eq!(packets[3][3] & 0x0F, 12);
+        assert!(ts_timing(packets[3].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[4]), VIDEO_PID);
+        assert_eq!(packets[4][3] & 0x0F, 6);
+        assert!(ts_timing(packets[4].try_into().unwrap()).discontinuity);
+    }
+
+    #[test]
+    fn discontinuity_scan_budget_on_pcr_pid_marks_video_pcr_and_audio_pids() {
+        const PCR_PID: u16 = 0x0103;
+        let mut gate = KeyframeGate::with_max_scan_packets(1);
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, PCR_PID),
+                with_cc(random_access_packet(VIDEO_PID), 5),
+                with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 9),
+                with_cc(ts(PCR_PID, false, false, &[0xBB; 16]), 12),
+            ]
+            .concat(),
+        );
+        gate.rearm_for_discontinuity();
+        let out = gate.push(&with_cc(ts(PCR_PID, false, false, &[0xCC; 16]), 4));
+        let packets: Vec<&[u8]> = out
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .map(|p| p.as_slice())
+            .collect();
+        assert_eq!(
+            packets.len(),
+            4,
+            "video marker + audio marker + pcr marker + resumed pcr packet"
+        );
+        assert_eq!(pid_of(packets[0]), VIDEO_PID);
+        assert_eq!(packets[0][3] & 0x0F, 5);
+        assert!(ts_timing(packets[0].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[1]), AUDIO_PID);
+        assert_eq!(packets[1][3] & 0x0F, 9);
+        assert!(ts_timing(packets[1].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[2]), PCR_PID);
+        assert_eq!(packets[2][3] & 0x0F, 12);
+        assert!(ts_timing(packets[2].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[3]), PCR_PID);
+        assert_eq!(packets[3][3] & 0x0F, 4);
+        assert!(!ts_timing(packets[3].try_into().unwrap()).discontinuity);
+    }
+
+    #[test]
+    fn discontinuity_scan_budget_sets_indicator_in_place_on_resumed_adaptation_packet() {
+        const PCR_PID: u16 = 0x0103;
+        let mut gate = KeyframeGate::with_max_scan_packets(1);
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, PCR_PID),
+                with_cc(random_access_packet(VIDEO_PID), 5),
+                with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 9),
+                with_cc(ts(PCR_PID, false, false, &[0xBB; 16]), 12),
+            ]
+            .concat(),
+        );
+        gate.rearm_for_discontinuity();
+        let mut pcr_af = [0xff; TS_PACKET_LEN];
+        pcr_af[0] = TS_SYNC;
+        pcr_af[1] = ((PCR_PID >> 8) as u8) & 0x1f;
+        pcr_af[2] = PCR_PID as u8;
+        pcr_af[3] = 0x20 | 13;
+        pcr_af[4] = 183;
+        pcr_af[5] = 0x00;
+        let out = gate.push(&pcr_af);
+        let packets: Vec<&[u8]> = out
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .map(|p| p.as_slice())
+            .collect();
+        assert_eq!(
+            packets.len(),
+            3,
+            "video marker + audio marker + resumed pcr in-place"
+        );
+        assert_eq!(pid_of(packets[0]), VIDEO_PID);
+        assert_eq!(packets[0][3] & 0x0F, 5);
+        assert!(ts_timing(packets[0].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[1]), AUDIO_PID);
+        assert_eq!(packets[1][3] & 0x0F, 9);
+        assert!(ts_timing(packets[1].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[2]), PCR_PID);
+        assert_eq!(packets[2][3] & 0x0F, 13);
+        assert!(ts_timing(packets[2].try_into().unwrap()).discontinuity);
+    }
+
+    #[test]
+    fn discontinuity_scan_budget_on_null_marks_media_pids_and_leaves_null_untouched() {
+        const PCR_PID: u16 = 0x0103;
+        let mut gate = KeyframeGate::with_max_scan_packets(1);
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, PCR_PID),
+                with_cc(random_access_packet(VIDEO_PID), 5),
+                with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 9),
+                with_cc(ts(PCR_PID, false, false, &[0xBB; 16]), 12),
+            ]
+            .concat(),
+        );
+        gate.rearm_for_discontinuity();
+        let null_pkt = with_cc(ts(0x1fff, false, false, &[0xFF; 16]), 7);
+        let out = gate.push(&null_pkt);
+        let packets: Vec<&[u8]> = out
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .map(|p| p.as_slice())
+            .collect();
+        assert_eq!(
+            packets.len(),
+            4,
+            "video + audio + pcr markers + unmodified NULL packet"
+        );
+        assert_eq!(pid_of(packets[0]), VIDEO_PID);
+        assert_eq!(packets[0][3] & 0x0F, 5);
+        assert!(ts_timing(packets[0].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[1]), AUDIO_PID);
+        assert_eq!(packets[1][3] & 0x0F, 9);
+        assert!(ts_timing(packets[1].try_into().unwrap()).discontinuity);
+        assert_eq!(pid_of(packets[2]), PCR_PID);
+        assert_eq!(packets[2][3] & 0x0F, 12);
+        assert!(ts_timing(packets[2].try_into().unwrap()).discontinuity);
+        assert_eq!(packets[3], null_pkt.as_slice());
+    }
+
+    #[test]
+    fn discontinuity_scan_budget_on_pat_or_pmt_marks_media_pids_and_leaves_psi_untouched() {
+        const PCR_PID: u16 = 0x0103;
+        for (label, psi_pkt) in [
+            ("PAT", pat(PMT_PID)),
+            ("PMT", pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, PCR_PID)),
+        ] {
+            let mut gate = KeyframeGate::with_max_scan_packets(1);
+            gate.push(
+                &[
+                    pat(PMT_PID),
+                    pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, PCR_PID),
+                    with_cc(random_access_packet(VIDEO_PID), 5),
+                    with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 9),
+                    with_cc(ts(PCR_PID, false, false, &[0xBB; 16]), 12),
+                ]
+                .concat(),
+            );
+            gate.rearm_for_discontinuity();
+            let out = gate.push(&psi_pkt);
+            let packets: Vec<&[u8]> = out
+                .as_chunks::<TS_PACKET_LEN>()
+                .0
+                .iter()
+                .map(|p| p.as_slice())
+                .collect();
+            assert_eq!(
+                packets.len(),
+                4,
+                "{label}: video + audio + pcr markers + unmodified PSI packet"
+            );
+            assert_eq!(pid_of(packets[0]), VIDEO_PID, "{label}");
+            assert_eq!(packets[0][3] & 0x0F, 5, "{label}");
+            assert!(
+                ts_timing(packets[0].try_into().unwrap()).discontinuity,
+                "{label}"
+            );
+            assert_eq!(pid_of(packets[1]), AUDIO_PID, "{label}");
+            assert_eq!(packets[1][3] & 0x0F, 9, "{label}");
+            assert!(
+                ts_timing(packets[1].try_into().unwrap()).discontinuity,
+                "{label}"
+            );
+            assert_eq!(pid_of(packets[2]), PCR_PID, "{label}");
+            assert_eq!(packets[2][3] & 0x0F, 12, "{label}");
+            assert!(
+                ts_timing(packets[2].try_into().unwrap()).discontinuity,
+                "{label}"
+            );
+            assert_eq!(packets[3], psi_pkt.as_slice(), "{label} must be unmodified");
+        }
+    }
+
+    #[test]
+    fn record_cc_ignores_adaptation_only_packet_after_payload() {
+        let mut last_cc = Vec::new();
+        let payload_pkt = with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 6);
+        record_cc(&mut last_cc, &payload_pkt);
+        assert_eq!(lookup_cc(&last_cc, AUDIO_PID), Some(6));
+
+        // Adaptation-only packet (afc == 0b10) with bogus CC must not overwrite tracked CC.
+        let mut af_only = [0xff; TS_PACKET_LEN];
+        af_only[0] = TS_SYNC;
+        af_only[1] = ((AUDIO_PID >> 8) as u8) & 0x1f;
+        af_only[2] = AUDIO_PID as u8;
+        af_only[3] = 0x20 | 14;
+        af_only[4] = 183;
+        af_only[5] = 0x00;
+        record_cc(&mut last_cc, &af_only);
+        assert_eq!(
+            lookup_cc(&last_cc, AUDIO_PID),
+            Some(6),
+            "afc == 0b10 packet must not overwrite an existing CC"
+        );
+
+        // Adaptation + payload (afc == 0b11) updates tracked CC.
+        let mut af_and_payload = [0xff; TS_PACKET_LEN];
+        af_and_payload[0] = TS_SYNC;
+        af_and_payload[1] = ((AUDIO_PID >> 8) as u8) & 0x1f;
+        af_and_payload[2] = AUDIO_PID as u8;
+        af_and_payload[3] = 0x30 | 7;
+        af_and_payload[4] = 4;
+        af_and_payload[5] = 0x00;
+        record_cc(&mut last_cc, &af_and_payload);
+        assert_eq!(lookup_cc(&last_cc, AUDIO_PID), Some(7));
+
+        // Unseen PID with afc == 0b10 still inserts its initial CC.
+        let mut unseen_af = af_only;
+        unseen_af[1] = ((0x0104u16 >> 8) as u8) & 0x1f;
+        unseen_af[2] = 0x04;
+        unseen_af[3] = 0x20 | 9;
+        record_cc(&mut last_cc, &unseen_af);
+        assert_eq!(lookup_cc(&last_cc, 0x0104), Some(9));
     }
 }
