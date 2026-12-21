@@ -25,6 +25,13 @@ pub enum LiveAcceptance {
 
 pub struct LiveBlockOutcome {
     pub contributed: bool,
+    pub completed: bool,
+}
+
+/// Receipt and progress of a chunk on the live pool's fixed chunk grid.
+#[derive(Default)]
+pub struct LiveChunkProgress {
+    pub contributed: bool,
     /// The block's offset had not been written into this piece before. A repeat of an offset
     /// is a `contributed` write but not `fresh`, so the piece holds no more bytes than before.
     pub fresh: bool,
@@ -190,6 +197,9 @@ impl PieceReassembler {
         if end > self.piece_length {
             return Err(WireError::Invalid("block exceeds piece length"));
         }
+        if block.is_empty() {
+            return Ok((false, false));
+        }
         let p = self.partial.entry(index).or_insert_with(|| Partial {
             live: None,
             buf: vec![0u8; self.piece_length as usize],
@@ -228,8 +238,7 @@ impl PieceReassembler {
                 },
             );
         }
-        let contributed = !block.is_empty();
-        Ok((contributed, contributed && new_offset))
+        Ok((true, new_offset))
     }
 
     /// Track publication eligibility independently of the legacy playback assembly rules.
@@ -241,12 +250,47 @@ impl PieceReassembler {
         header: [u8; 8],
         block: &[u8],
     ) -> Result<LiveBlockOutcome> {
-        if index < self.next_emit || self.complete.contains_key(&index) {
-            return Ok(LiveBlockOutcome {
-                contributed: false,
-                fresh: false,
-                completed: false,
-            });
+        let result = self.write_live_chunk(index, chunk, chunk_length, header, block)?;
+        Ok(LiveBlockOutcome {
+            contributed: result.contributed,
+            completed: result.completed,
+        })
+    }
+
+    /// The pool counts a received offset as a whole chunk. Ignore malformed lengths
+    /// before recording that offset, so a valid retry can still finish the piece.
+    /// A final chunk may be shorter when the piece ends between grid boundaries.
+    pub fn add_live_chunk_with_progress(
+        &mut self,
+        index: u64,
+        chunk: u16,
+        chunk_length: u64,
+        header: [u8; 8],
+        block: &[u8],
+    ) -> Result<LiveChunkProgress> {
+        let len = block.len() as u64;
+        if len != chunk_length
+            && (len > chunk_length
+                || u64::from(chunk)
+                    .checked_mul(chunk_length)
+                    .and_then(|start| start.checked_add(len))
+                    != Some(self.piece_length))
+        {
+            return Ok(LiveChunkProgress::default());
+        }
+        self.write_live_chunk(index, chunk, chunk_length, header, block)
+    }
+
+    fn write_live_chunk(
+        &mut self,
+        index: u64,
+        chunk: u16,
+        chunk_length: u64,
+        header: [u8; 8],
+        block: &[u8],
+    ) -> Result<LiveChunkProgress> {
+        if block.is_empty() || index < self.next_emit || self.complete.contains_key(&index) {
+            return Ok(LiveChunkProgress::default());
         }
         let prior = self.partial.get(&index);
         let geometry = chunk_length > 0
@@ -274,7 +318,7 @@ impl PieceReassembler {
         } else if let Some(partial) = self.partial.get_mut(&index) {
             partial.live = Some(metadata);
         }
-        Ok(LiveBlockOutcome {
+        Ok(LiveChunkProgress {
             contributed,
             fresh,
             completed,
@@ -555,22 +599,46 @@ mod tests {
     }
 
     #[test]
+    fn empty_blocks_leave_offsets_and_publication_metadata_untouched() {
+        let mut r = PieceReassembler::new(4, 0);
+        assert!(!r.add_block_with_contribution(0, 0, b"").unwrap());
+        assert!(!r.has_partial(0));
+        r.add_live_chunk(0, 0, 2, [1; 8], b"ab").unwrap();
+        r.add_live_chunk(0, 1, 2, [9; 8], b"").unwrap();
+        assert_eq!(r.partial_blocks(0), 1);
+        assert!(r.add_live_chunk(0, 1, 2, [1; 8], b"cd").unwrap().completed);
+        assert_eq!(r.completed_live_piece(0).unwrap().wire, b"abcd");
+    }
+
+    #[test]
     fn live_chunk_outcome_says_whether_the_offset_is_new_for_its_piece() {
         let mut r = PieceReassembler::new(4, 0);
-        let first = r.add_live_chunk(0, 0, 2, [0; 8], b"ab").unwrap();
+        let first = r
+            .add_live_chunk_with_progress(0, 0, 2, [0; 8], b"ab")
+            .unwrap();
         assert!(first.contributed && first.fresh && !first.completed);
         // The same chunk again writes bytes (a contribution) but holds nothing new.
-        let again = r.add_live_chunk(0, 0, 2, [0; 8], b"ab").unwrap();
+        let again = r
+            .add_live_chunk_with_progress(0, 0, 2, [0; 8], b"ab")
+            .unwrap();
         assert!(again.contributed && !again.fresh && !again.completed);
-        let last = r.add_live_chunk(0, 1, 2, [0; 8], b"cd").unwrap();
+        let last = r
+            .add_live_chunk_with_progress(0, 1, 2, [0; 8], b"cd")
+            .unwrap();
         assert!(last.contributed && last.fresh && last.completed);
-        let after = r.add_live_chunk(0, 1, 2, [0; 8], b"cd").unwrap();
+        let after = r
+            .add_live_chunk_with_progress(0, 1, 2, [0; 8], b"cd")
+            .unwrap();
         assert!(!after.contributed && !after.fresh && !after.completed);
         // An empty block and a block of a piece already passed hold nothing either.
-        let empty = r.add_live_chunk(1, 0, 2, [0; 8], b"").unwrap();
+        let empty = r
+            .add_live_chunk_with_progress(1, 0, 2, [0; 8], b"")
+            .unwrap();
         assert!(!empty.contributed && !empty.fresh);
         r.take_ready();
-        let old = r.add_live_chunk(0, 0, 2, [0; 8], b"ab").unwrap();
+        let old = r
+            .add_live_chunk_with_progress(0, 0, 2, [0; 8], b"ab")
+            .unwrap();
         assert!(!old.contributed && !old.fresh);
     }
 
@@ -578,33 +646,45 @@ mod tests {
     fn a_block_refused_before_any_write_keeps_the_offsets_the_piece_holds() {
         let mut r = PieceReassembler::new(4, 0);
         assert!(!r.has_partial(0));
-        assert!(r.add_live_chunk(0, 0, 2, [0; 8], b"ab").unwrap().fresh);
+        assert!(
+            r.add_live_chunk_with_progress(0, 0, 2, [0; 8], b"ab")
+                .unwrap()
+                .fresh
+        );
         assert!(r.has_partial(0));
         // Chunk 2 would begin at 4, the end of the piece: refused, nothing written.
-        assert!(r.add_live_chunk(0, 2, 2, [0; 8], b"ef").is_err());
+        assert!(r
+            .add_live_chunk_with_progress(0, 2, 2, [0; 8], b"ef")
+            .is_err());
         assert!(r.has_partial(0));
-        let again = r.add_live_chunk(0, 0, 2, [0; 8], b"ab").unwrap();
+        let again = r
+            .add_live_chunk_with_progress(0, 0, 2, [0; 8], b"ab")
+            .unwrap();
         assert!(again.contributed && !again.fresh, "offset 0 is still held");
-        let rest = r.add_live_chunk(0, 1, 2, [0; 8], b"cd").unwrap();
+        let rest = r
+            .add_live_chunk_with_progress(0, 1, 2, [0; 8], b"cd")
+            .unwrap();
         assert!(rest.fresh && rest.completed);
         assert!(!r.has_partial(0), "a complete piece is not a partial");
     }
 
     #[test]
-    fn short_live_chunks_are_new_once_however_often_they_repeat() {
-        // Four chunk slots of one byte each never fill the 8-byte piece.
-        let mut r = PieceReassembler::new(8, 0);
-        let mut fresh = 0;
-        for _ in 0..3 {
-            for chunk in 0..4u16 {
-                let outcome = r
-                    .add_live_chunk(0, chunk, 2, [0; 8], &[chunk as u8])
-                    .unwrap();
-                assert!(outcome.contributed && !outcome.completed);
-                fresh += usize::from(outcome.fresh);
-            }
+    fn pool_ignores_short_and_oversized_chunks_but_accepts_a_short_tail() {
+        let mut r = PieceReassembler::new(5, 0);
+        for block in [&b"a"[..], b"abc"] {
+            let ignored = r
+                .add_live_chunk_with_progress(0, 0, 2, [0; 8], block)
+                .unwrap();
+            assert!(!ignored.contributed && !ignored.fresh && !ignored.completed);
+            assert!(!r.has_partial(0));
         }
-        assert_eq!(fresh, 4);
+        for (chunk, block) in [b"ab".as_slice(), b"cd", b"e"].into_iter().enumerate() {
+            let accepted = r
+                .add_live_chunk_with_progress(0, chunk as u16, 2, [0; 8], block)
+                .unwrap();
+            assert!(accepted.fresh);
+        }
+        assert_eq!(r.take_ready(), b"abcde");
     }
 
     #[test]

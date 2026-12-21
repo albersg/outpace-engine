@@ -1290,7 +1290,7 @@ fn a_solo_prefix_sent_again_after_a_handover_does_not_renew_the_stale_clock() {
     for chunk in 0..2 {
         assert!(
             c.reasm
-                .add_live_chunk(piece, chunk, 1, [0; 8], b"a")
+                .add_live_chunk_with_progress(piece, chunk, 1, [0; 8], b"a")
                 .unwrap()
                 .fresh
         );
@@ -1303,7 +1303,7 @@ fn a_solo_prefix_sent_again_after_a_handover_does_not_renew_the_stale_clock() {
         for chunk in 0..2 {
             let outcome = c
                 .reasm
-                .add_live_chunk(piece, chunk, 1, [0; 8], b"a")
+                .add_live_chunk_with_progress(piece, chunk, 1, [0; 8], b"a")
                 .unwrap();
             assert!(outcome.fresh, "the emptied piece takes the prefix again");
             c.note_peer_chunk(u64::from(handover) + 1, piece, at);

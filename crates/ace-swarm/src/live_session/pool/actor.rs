@@ -1330,7 +1330,7 @@ impl PoolActor<'_> {
             {
                 return PieceOutcome::Skip;
             }
-            let outcome = match self.continuity.reasm.add_live_chunk(
+            let outcome = match self.continuity.reasm.add_live_chunk_with_progress(
                 piece,
                 lc.chunk,
                 self.info.chunk_length,

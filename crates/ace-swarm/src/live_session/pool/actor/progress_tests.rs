@@ -56,8 +56,7 @@ fn chunk_message(piece: u32, chunk: u16) -> PeerMessage {
     }
 }
 
-/// A chunk that carries one byte, not the 2 the stream's chunk length says: the reassembler
-/// takes it and the piece never fills from such chunks.
+/// A truncated chunk with one byte where the pool expects two.
 fn short_chunk_message(piece: u32, chunk: u16) -> PeerMessage {
     let mut block = [0u8; 8].to_vec();
     block.extend(chunk.to_be_bytes());
@@ -562,7 +561,7 @@ async fn short_chunks_sent_again_and_again_do_not_keep_the_pool_from_going_stale
             actor.continuity.reasm.ready_piece(0).is_none(),
             "four bytes of eight"
         );
-        assert!(has_chunk(actor.continuity, 0, 1), "the first cycle is new");
+        assert!(!has_chunk(actor.continuity, 0, 1));
         actor.continuity.chunk_at.clear();
         actor.continuity.last_chunk = Some(ago(actor.continuity, Duration::from_secs(5)));
         let before = actor.continuity.last_chunk;
@@ -720,6 +719,21 @@ async fn a_piece_with_two_holders_spends_the_backup_room_it_will_take() {
         );
         assert_eq!(window_requests(&mut rest[0]), Vec::<u64>::new(), "peer 2");
         assert_eq!(window_requests(&mut rest[1]), vec![1], "peer 3");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_retry_finishes_after_a_short_chunk_and_a_refused_block() {
+    with_peers(2, LAST_PIECE, async |actor, _requests| {
+        actor
+            .on_message(1, addr(1), short_chunk_message(0, 0))
+            .await;
+        actor.on_message(1, addr(1), chunk_message(0, CHUNKS)).await;
+        for chunk in 0..CHUNKS {
+            actor.on_message(2, addr(2), chunk_message(0, chunk)).await;
+        }
+        assert!(actor.continuity.reasm.ready_piece(0).is_some());
     })
     .await;
 }
