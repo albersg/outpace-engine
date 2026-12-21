@@ -600,6 +600,22 @@ impl ActivePeers {
         best.map(|(_, id)| id.0)
     }
 
+    /// Whether [`claim`](Self::claim) would give `piece` to `id` with `taken` of its in-flight
+    /// slots already spoken for. Read-only, for predicting a placement.
+    pub(crate) fn can_claim(
+        &self,
+        id: u64,
+        piece: u64,
+        scheduler: &Scheduler,
+        taken: usize,
+    ) -> bool {
+        !scheduler.is_completed(piece)
+            && self.peers.get(&id).is_some_and(|peer| {
+                peer.has_request_room(piece, scheduler.max_in_flight.saturating_sub(taken))
+                    && !peer.in_flight.contains(&piece)
+            })
+    }
+
     /// Give `piece` to `id` when that peer can request it and has a free slot.
     /// Records the scheduler request.
     pub(crate) fn claim(&mut self, id: u64, piece: u64, scheduler: &mut Scheduler) -> bool {

@@ -1403,3 +1403,39 @@ fn a_full_chunk_clock_list_forgets_the_entry_quiet_longest() {
     assert!(c.chunk_at.iter().any(|e| e.0 == 0), "recently renewed");
     assert!(!c.chunk_at.iter().any(|e| e.0 == 1), "quiet longest");
 }
+
+#[test]
+fn a_parked_solo_piece_its_owner_can_no_longer_request_takes_no_slot() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    let next = c.reasm.next_needed();
+    let (parked, held) = (next, next + 1);
+    c.register_active_peer(1, test_addr(), win(next as i64, 110));
+    c.set_peer_unchoked(1, true);
+    // Peer 2's window has moved past its parked piece, so the reissue cannot give it back.
+    c.register_active_peer(2, test_addr(), win(held as i64, 110));
+    c.set_peer_unchoked(2, true);
+    assert!(c.active_peers.claim(1, held, &mut c.scheduler));
+    let now = c.output_clock.now(Instant::now());
+    assert!(c.solo.mark(parked));
+    c.solo.assign(parked, 2, test_addr(), now);
+    c.note_peer_chunk(1, held, now);
+    let mut due = vec![held];
+    c.leave_arriving_pieces(&mut due, now, |_| 1);
+    assert_eq!(due, vec![held], "peer 2's one slot is free to back it up");
+}
+
+#[test]
+fn interleaved_chunks_from_every_admitted_peer_keep_one_clock_each() {
+    let config = LiveRecoveryConfig {
+        max_active_upstreams: 12,
+        ..LiveRecoveryConfig::default()
+    };
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, config);
+    let start = c.output_clock.now(Instant::now());
+    for round in 0..20u64 {
+        for peer in 0..12u64 {
+            c.note_peer_chunk(peer, 100 + peer, start + Duration::from_millis(round));
+        }
+    }
+    assert_eq!(c.chunk_at.len(), 12, "no copies of a renewed entry");
+}

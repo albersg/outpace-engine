@@ -3,8 +3,8 @@ use super::*;
 /// How many `(piece, peer)` chunk times are kept: about one piece per admitted peer. Past it the
 /// oldest is forgotten, which at worst asks a piece again as before.
 const CHUNK_CLOCKS: usize = 64;
-/// How many of the newest chunk times a chunk looks through for its own entry: about one per
-/// peer sending at once.
+/// The fewest of the newest chunk times a chunk looks through for its own entry; a pool with
+/// more admitted peers searches one per peer, up to the whole list.
 const CHUNK_CLOCK_SEARCH: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -516,10 +516,12 @@ impl Continuity {
     /// that keeps sending other pieces may never send it. Output alone no longer decides either.
     pub(super) fn note_peer_chunk(&mut self, peer_id: u64, piece: u64, now: EffectiveInstant) {
         // The piece being received is nearly always the newest entry, and otherwise one of the
-        // few that the other admitted peers are sending. Only those are searched, so a chunk
-        // costs a few comparisons. A renewed entry moves to the back, so the list stays in
-        // order of last chunk and a full list forgets the entry quiet longest. An older copy
-        // of an entry renewed after it left the searched tail is only forgotten sooner.
+        // few that the other admitted peers are sending: a peer sends its pieces one after
+        // another, so about one entry per admitted peer is active at once. Only that many of
+        // the newest are searched, so a chunk costs a few comparisons. A renewed entry moves
+        // to the back, so the list stays in order of last chunk and a full list forgets the
+        // entry quiet longest. Only more interleaved pieces than that leave an older copy of
+        // an entry behind, which takes a place in the list until it is forgotten.
         if let Some(newest) = self
             .chunk_at
             .back_mut()
@@ -527,12 +529,29 @@ impl Continuity {
         {
             newest.2 = now;
         } else {
+            let is_entry =
+                |entry: &(u64, u64, EffectiveInstant)| entry.0 == piece && entry.1 == peer_id;
             let older = self
                 .chunk_at
                 .iter()
                 .rev()
                 .take(CHUNK_CLOCK_SEARCH)
-                .position(|entry| entry.0 == piece && entry.1 == peer_id);
+                .position(is_entry)
+                .or_else(|| {
+                    // Only a pool of more peers than that looks further.
+                    let width = self.live_recovery.max_active_upstreams.min(CHUNK_CLOCKS);
+                    (width > CHUNK_CLOCK_SEARCH)
+                        .then(|| {
+                            self.chunk_at
+                                .iter()
+                                .rev()
+                                .take(width)
+                                .skip(CHUNK_CLOCK_SEARCH)
+                                .position(is_entry)
+                                .map(|at| at + CHUNK_CLOCK_SEARCH)
+                        })
+                        .flatten()
+                });
             if let Some(back) = older {
                 let at = self.chunk_at.len() - 1 - back;
                 self.chunk_at.remove(at);
@@ -591,15 +610,15 @@ impl Continuity {
         // for first, with the same checks that placement makes.
         if !self.solo.is_empty() {
             for (piece, owner) in self.solo.owned_peers() {
-                if piece < next_needed
-                    || piece > head
-                    || self.scheduler.is_completed(piece)
-                    || self.active_peers.has_in_flight(owner, piece)
-                {
+                if piece < next_needed || piece > head {
                     continue;
                 }
                 let taken = reserved.get(&owner).copied().unwrap_or(0);
-                if queue_room(owner) > taken {
+                if queue_room(owner) > taken
+                    && self
+                        .active_peers
+                        .can_claim(owner, piece, &self.scheduler, taken)
+                {
                     reserved.insert(owner, taken + 1);
                 }
             }
