@@ -258,7 +258,8 @@ impl RepeatFilter {
     /// stopped: the jump may land in a copy that leads back there.
     pub fn reset(&mut self) {
         let held = std::mem::take(&mut self.holding);
-        self.held.clear();
+        // Release the buffer: a held tail keeps the capacity of the input it came from.
+        self.held = Vec::new();
         self.losses.clear();
         self.stream_end = 0;
         let loss_cut = self.loss_cut.take();
@@ -360,6 +361,9 @@ impl RepeatFilter {
                     bytes.extend_from_slice(&data[range.clone()]);
                 }
                 if out.consumed < data.len() {
+                    // Keep the tail in place: the buffer's capacity (at most this input plus
+                    // what was held, itself bounded by `MAX_HELD`) takes the next input
+                    // without growing again. `reset` releases it.
                     data.drain(..out.consumed);
                     self.held = data;
                 }
