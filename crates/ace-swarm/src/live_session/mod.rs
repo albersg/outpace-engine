@@ -111,7 +111,9 @@ fn drain_discovery(run: &mut Option<DiscoveryRun>, candidates: &mut SessionCandi
     };
     loop {
         match discovery.receiver.try_recv() {
-            Ok(peer) => candidates.learn(peer, CandidateKind::Discovered),
+            Ok(peer) => {
+                candidates.learn(peer, CandidateKind::Discovered);
+            }
             Err(mpsc::error::TryRecvError::Empty) => return,
             // The terminal async poll owns the worker join; a closed channel alone
             // does not mean that the producer's resources have been destroyed.
@@ -199,7 +201,7 @@ pub(crate) mod inbound;
 
 mod reconnect;
 mod solo;
-use reconnect::{CandidateKind, SessionCandidates};
+use reconnect::{referral_allowed, CandidateKind, SessionCandidates};
 mod warm_peers;
 pub use warm_peers::WarmPeerCache;
 pub(super) struct ConnectedUpstream {

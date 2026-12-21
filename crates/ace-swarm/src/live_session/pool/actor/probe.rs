@@ -497,7 +497,9 @@ impl PoolActor<'_> {
                     self.peer_stat(job.peer_id, |stats| stats.observe_received(&message));
                     self.on_interested(job.peer_id).await
                 }
-                PeerMessage::Unknown { id: 12, payload } => self.on_peer_exchange(&payload),
+                PeerMessage::Unknown { id: 12, payload } => {
+                    self.on_peer_exchange(job.addr, &payload)
+                }
                 PeerMessage::Unknown { id: 36, payload } => {
                     self.on_source_announce(job.addr, &payload)
                 }
