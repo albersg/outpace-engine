@@ -1235,3 +1235,46 @@ fn peer_chunk_times_stay_bounded_between_sweeps() {
         "the newest is kept"
     );
 }
+
+#[test]
+fn pending_retries_spend_backup_slots_in_piece_order() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    let next = c.reasm.next_needed();
+    let now = c.output_clock.now(Instant::now());
+    for piece in next..=next + 2 {
+        assert!(c.active_peers.claim(1, piece, &mut c.scheduler));
+    }
+    // A previous sweep could not dispatch the middle piece. Its timer and slots are gone.
+    c.active_peers.reissue(&mut c.scheduler, next + 1);
+    c.active_peers.release_everywhere(next + 1);
+    c.note_peer_chunk(1, next, now);
+    let mut due = vec![next + 2, next];
+    c.leave_arriving_pieces(&mut due, now, |_| 2);
+    assert_eq!(due, vec![next]);
+    let mut due = vec![next + 2, next];
+    c.leave_arriving_pieces(&mut due, now, |_| 3);
+    assert_eq!(due, vec![next, next + 2]);
+}
+
+#[test]
+fn a_previous_holder_cannot_back_up_a_retry_after_plain_fallback() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    let piece = c.reasm.next_needed();
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+        assert!(c.active_peers.claim(id, piece, &mut c.scheduler));
+    }
+    c.active_peers.reissue(&mut c.scheduler, piece);
+    c.active_peers.release_everywhere(piece);
+    assert!(c.active_peers.claim(1, piece, &mut c.scheduler));
+    let now = c.output_clock.now(Instant::now());
+    c.note_peer_chunk(1, piece, now);
+    let mut due = vec![piece];
+    c.leave_arriving_pieces(&mut due, now, |_| 1);
+    assert!(due.is_empty());
+}

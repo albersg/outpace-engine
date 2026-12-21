@@ -555,7 +555,11 @@ impl Continuity {
         let next_needed = self.reasm.next_needed();
         due.sort_unstable();
         let mut reserved = BTreeMap::new();
-        due.retain(|&piece| {
+        let mut pending = self
+            .active_peers
+            .pending_retries(&self.scheduler, next_needed)
+            .peekable();
+        let mut reserve = |piece| {
             let backup = self.active_peers.backup_peer_reserving(
                 piece,
                 &self.scheduler,
@@ -567,7 +571,15 @@ impl Continuity {
             if let Some(id) = backup {
                 *reserved.entry(id).or_insert(0) += 1;
             }
-            backup.is_some() || !self.piece_is_arriving(piece, now)
+            backup.is_some()
+        };
+        due.retain(|&piece| {
+            // Merge the two sorted streams without allocating a second batch. An
+            // older retry has no timer, but still gets first choice of backup slots.
+            while let Some(earlier) = pending.next_if(|&p| p < piece) {
+                reserve(earlier);
+            }
+            reserve(piece) || !self.piece_is_arriving(piece, now)
         });
     }
 

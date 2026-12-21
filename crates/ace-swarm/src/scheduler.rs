@@ -509,10 +509,10 @@ impl ActivePeers {
         head: u64,
         has_queue_room: impl Fn(u64) -> bool,
     ) -> Option<u64> {
-        if self.in_flight_peers(piece) != 1 {
+        if !scheduler.is_requested(piece) || self.in_flight_peers(piece) != 1 {
             return None;
         }
-        self.backup_peer_reserving(
+        self.best_backup(
             piece,
             scheduler,
             next_needed,
@@ -520,6 +520,22 @@ impl ActivePeers {
             &BTreeMap::new(),
             |id, _| has_queue_room(id),
         )
+    }
+
+    /// Older retries without a live request still compete for slots before plain assignment.
+    pub(crate) fn pending_retries<'a>(
+        &'a self,
+        scheduler: &'a Scheduler,
+        next_needed: u64,
+    ) -> impl Iterator<Item = u64> + 'a {
+        self.reissued
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|group| group[0].0)
+            .filter(move |&piece| {
+                piece >= next_needed
+                    && !scheduler.is_requested(piece)
+                    && !scheduler.is_completed(piece)
+            })
     }
 
     /// The peer that [`assign_reissued`](Self::assign_reissued) would place `piece` with if it
@@ -538,18 +554,38 @@ impl ActivePeers {
         reserved: &BTreeMap<u64, usize>,
         has_queue_room: impl Fn(u64, usize) -> bool,
     ) -> Option<u64> {
-        if piece > head || !scheduler.is_requested(piece) {
+        // Plain fallback can give a piece back to one holder without clearing the
+        // earlier exclusions. Only timeout placement observes them, not cursor hedges.
+        self.best_backup(
+            piece,
+            scheduler,
+            next_needed,
+            head,
+            reserved,
+            |id, taken| {
+                self.reissued.binary_search(&(piece, id)).is_err() && has_queue_room(id, taken)
+            },
+        )
+    }
+
+    fn best_backup(
+        &self,
+        piece: u64,
+        scheduler: &Scheduler,
+        next_needed: u64,
+        head: u64,
+        reserved: &BTreeMap<u64, usize>,
+        has_queue_room: impl Fn(u64, usize) -> bool,
+    ) -> Option<u64> {
+        if piece > head {
             return None;
         }
         let taken = |id: u64| reserved.get(&id).copied().unwrap_or(0);
         let distance = piece.saturating_sub(next_needed);
-        let mut has_owner = false;
         let mut best = None;
         for (&id, peer) in &self.peers {
-            if peer.in_flight.contains(&piece) {
-                has_owner = true;
-            } else if peer
-                .has_request_room(piece, scheduler.max_in_flight.saturating_sub(taken(id)))
+            if !peer.in_flight.contains(&piece)
+                && peer.has_request_room(piece, scheduler.max_in_flight.saturating_sub(taken(id)))
                 && has_queue_room(id, taken(id))
             {
                 let rank = (
@@ -561,7 +597,7 @@ impl ActivePeers {
                 }
             }
         }
-        best.filter(|_| has_owner).map(|(_, id)| id.0)
+        best.map(|(_, id)| id.0)
     }
 
     /// Give `piece` to `id` when that peer can request it and has a free slot.
