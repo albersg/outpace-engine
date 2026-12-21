@@ -329,6 +329,14 @@ impl SeederSession {
                     )
                     .await
                     {
+                        // The lease may have dropped while the reply was prepared (the store
+                        // lock or a disk read): send nothing once the coordinator closed.
+                        if coord_rx
+                            .as_ref()
+                            .is_some_and(|(_, rx)| rx.has_changed().is_err())
+                        {
+                            return Ok(());
+                        }
                         session.send(&reply.message).await?;
                         if let Some(uploaded) = &uploaded {
                             uploaded.fetch_add(reply.media_bytes as u64, Ordering::Relaxed);

@@ -352,6 +352,37 @@ fn a_removed_broadcast_counts_uploads_until_its_last_peer_left() {
 }
 
 #[test]
+fn repeated_broadcast_deletes_without_reads_keep_only_unfinished_coordinators() {
+    let seeds = SeedRegistry::new();
+    let traffic = EngineTraffic::default();
+    traffic.attach(seeds.clone(), None);
+    for n in 0..8u8 {
+        let (ih, cid) = ([n * 2 + 1; 20], [n * 2 + 2; 20]);
+        let lease = seeds
+            .lease_broadcast(ih, cid, vec![9], || PieceStore::new(4, 4, 1024))
+            .1;
+        let coordinator = seeds.coordinator_for(&ih, 4).unwrap();
+        let broadcast = BroadcastTraffic::default();
+        let coordinators = traffic.broadcast_coordinators(&[ih, cid]);
+        let (peer, _choke) = coordinator.join();
+        let sent = coordinator.track(peer, [192, 0, 2, 1]);
+        sent.fetch_add(100, Ordering::Relaxed);
+        drop(lease);
+        traffic.retire_broadcast(&coordinators, &broadcast);
+        // The reply in flight lands and the peer leaves, with no traffic read in between.
+        sent.fetch_add(10, Ordering::Relaxed);
+        coordinator.leave(peer);
+        assert!(
+            traffic.lock().lingering.len() <= 1,
+            "finished coordinators are dropped at the next retirement"
+        );
+    }
+    let report = read(&traffic, &[]);
+    assert_eq!(report.broadcast.uploaded, 8 * 110);
+    assert!(traffic.lock().lingering.is_empty());
+}
+
+#[test]
 fn a_retired_session_counts_inbound_bytes_until_its_coordinator_finishes() {
     let seeds = SeedRegistry::new();
     let key = [9u8; 20];

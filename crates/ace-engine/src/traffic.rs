@@ -195,6 +195,31 @@ impl State {
         }
     }
 
+    /// Count the last bytes of every lingering coordinator that has finished and stop keeping
+    /// it. Runs on each broadcast retirement too, so repeated deletes between traffic reads
+    /// cannot pile up coordinators whose peers have all left. A finished coordinator has no
+    /// lease left, so no running session shares it and its lingering kind is the right one.
+    fn settle_finished_lingering(&mut self) {
+        let mut i = 0;
+        while i < self.lingering.len() {
+            if !self.lingering[i].0.is_finished() {
+                i += 1;
+                continue;
+            }
+            let (coordinator, kind) = self.lingering.swap_remove(i);
+            let total = coordinator.uploaded_total();
+            let at = Arc::as_ptr(&coordinator);
+            if let Some((_, last)) = self
+                .coordinators
+                .iter_mut()
+                .find(|(known, _)| std::ptr::eq(known.as_ptr(), at))
+            {
+                let last = std::mem::replace(last, total);
+                self.add(kind, 0, delta(last, total));
+            }
+        }
+    }
+
     /// Mark `total` of `coordinator`'s bytes as counted.
     fn set_coordinator_cursor(&mut self, coordinator: &Arc<ServeCoordinator>, total: u64) {
         let at = Arc::as_ptr(coordinator);
@@ -497,6 +522,7 @@ impl EngineTraffic {
                 traffic.ingested(),
                 uploaded,
             );
+            state.settle_finished_lingering();
             if !traffic.cursor.retired.load(Ordering::Relaxed) {
                 for (coordinator, (finished, total)) in coordinators.iter().zip(read) {
                     if !finished {

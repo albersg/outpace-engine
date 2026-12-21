@@ -318,3 +318,39 @@ async fn a_closed_coordinator_answers_no_request_already_received() {
         assert_eq!(coordinator.uploaded_total(), 0);
     }
 }
+
+#[tokio::test]
+async fn a_coordinator_closed_while_a_reply_is_prepared_sends_no_reply() {
+    // The serve loop checks for a closed coordinator before it prepares a reply, but preparing
+    // waits for the store lock. A lease dropping in that wait must still stop the reply.
+    let store = Arc::new(Mutex::new(piece_7_store()));
+    PieceStore::shared_put_complete_piece(&store, 7, [9; 8], &[17; 32 * 1024])
+        .await
+        .unwrap();
+    let coordinator = ServeCoordinator::new(4);
+    let (client, serve) = ServeDuplex {
+        coordinator: Some(coordinator.clone()),
+        ..ServeDuplex::live(store.clone())
+    }
+    .open();
+    let task = tokio::spawn(serve);
+    let mut peer = unchoked_peer(client).await;
+    let held = store.lock().await;
+    peer.send(&ace_wire::live_codec::chunk_request(7, 0))
+        .await
+        .unwrap();
+    // Let the serve loop pass its first check and block on the store.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    coordinator.close();
+    drop(held);
+    loop {
+        match peer.read_message().await {
+            Ok(PeerMessage::Piece { .. }) => panic!("a closed coordinator served a reply"),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(task.await.unwrap().is_ok());
+    assert!(coordinator.is_finished());
+    assert_eq!(coordinator.uploaded_total(), 0);
+}
