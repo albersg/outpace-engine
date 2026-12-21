@@ -110,6 +110,10 @@ camouflage User-Agent. Redirects are not followed. The fields stay omitted until
 succeeds. A failure is logged once as `[identity] network location lookup failed` and is not
 fatal. Success is `[identity] recorded network location`.
 
+On edge, Outpace remembers up to 16 unconfirmed addresses while waiting for agreement.
+Each new address replaces the oldest when the list is full. If an address has been
+evicted, two distinct peers must report it again before the lookup can start.
+
 ## What this does not do
 
 - It does not change what you see locally: routes, the startup banner, or logs.
