@@ -267,8 +267,13 @@ impl State {
             }
         }
         // A broadcast that took the retiring session's store over counts its uploads itself.
+        // So does a retired broadcast whose coordinator still lingers: its last bytes stay
+        // the broadcast's.
         let extra = extra.filter(|(coordinator, _)| {
             seeds.is_none_or(|seeds| !seeds.broadcast_owns(coordinator))
+                && !self.lingering.iter().any(|(lingering, kind)| {
+                    *kind == TrafficKind::Broadcast && Arc::ptr_eq(lingering, coordinator)
+                })
         });
         if let Some((coordinator, kind)) = extra {
             self.linger(&coordinator, kind);
@@ -450,11 +455,49 @@ impl EngineTraffic {
             .and_then(Weak::upgrade)
             .map(|registry| registry.traffic_sources())
             .unwrap_or_default();
+        self.read_with(sessions, &broadcasts, now)
+    }
+
+    /// [`Self::read_at`] with the running `broadcasts` already collected.
+    fn read_with<'a, S: TrafficSource + 'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a S>,
+        broadcasts: &[([[u8; 20]; 2], Arc<BroadcastTraffic>)],
+        now: Instant,
+    ) -> TrafficReport {
+        let sources = self.sources.get();
         let mut state = self.lock();
+        let served: Vec<Vec<Arc<ServeCoordinator>>> = sources
+            .map(|sources| {
+                broadcasts
+                    .iter()
+                    .map(|(keys, _)| sources.seeds.coordinators(keys))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A running broadcast counts its coordinators through its own cursor. One that a
+        // retired broadcast still lingers on (the same content restarted while a leech lease
+        // kept the store) is no longer read through the lingering list too.
+        if state
+            .lingering
+            .iter()
+            .any(|(_, kind)| *kind == TrafficKind::Broadcast)
+        {
+            state.lingering.retain(|(lingering, kind)| {
+                *kind != TrafficKind::Broadcast
+                    || !served
+                        .iter()
+                        .flatten()
+                        .any(|live| Arc::ptr_eq(live, lingering))
+            });
+        }
         state.fold_sessions(sources.map(|sources| &sources.seeds), sessions, None);
-        if let Some(sources) = sources {
-            for (keys, traffic) in &broadcasts {
-                let uploaded = sources.seeds.uploaded_total(keys);
+        if sources.is_some() {
+            for ((_, traffic), coordinators) in broadcasts.iter().zip(&served) {
+                let uploaded = coordinators
+                    .iter()
+                    .map(|coordinator| coordinator.uploaded_total())
+                    .fold(0, u64::saturating_add);
                 state.account(
                     TrafficKind::Broadcast,
                     &traffic.cursor,

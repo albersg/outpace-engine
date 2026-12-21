@@ -246,7 +246,8 @@ affect `reachable`, which reports whether a peer has connected inbound.
 - `downloaded` and `uploaded` are cumulative bytes since the engine started. They never go
   backwards: when a stream stops or a broadcast is deleted, what it moved stays in its kind's
   total. (edge) That includes a piece that was still being sent to an inbound peer when the
-  stream stopped or the broadcast was deleted; those peers are disconnected then (see
+  stream stopped or the broadcast was deleted; those peers are disconnected then, unless a
+  running stream still uses the same store (see
   [Seeding and Peers](Seeding-and-Peers#what-the-limits-dont-do)). They count live streams and
   broadcasts only, not VOD downloads.
 - `download_rate` and `upload_rate` are bytes per second (not bits, unlike `download_bps` on
