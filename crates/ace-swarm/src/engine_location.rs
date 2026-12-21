@@ -8,7 +8,7 @@
 
 use crate::engine_profile;
 use crate::http_fetch::{self, FetchPolicy};
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -71,7 +71,7 @@ fn dispatch(ip: IpAddr) {
         }
         watch.fired = true;
         // The tally is complete; keep only the chosen address.
-        watch.counts.peers = HashMap::new();
+        watch.counts.peers = VecDeque::new();
         watch.listener.clone()
     };
     if let Some(listener) = listener {
@@ -177,10 +177,14 @@ fn country_from_geoloc(body: &str) -> Option<[u8; 2]> {
     engine_profile::parse_country(country).ok()
 }
 
+// Until two peers agree, every address is unconfirmed. Bound these process-wide
+// candidates even if each new peer echoes a different address.
+const ADDRESS_CAP: usize = 16;
+
 #[derive(Default)]
 struct AddressCounts {
     /// The first peer that echoed each address; a second, different peer corroborates it.
-    peers: HashMap<IpAddr, IpAddr>,
+    peers: VecDeque<(IpAddr, IpAddr)>,
     chosen: Option<IpAddr>,
 }
 
@@ -190,10 +194,16 @@ impl AddressCounts {
         if self.chosen.is_some() {
             return None;
         }
-        let first = *self.peers.entry(ip).or_insert(peer);
-        if first != peer {
-            self.chosen = Some(ip);
-            return Some(ip);
+        if let Some((_, first)) = self.peers.iter().find(|(address, _)| *address == ip) {
+            if *first != peer {
+                self.chosen = Some(ip);
+                return Some(ip);
+            }
+        } else {
+            if self.peers.len() == ADDRESS_CAP {
+                self.peers.pop_front();
+            }
+            self.peers.push_back((ip, peer));
         }
         None
     }
@@ -255,6 +265,22 @@ mod tests {
         assert_eq!(counts.observe(first, peer_b), Some(first));
         assert_eq!(counts.observe(first, peer_c), None);
         assert_eq!(counts.observe(other, peer_c), None);
+    }
+
+    #[test]
+    fn location_candidates_evict_oldest_and_still_require_two_peers() {
+        let mut counts = AddressCounts::default();
+        let a = ip([198, 51, 100, 1]);
+        let b = ip([198, 51, 100, 2]);
+        for n in 0..64 {
+            assert_eq!(counts.observe(ip([203, 0, 113, n]), a), None);
+            assert!(counts.peers.len() <= ADDRESS_CAP);
+        }
+        assert_eq!(counts.peers.len(), ADDRESS_CAP);
+        assert_eq!(counts.observe(ip([203, 0, 113, 0]), b), None);
+        let recent = ip([203, 0, 113, 63]);
+        assert_eq!(counts.observe(recent, a), None);
+        assert_eq!(counts.observe(recent, b), Some(recent));
     }
 
     #[test]
