@@ -28,10 +28,49 @@ The value is a JSON object mapping a name of your choice to a live selector: a c
 - Names are 1–64 ASCII letters, digits, `_` or `-`. Selectors are at most 4096 bytes.
 - Don't put credentials in names.
 - **Requires** `OUTPACE_ENABLE_INBOUND` and `OUTPACE_ENABLE_SEEDING` to be on. Outpace won't turn
-  them on for you; startup fails instead.
+  them on for you; startup, or the change, fails instead.
 - Not compatible with [private peer mode](Private-Peer-Mode).
 - VOD, protected content, and transport URLs on private or loopback addresses are rejected.
 - Sources start after all listeners are up.
+
+### Changing the declarations
+
+(edge) `support.sources` (`OUTPACE_SUPPORT_SOURCES`) is a [property](Properties) that applies with
+a [reload](Properties#reloading), without a restart. Change it with `PATCH /properties`, then
+`POST /engine/reload`. After editing the config file, reload with `{"reread_file": true}` or
+`SIGHUP` instead: a reload without a body doesn't read the file again.
+
+```bash
+curl -X PATCH http://127.0.0.1:6878/properties -H 'Content-Type: application/json' \
+  -d '{"set": {"support.sources": {"relay1": "0123456789abcdef0123456789abcdef01234567"}}}'
+curl -X POST http://127.0.0.1:6878/engine/reload
+```
+
+The reload compares the new declarations with the running ones, by name:
+
+- A **new name** starts. A daemon started with no declarations gets its first ones this way, and
+  `GET /support`, the start and stop routes and `features.support_sources` on `GET /engine`
+  follow.
+- A **removed name** stops; real viewers keep watching. Removing every name leaves none.
+- A name whose **selector changed** restarts with the new one, and its `epoch` goes up.
+- **Unchanged names are not touched.** One you stopped with `POST /support/<name>/stop` stays
+  stopped; use `start`.
+
+A support change needs `peer.inbound.enabled`: when you turn both on in one `PATCH`, the support
+change is listed with `blocked_by` and the reload applies inbound first, then support. Turning
+both off works the same way, in the other order. `peer.seeding.enabled` applies only at a
+restart.
+
+The new declarations are checked offline before anything changes: a selector that can't be
+used, or more than 8 declarations running at once, makes the reload fail with `kept: "previous"`
+and every source keeps running as it was. That check doesn't look the stream up: a replacement
+that later can't be resolved or played retries like any support source, and the source it
+replaced stays stopped. A stopped source can take up to 5 seconds to clean up before the new ones
+start. If the engine shuts down during that wait, the reload reports `kept: "partial"`.
+
+**Anyone who can reach the API can now start support streams**, which join swarms and upload
+with your bandwidth with nobody watching. Keep the API on a trusted network; see
+[Properties](Properties#changing-properties-over-http).
 
 ### Control
 
@@ -49,14 +88,14 @@ curl -X POST http://127.0.0.1:6878/support/relay1/start
 
 - POST bodies must be empty.
 - A `202` means the command was accepted. Poll `GET /support` to see it take effect.
-- Unknown names return `404`. You can't create declarations over HTTP.
+- Unknown names return `404`. These routes can't create declarations; (edge) change
+  `support.sources` and [reload](#changing-the-declarations) instead.
 - A browser request whose `Origin` differs from the `Host` it was sent to gets
   `403 cross_origin`, so a web page can't start or stop a source; curl and other clients that
   send no `Origin` are unaffected.
 - `DELETE /streams/ace/<id>` on a supported stream also disables its support, so it isn't
   immediately restarted. Use `start` to re-enable it.
-- API start and stop aren't saved. A restart applies the declarations from the environment
-  again.
+- API start and stop aren't saved. A restart applies the declarations again.
 
 ### Recovery
 

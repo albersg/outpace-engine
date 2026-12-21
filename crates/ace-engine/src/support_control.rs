@@ -1,5 +1,6 @@
 //! Desired support state, with no media or worker ownership.
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,9 @@ pub struct SupportIntent {
 pub struct SupportControl {
     pub(crate) key: (String, String),
     desired: watch::Sender<SupportIntent>,
+    /// Its declaration was removed or changed: it no longer counts as declared, although its
+    /// worker can still be cleaning up.
+    retired: AtomicBool,
 }
 impl fmt::Debug for SupportControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -20,12 +24,33 @@ impl fmt::Debug for SupportControl {
     }
 }
 impl SupportControl {
-    pub(crate) fn new(key: (String, String)) -> Self {
+    /// `epoch` is 1 for a new declaration; one that replaces another continues its epochs.
+    pub(crate) fn new(key: (String, String), epoch: u64) -> Self {
         let (desired, _) = watch::channel(SupportIntent {
-            epoch: 1,
+            epoch,
             running: true,
         });
-        Self { key, desired }
+        Self {
+            key,
+            desired,
+            retired: AtomicBool::new(false),
+        }
+    }
+    /// Continue the epochs of `previous`, which this declaration replaces: readers tell a restart
+    /// from the epoch, so it never goes back. Before anyone subscribes.
+    pub(crate) fn continue_from(&self, previous: &SupportControl) {
+        let epoch = previous
+            .intent()
+            .epoch
+            .checked_add(1)
+            .expect("support intent epoch overflow");
+        self.desired.send_modify(|intent| intent.epoch = epoch);
+    }
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
     pub fn intent(&self) -> SupportIntent {
         *self.desired.borrow()
@@ -67,7 +92,12 @@ pub(crate) struct SupportAttempt {
     pub epoch: u64,
 }
 impl SupportAttempt {
+    /// The intent this attempt may still start for: none once its declaration was retired or
+    /// its epoch has passed. Only starts check it; releasing a pin does not.
     pub fn current(&self) -> Option<watch::Ref<'_, SupportIntent>> {
+        if self.control.is_retired() {
+            return None;
+        }
         let intent = self.control.desired.borrow();
         (intent.running && intent.epoch == self.epoch).then_some(intent)
     }

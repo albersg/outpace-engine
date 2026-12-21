@@ -20,7 +20,7 @@
 //! `diagnostics.seed_debug`. A change to audio conversion runs the FFmpeg preflight as part of
 //! validation, so a broken `stream.audio.ffmpeg_path` is refused, never half applied.
 //!
-//! A change to a property of a listener unit ([`reload::UNITS`]) is stored and stays pending
+//! A change to a property of a unit ([`reload::UNITS`]) is stored and stays pending
 //! until `POST /engine/reload` or `SIGHUP` applies it ([`reload`]); every other change waits for
 //! the next start. Before wired changes are published, the configuration the engine would then
 //! run (its effective values with those changes) is checked too. If that fails, the wired changes
@@ -522,10 +522,11 @@ pub struct PropertyStore {
     file_io: save::FileIo,
     /// True from an accepted reload to its end; writes, saves and reloads are refused meanwhile.
     reloading: watch::Sender<bool>,
-    /// The running listener units, attached when serving starts.
+    /// The running units, attached when serving starts.
     units: std::sync::OnceLock<std::sync::Weak<dyn reload::Units>>,
-    /// The units a failed reload left without a listener. Every reload tries them again.
-    stopped: std::sync::Mutex<BTreeSet<&'static str>>,
+    /// The units a failed reload left without what they ran before, with what they kept
+    /// ([`reload::UnitFailure::kept`]). Every reload tries them again.
+    broken: std::sync::Mutex<BTreeMap<&'static str, &'static str>>,
 }
 
 /// One committed revision.
@@ -717,7 +718,7 @@ impl PropertyStore {
             file_io,
             reloading: watch::channel(false).0,
             units: std::sync::OnceLock::new(),
-            stopped: std::sync::Mutex::default(),
+            broken: std::sync::Mutex::default(),
         })
     }
 

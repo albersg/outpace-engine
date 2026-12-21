@@ -830,3 +830,102 @@ async fn wait_status_with_state(
     }
     panic!("source status did not reach the expected transition")
 }
+
+/// A reconnect uses the destination policy in force when it starts, not the one the source
+/// was attached with.
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_follows_the_current_source_policy() {
+    let registry = BroadcastRegistry::new();
+    let (policies_tx, mut policies) = mpsc::unbounded_channel();
+    let open: TestSourceOpen = Arc::new(move |_, policy, _, _| {
+        let _ = policies_tx.send(policy);
+        Box::pin(async { Ok(Box::new(EndBody) as Box<dyn TestSourceBody>) })
+    });
+    registry.set_source_test_hooks(SourceTestHooks {
+        open: Some(open),
+        jitter: Some(Arc::new(|low, _| low)),
+        ..SourceTestHooks::default()
+    });
+    let state = test_broadcast_state(registry.clone(), POLICY);
+    let config = source("https://source.example/live.ts");
+    attach_test_source(&state, "follows", config, POLICY).await;
+    assert_eq!(policies.recv().await, Some(POLICY));
+    registry.set_source_policy(FetchPolicy::default());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(policies.recv().await, Some(FetchPolicy::default()));
+    state.detach_source("follows").await.unwrap();
+}
+
+/// A body that sends a packet every 100 ms, from an address only a permissive policy admits.
+struct PrivateBody(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for PrivateBody {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl TestSourceBody for PrivateBody {
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, FetchError> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut packet = vec![0x47];
+        packet.resize(188, 0);
+        Ok(Some(Bytes::from(packet)))
+    }
+    fn permitted_by(&self, policy: FetchPolicy) -> bool {
+        policy.allow_non_global
+    }
+}
+
+/// Turning non-global sources off ends an established connection to a private address, and
+/// leaves one the stricter policy still admits.
+#[tokio::test(start_paused = true)]
+async fn a_stricter_policy_ends_a_connection_it_would_refuse() {
+    let registry = BroadcastRegistry::new();
+    let open_bodies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bodies = open_bodies.clone();
+    let open: TestSourceOpen = Arc::new(move |_, policy, _, _| {
+        let bodies = bodies.clone();
+        Box::pin(async move {
+            if !policy.allow_non_global {
+                return Err(FetchError::AddressBlocked);
+            }
+            bodies.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(PrivateBody(bodies)) as Box<dyn TestSourceBody>)
+        })
+    });
+    registry.set_source_test_hooks(SourceTestHooks {
+        open: Some(open),
+        jitter: Some(Arc::new(|low, _| low)),
+        ..SourceTestHooks::default()
+    });
+    let state = test_broadcast_state(registry.clone(), POLICY);
+    let config = source("https://source.example/live.ts");
+    attach_test_source(&state, "private", config, POLICY).await;
+    for _ in 0..1000 {
+        if open_bodies.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(open_bodies.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The same policy again changes nothing, over several frames.
+    registry.set_source_policy(POLICY);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(open_bodies.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    registry.set_source_policy(FetchPolicy::default());
+    // The next frame ends the connection.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let status = wait_status_with_state(&state, "private", |status| {
+        status.last_error == Some(SourceErrorCode::AddressBlocked)
+    })
+    .await;
+    assert_eq!(
+        open_bodies.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "{status:?}"
+    );
+    state.detach_source("private").await.unwrap();
+}

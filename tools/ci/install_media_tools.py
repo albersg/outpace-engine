@@ -2,7 +2,9 @@
 
 Canonical's HTTPS archives are tried first; kernel.org's Ubuntu mirror is the
 fallback when the Canonical index cannot be fetched (for example a runner DNS
-outage for *.ubuntu.com).
+outage for *.ubuntu.com). A failed package download is retried once, from a
+fresh index of the next mirror (or the same one when there is no next), while
+the time budget still allows it.
 
 No persistent APT source files are changed. The caller retains its outer job
 limit; timeout(1) bounds each privileged operation. This is not a deployment tool.
@@ -13,6 +15,7 @@ import platform
 import subprocess
 import sys
 import tempfile
+import time
 
 KEYRING = Path('/usr/share/keyrings/ubuntu-archive-keyring.gpg')
 # Explicit allowlist of runner releases and their archive codenames. Adding a
@@ -55,6 +58,13 @@ def mirrors(codename):
     ]
 UPDATE_SECONDS = 55
 INSTALL_SECONDS = 200
+# Wall-clock budget for every apt-get call together. With the two 10 s tool
+# probes the worst case stays at 390 s, inside the 7-minute step limit.
+APT_BUDGET_SECONDS = 370
+# Seconds subprocess.run waits beyond an apt-get call's own timeout(1) limit.
+CALL_MARGIN_SECONDS = 20
+# A retried install is only worth starting with at least this long to run.
+RETRY_INSTALL_MIN_SECONDS = 60
 
 
 def apt(directory, name, lines, arguments, seconds):
@@ -80,19 +90,35 @@ def apt(directory, name, lines, arguments, seconds):
 
 
 def install():
-    """Index from the first reachable signed mirror, install once, require both tools."""
+    """Index from the first reachable signed mirror, install, require both tools.
+
+    A failed install (typically a package the index lists but the mirror does
+    not serve yet) is retried once with a fresh index, from the next mirror if
+    there is one, when the remaining budget leaves room for both calls.
+    """
     if (os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_OS') != 'Linux'
             or not os.environ.get('RUNNER_TEMP')):
         raise RuntimeError('ci_context_required')
     sources = mirrors(supported_runner())
+    deadline = time.monotonic() + APT_BUDGET_SECONDS
+
+    def remaining():
+        return int(deadline - time.monotonic()) - CALL_MARGIN_SECONDS
+
     with tempfile.TemporaryDirectory(prefix='outpace-media-', dir=os.environ['RUNNER_TEMP']) as name:
         directory = Path(name)
         # Public repository configuration must be readable by APT's _apt user.
         directory.chmod(0o755)
-        for index, (mirror, lines) in enumerate(sources):
+
+        def run(index, arguments, seconds):
+            mirror, lines = sources[index]
+            apt(directory, mirror, lines, arguments, min(seconds, remaining()))
+
+        chosen = None
+        for index, (mirror, _) in enumerate(sources):
             try:
-                apt(directory, mirror, lines, ['update'], UPDATE_SECONDS)
+                run(index, ['update'], UPDATE_SECONDS)
             except subprocess.SubprocessError:
                 if index == len(sources) - 1:
                     raise
@@ -100,11 +126,21 @@ def install():
                       file=sys.stderr)
                 continue
             print(f'CI media prerequisite: using {mirror} mirror', file=sys.stderr)
-            # Install failures never fall back: the index that succeeded is the
-            # only one apt resolves candidates from.
-            apt(directory, mirror, lines,
-                ['install', '-y', '--no-install-recommends', 'ffmpeg'], INSTALL_SECONDS)
+            chosen = index
             break
+        packages = ['install', '-y', '--no-install-recommends', 'ffmpeg']
+        try:
+            # apt resolves candidates only from the index that just succeeded.
+            run(chosen, packages, INSTALL_SECONDS)
+        except subprocess.SubprocessError:
+            retry = min(chosen + 1, len(sources) - 1)
+            needed = UPDATE_SECONDS + CALL_MARGIN_SECONDS + RETRY_INSTALL_MIN_SECONDS
+            if remaining() < needed:
+                raise
+            print(f'CI media prerequisite: install failed; retrying once from a fresh '
+                  f'{sources[retry][0]} index', file=sys.stderr)
+            run(retry, ['update'], UPDATE_SECONDS)
+            run(retry, packages, INSTALL_SECONDS)
     for executable in ('/usr/bin/ffmpeg', '/usr/bin/ffprobe'):
         subprocess.run([executable, '-hide_banner', '-version'], check=True, timeout=10)
 

@@ -535,13 +535,26 @@ pub(crate) type TestCommitGate =
 #[async_trait::async_trait]
 pub(crate) trait TestSourceBody: Send {
     async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, FetchError>;
+    /// Whether `policy` admits the address this body comes from.
+    fn permitted_by(&self, _policy: FetchPolicy) -> bool {
+        true
+    }
 }
+// The small variant exists only in tests; outside them this enum has one variant.
+#[cfg_attr(test, allow(clippy::large_enum_variant))]
 enum AttemptBody {
     Network(GuardedBody),
     #[cfg(test)]
     Test(Box<dyn TestSourceBody>),
 }
 impl AttemptBody {
+    fn permitted_by(&self, policy: FetchPolicy) -> bool {
+        match self {
+            Self::Network(body) => body.permitted_by(policy),
+            #[cfg(test)]
+            Self::Test(body) => body.permitted_by(policy),
+        }
+    }
     async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, FetchError> {
         match self {
             Self::Network(body) => body.next_chunk().await,
@@ -590,10 +603,11 @@ impl Drop for WorkerExit {
     }
 }
 
+/// `policy` is read for each connection, so a reconnect follows the current one.
 pub async fn run_source(
     mut session: ProducerSession,
     config: ValidatedSourceConfig,
-    policy: FetchPolicy,
+    mut policy: watch::Receiver<FetchPolicy>,
     status: SourceStatusWriter,
 ) {
     let mut cancel = session.cancellation();
@@ -607,8 +621,16 @@ pub async fn run_source(
             return;
         }
         status.attempt();
-        let (outcome, healthy) =
-            source_attempt(&mut session, &config, policy, &status, &mut cancel).await;
+        let current = *policy.borrow_and_update();
+        let (outcome, healthy) = source_attempt(
+            &mut session,
+            &config,
+            current,
+            &mut policy,
+            &status,
+            &mut cancel,
+        )
+        .await;
         if *cancel.borrow() {
             return;
         }
@@ -636,6 +658,7 @@ async fn source_attempt(
     session: &mut ProducerSession,
     config: &ValidatedSourceConfig,
     policy: FetchPolicy,
+    changes: &mut watch::Receiver<FetchPolicy>,
     status: &SourceStatusWriter,
     cancel: &mut watch::Receiver<bool>,
 ) -> (Option<SourceErrorCode>, bool) {
@@ -694,6 +717,11 @@ async fn source_attempt(
                 Ok(Some(frame)) => frame, Ok(None) => return Some(SourceErrorCode::UpstreamEof),
                 Err(FetchError::Cancelled) => return None, Err(error) => return Some(error.into()),
             };
+            // A stricter policy ends a connection it would not have admitted. One version load
+            // per frame; a connection that sends nothing ends at its read timeout instead.
+            if changes.has_changed().unwrap_or(false) && !body.permitted_by(*changes.borrow_and_update()) {
+                return Some(SourceErrorCode::AddressBlocked);
+            }
             if frame.len() > MAX_FRAME { return Some(SourceErrorCode::BodyFrameTooLarge); }
             if frame.is_empty() { tokio::task::yield_now().await; continue; }
             for slice in frame.chunks(FEED_SLICE) {
