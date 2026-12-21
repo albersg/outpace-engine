@@ -630,7 +630,10 @@ impl KeyframeGate {
     /// Re-arm after known media loss and mark the first resumed access point so MPEG-TS
     /// decoders reset continuity/timestamp state at the same boundary.
     pub fn reset_for_discontinuity(&mut self) {
+        // The viewer keeps the counters it was sent: the markers continue them.
+        let last_cc = std::mem::take(&mut self.last_cc);
         self.reset();
+        self.last_cc = last_cc;
         self.mark_discontinuity = true;
     }
 
@@ -815,14 +818,17 @@ fn append_resumed_packet(
     // ISO/IEC 13818-1 discontinuity_indicator is per-PID. Signal every other active
     // elementary/PCR PID using that PID's own last emitted continuity counter so
     // adaptation-only markers do not violate continuity on audio or PCR tracks.
+    // A malformed PMT can name a PSI PID (PAT, or the PMT itself) as a media or PCR PID;
+    // a marker is never sent on one.
+    let markable = |pid: u16| pid != 0x1fff && pid != resumed_pid && !is_psi_pid(pid, pmt_pid);
     for (idx, &pid) in extra_pids.iter().enumerate() {
-        if pid != 0x1fff && pid != resumed_pid && !extra_pids[..idx].contains(&pid) {
+        if markable(pid) && !extra_pids[..idx].contains(&pid) {
             let cc = lookup_cc(last_cc, pid).unwrap_or(0);
             out.extend_from_slice(&discontinuity_packet(pid, cc));
         }
     }
     if let Some(m) = marker_pid {
-        if m != resumed_pid && !extra_pids.contains(&m) && m != 0x1fff {
+        if markable(m) && !extra_pids.contains(&m) {
             let cc = lookup_cc(last_cc, m).unwrap_or(0);
             out.extend_from_slice(&discontinuity_packet(m, cc));
         }
@@ -3656,6 +3662,65 @@ mod tests {
         assert!(ts_timing(packets[1].try_into().unwrap()).discontinuity);
         assert_eq!(pid_of(packets[2]), AUDIO_PID);
         assert_eq!(packets[2][3] & 0x0F, 3);
+    }
+
+    #[test]
+    fn a_pmt_naming_psi_pids_gets_no_marker_on_them() {
+        // A malformed PMT names the PAT as its PCR PID and the PMT itself as an audio PID.
+        let mut gate = KeyframeGate::with_max_scan_packets(1);
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, PMT_PID, 0x0000),
+                random_access_packet(VIDEO_PID),
+            ]
+            .concat(),
+        );
+        gate.rearm_for_discontinuity();
+        let out = gate.push(&random_access_packet(VIDEO_PID));
+        for packet in out.as_chunks::<TS_PACKET_LEN>().0 {
+            let pid = pid_of(packet);
+            assert!(
+                pid != 0x0000 && pid != PMT_PID || !ts_timing(packet).discontinuity,
+                "no discontinuity marker on PSI PID {pid:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_discontinuity_reset_keeps_the_viewers_counters() {
+        let mut gate = KeyframeGate::new();
+        gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, VIDEO_PID),
+                with_cc(random_access_packet(VIDEO_PID), 7),
+                with_cc(ts(AUDIO_PID, false, false, &[0xAA; 16]), 11),
+            ]
+            .concat(),
+        );
+        // The HTTP viewer path re-arms with a full reset, so the tables come again.
+        gate.reset_for_discontinuity();
+        let out = gate.push(
+            &[
+                pat(PMT_PID),
+                pmt_av_pcr(PMT_PID, VIDEO_PID, AUDIO_PID, VIDEO_PID),
+                with_cc(random_access_packet(VIDEO_PID), 2),
+            ]
+            .concat(),
+        );
+        let audio_marker = out
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .find(|packet| pid_of(packet.as_slice()) == AUDIO_PID)
+            .expect("the audio PID gets a marker");
+        assert!(ts_timing(audio_marker).discontinuity);
+        assert_eq!(
+            audio_marker[3] & 0x0F,
+            11,
+            "the marker continues the audio CC sent"
+        );
     }
 
     #[test]
