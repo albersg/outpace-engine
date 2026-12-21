@@ -1,5 +1,6 @@
 //! `POST /engine/reload` and `SIGHUP` (design sections 4.4, 5.3 and 5.4): apply the pending
-//! changes of the listener units ([`UNITS`]) to the running engine.
+//! changes of the units ([`UNITS`]: the listeners, the support sources and the broadcast
+//! sources) to the running engine.
 //!
 //! A reload holds the store's writer lock for its whole duration, and writes, saves and other
 //! reloads are refused meanwhile ([`PropertyStore::acquire`]). It runs in a task of its own, so
@@ -37,10 +38,17 @@ use std::sync::{Arc, Weak};
 
 /// The units a reload can rebuild, in the order it does: `http` last, so the response reports
 /// every other unit before the API address can change.
-pub const UNITS: [Unit; 5] = [Unit::Relay, Unit::Srt, Unit::Rtmp, Unit::Peer, Unit::Http];
+pub const UNITS: [Unit; 7] = [
+    Unit::Relay,
+    Unit::Support,
+    Unit::BroadcastSources,
+    Unit::Srt,
+    Unit::Rtmp,
+    Unit::Peer,
+    Unit::Http,
+];
 
-/// The unit whose reload applies a change to `prop`, if this build has one. The declaration
-/// units (`support.sources`, `broadcast.sources`) are planned but still need a restart.
+/// The unit whose reload applies a change to `prop`, if it has one.
 pub fn unit_of(prop: &Prop) -> Option<Unit> {
     match prop.apply {
         Apply::Reload(unit) if UNITS.contains(&unit) => Some(unit),
@@ -48,7 +56,7 @@ pub fn unit_of(prop: &Prop) -> Option<Unit> {
     }
 }
 
-/// The running listeners, as the store sees them.
+/// The running units, as the store sees them.
 pub trait Units: Send + Sync {
     /// Make `unit` run `config`. Binds and reads everything it needs first, so on failure the
     /// unit still runs what it ran before, unless the failure says otherwise.
@@ -63,7 +71,8 @@ pub trait Units: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnitFailure {
     pub code: &'static str,
-    /// `"previous"` when the unit still serves what it served before, `"none"` when it stopped.
+    /// `"previous"` when the unit still serves what it served before, `"none"` when it stopped,
+    /// `"partial"` when some of its declarations already run as the new settings say.
     pub kept: &'static str,
 }
 
@@ -134,7 +143,7 @@ impl Drop for Reloading {
 }
 
 impl PropertyStore {
-    /// Let reloads reach the running listeners. The store keeps no strong reference: once the
+    /// Let reloads reach the running units. The store keeps no strong reference: once the
     /// engine stops, a reload fails with `shutting_down`.
     pub fn attach_units(&self, units: Weak<dyn Units>) {
         let _ = self.units.set(units);
@@ -209,10 +218,10 @@ impl PropertyStore {
                 let name = unit_name(unit);
                 let current = self.state();
                 let pending = pending_of(&current, unit);
-                // A stopped unit is started again even when its old settings were put back and
-                // nothing of it is pending.
-                let stopped = self.stopped_units().contains(name);
-                if (pending.is_empty() && !stopped) || tried.contains(name) {
+                // A unit that does not run what it should is tried again even when its old
+                // settings were put back and nothing of it is pending.
+                let broken = self.broken_units().get(name).copied();
+                if (pending.is_empty() && broken.is_none()) || tried.contains(name) {
                     continue;
                 }
                 let next = {
@@ -228,17 +237,19 @@ impl PropertyStore {
                 let effective = Arc::new(effective);
                 match self.reload_unit(unit, effective.clone()).await {
                     Ok(()) => {
-                        self.stopped_units().remove(name);
+                        self.broken_units().remove(name);
                         self.commit_unit(&current, &pending, effective_raw, effective)
                             .await?;
                         reloaded.push(name);
                     }
                     Err(mut failure) => {
-                        if stopped {
+                        match broken {
                             // What "previous" names was already gone.
-                            failure.kept = "none";
-                        } else if failure.kept == "none" {
-                            self.stopped_units().insert(name);
+                            Some(kept) if failure.kept == "previous" => failure.kept = kept,
+                            _ if failure.kept != "previous" => {
+                                self.broken_units().insert(name, failure.kept);
+                            }
+                            _ => {}
                         }
                         failed.push((name, failure));
                     }
@@ -252,8 +263,8 @@ impl PropertyStore {
             let name = unit_name(unit);
             let current = self.state();
             let pending = pending_of(&current, unit);
-            let stopped = self.stopped_units().contains(name);
-            if tried.contains(name) || (pending.is_empty() && !stopped) {
+            let broken = self.broken_units().get(name).copied();
+            if tried.contains(name) || (pending.is_empty() && broken.is_none()) {
                 continue;
             }
             // What was held before and is valid by itself still waits for what holds it.
@@ -275,7 +286,7 @@ impl PropertyStore {
             crate::alog!(
                 "[props] reload of {name}: the configuration it would run with no longer passes the startup checks; see outpace config check"
             );
-            let kept = if stopped { "none" } else { "previous" };
+            let kept = broken.unwrap_or("previous");
             let code = "invalid_config";
             failed.push((name, UnitFailure { code, kept }));
         }
@@ -294,8 +305,8 @@ impl PropertyStore {
         Ok(outcome)
     }
 
-    fn stopped_units(&self) -> std::sync::MutexGuard<'_, BTreeSet<&'static str>> {
-        self.stopped
+    fn broken_units(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, &'static str>> {
+        self.broken
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
@@ -587,6 +598,12 @@ fn apply_reload(effective: &mut Config, next: &Config, prop: &Prop) {
         return apply_relay(effective, next, prop);
     }
     match prop.path {
+        path if path == SUPPORT_SOURCES.path => {
+            effective.support_sources = next.support_sources.clone()
+        }
+        path if path == BROADCAST_SOURCES.path => {
+            effective.broadcast_sources = next.broadcast_sources.clone()
+        }
         path if path == HTTP_BIND.path => effective.bind = next.bind,
         path if path == BROADCAST_INGEST_RTMP_BIND.path => effective.rtmp_bind = next.rtmp_bind,
         path if path == BROADCAST_INGEST_SRT_BIND.path => effective.srt.bind = next.srt.bind,

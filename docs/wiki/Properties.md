@@ -339,6 +339,13 @@ objects follow changes that took effect.
 >   password, and for the peer listener;
 > - turn on port mapping, which opens the peer port on your router;
 > - turn on the [resolver relay](Resolvers), SRT ingest or inbound peers, or turn them off;
+> - (edge) start, change or stop [pull sources](Broadcasting#http-pull-sources) (`broadcast.sources`):
+>   the engine fetches the URL a caller gives and broadcasts it under the name the caller chose.
+>   With `broadcast.sources_allow_non_global` on, that URL can be a loopback or private address,
+>   so the engine fetches from inside your network;
+> - (edge) start, change or stop [support streams](Support-Sources-and-Operations)
+>   (`support.sources`): the engine joins the swarms a caller names and keeps seeding them with
+>   your bandwidth, with no viewer;
 > - choose which local file the relay reads its tokens from (`relay.tokens_file`), which file it
 >   signs with (`relay.attestation_key_file`) and which file holds the SRT passphrase
 >   (`broadcast.ingest.srt.passphrase_file`). The contents are never shown, but a caller who can
@@ -349,8 +356,7 @@ objects follow changes that took effect.
 > `reread_file` applies whatever the config file says now, so anyone who can write that file can
 > change the running engine too.
 >
-> Every other property, including `broadcast.sources`, `support.sources`, `engine.data_dir` and
-> `store.cache.dir`, is only stored and reported as pending: nothing applies it now, and a restart
+> Every other property, including `engine.data_dir` and `store.cache.dir`, is only stored and reported as pending: nothing applies it now, and a restart
 > discards it unless it was saved.
 >
 > **Saving makes every change reach the engine at the next start.** `POST /properties/save`
@@ -437,7 +443,7 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `discovery.catalog_hosts` | The next catalog lookup. A lookup already running keeps the hosts it started with. Never contacted in private peer mode. |
 | `discovery.descriptor_fallback_entries` | The saved-descriptor store. A lower bound drops the oldest entries at once, in memory and on disk; `0` turns the store off (nothing is served or written, a remembered catalog outage is forgotten, and what it holds waits for a later resize); raising it from `0` turns it back on and writes the evictions it put off meanwhile. |
 | `discovery.resolvers`, `discovery.resolver_attesters` | The next lookup during playback. The resolvers are rebuilt, so their caches and down-memory start empty, but the newest key-name pointer and attestation accepted for each name are remembered; a lookup already running keeps the old ones. A `discovery.resolvers` value with `token-file=` or `token-env=` set over HTTP [waits for a restart](#pending-changes). The [resolver relay](Resolvers) keeps the resolvers it has until a [reload](#reloading) replaces it for a `relay.*` change, or the next start. |
-| `broadcast.sources_allow_non_global` | Source attachments and reconnects that start afterwards. A source already connected is not dropped. |
+| `broadcast.sources_allow_non_global` | Source attachments and reconnects that start afterwards. (edge) Turning it off also ends a connected source's connection to an address it no longer allows. |
 | `broadcast.options` | Identities admitted afterwards. A broadcast that already has an identity keeps the profile it was minted with, its [key label](Broadcasting#key-names) included: another broadcast whose new profile names a label that is still held by `key_label` gets `409 key_label_in_use` until the holder is deleted. |
 | `broadcast.catalog_register` | Switching it on starts registering every announcing public broadcast that is not registered yet. Switching it off stops no registration already started, and a broadcast's own saved request still applies. Never in private peer mode. |
 | `broadcast.key_names` | Identities admitted afterwards. Turning key names on (here or with a profile's `key_name`) loads or creates the broadcast key the first time (a key that can't be loaded is logged, key names stay off, and the next change to `broadcast.key_names` or `broadcast.options` tries again); a key name already published stays published. |
@@ -448,8 +454,9 @@ embedder's private running configuration). They are the ones with `"applies": "n
 Every other property is accepted and kept, and the running engine goes on with its current
 value. The response lists it under `pending`, where `needs` says what applies it:
 
-- `reload`: the [next reload](#reloading). These are the listener properties, `"applies": "reload"`
-  in `GET /properties?meta=true`. The entry also has `unit`, the part of the engine that is
+- `reload`: the [next reload](#reloading). These are the listener properties and (edge) the
+  declared sources `broadcast.sources` and `support.sources`, `"applies": "reload"` in
+  `GET /properties?meta=true`. The entry also has `unit`, the part of the engine that is
   replaced.
 - `restart`: the next start. The entry's `apply` is the property's planned class from the registry
   (`live`, `reload` or `restart`), which says how later versions will apply it, not how this one
@@ -457,7 +464,8 @@ value. The response lists it under `pending`, where `needs` says what applies it
 
 In `GET /properties` the property has the same `pending` object plus `effective`, the value the
 engine runs now (`null`, with `effective_set`, for a secret). `relay.tokens` set over HTTP is
-pending until a reload even if it is the value already in use, so the answer never confirms a guess.
+pending until a reload even if it is the value already in use, so the answer never confirms a guess;
+so are `broadcast.sources` and `support.sources` (edge).
 
 A change can only take effect together with values it depends on. When the configuration the
 engine would run with is invalid until a pending change also applies, the changes in the table
@@ -531,7 +539,8 @@ stops web pages, not someone who can reach the API directly.
 ## Reloading
 
 (edge) `POST /engine/reload` applies the changes that wait for a reload to the running engine: it
-replaces the listeners whose settings changed, and nothing else. Playback, broadcasts, the node
+replaces the listeners whose settings changed and starts, changes or stops the declared sources,
+and nothing else. Playback, broadcasts, the node
 identity and the DHT keep running.
 
 ```bash
@@ -565,6 +574,8 @@ The body is optional. With one, send `Content-Type: application/json`:
 | Part (`reloaded`) | Properties | What happens |
 | --- | --- | --- |
 | `relay` | `relay.*` | The [resolver relay](Resolvers) is replaced, after requests it is answering finish (a few seconds at most). It then uses the current `discovery.resolvers`. Its address stays open when only other settings change. |
+| `support` | `support.sources` | (edge) [Support streams](Support-Sources-and-Operations#changing-the-declarations) whose name is new start, the ones removed stop, and a name whose selector changed restarts. The others keep running untouched. |
+| `broadcast_sources` | `broadcast.sources` | (edge) [Pull sources](Broadcasting#changing-declared-sources) whose name is new are attached, the ones removed are detached, and a name whose settings changed is detached and attached again. The others keep running, with their viewers. A broadcast's identity is never deleted. |
 | `srt` | `broadcast.ingest.srt.*` | SRT publishers are disconnected and have to reconnect. Their broadcasts keep their ids and continue when they do. |
 | `rtmp` | `broadcast.ingest.rtmp.bind` | New publishers use the new address. Publishers already connected keep publishing. |
 | `peer` | `peer.listen`, `peer.inbound.enabled`, `peer.port_mapping.*` | The inbound listener moves and the new port is announced and mapped. Peers that connected to the old address are dropped and can dial again; connections the engine opened, and playback, are unaffected. A port-mapping change alone replaces only the mapping. |
@@ -588,10 +599,15 @@ was, its changes stay pending, and the others still apply. The answer is then `5
 settings, or a file they name, can't be used any more), `record_failed` (the new API address can't
 be written to the data directory, where `outpace healthcheck` looks for it), `listen_failed` or
 `start_failed` (the new listener opened but didn't start), `cleanup_failed` (SRT was turned off but
-didn't confirm that it closed), or `shutting_down`. `kept` is `previous` when the old listener still
-runs, and `none` in the rare case that it is gone: a `listen_failed` after changing SRT settings
-on the same address, or a relay that failed to start. Fix the settings or put the old ones back, then reload again; a
-reload always tries a stopped part again. `cleanup_failed` repeats until SRT is turned on again or
+didn't confirm that it closed), or `shutting_down`. A declared source adds the codes of
+[attaching a source](Broadcasting#managing-broadcasts), such as `producer_conflict` (another publisher has the
+name), `source_conflict` (a source attached over the API, with other settings, has it) or
+`key_label_in_use` (a new name's key label is taken). `kept` is
+`previous` when the old listener or declarations still run, and `none` in the rare case that it is
+gone: a `listen_failed` after changing SRT settings on the same address, or a relay that failed to
+start. (edge) `partial` means some declared sources were applied and at least one wasn't; the log
+names it. Fix the settings or put the old ones back, then reload again; a reload always tries a
+stopped or partly applied part again, even if nothing is pending any more. `cleanup_failed` repeats until SRT is turned on again or
 the engine restarts.
 
 Things to know:

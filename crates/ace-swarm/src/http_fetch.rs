@@ -458,6 +458,7 @@ async fn open_pinned(
         validate_response(&response, limits.source_response)?;
     }
     Ok(GuardedBody {
+        peer: Some(addr.ip()),
         response: Some(response),
         client: Some(client),
         source_response: limits.source_response,
@@ -621,6 +622,8 @@ pub struct GuardedBody {
     pending: Option<Bytes>,
     deadline: Option<tokio::time::Instant>,
     cancel: watch::Receiver<bool>,
+    /// The address the response came from, which the policy admitted when it connected.
+    peer: Option<IpAddr>,
     #[cfg(test)]
     frames: Option<std::collections::VecDeque<Bytes>>,
 }
@@ -638,6 +641,12 @@ impl GuardedBody {
     /// produced, whose own buffer bound still applies. Other callers keep the failure.
     pub fn split_oversized_frames(&mut self) {
         self.split_oversized = true;
+    }
+
+    /// Whether `policy` would admit the address this response came from. A response whose
+    /// address is unknown counts as admitted.
+    pub fn permitted_by(&self, policy: FetchPolicy) -> bool {
+        self.peer.is_none_or(|ip| policy.permits(&ip))
     }
 
     /// Read at most one frame. Cancellation/error/EOF releases the response and client.
@@ -813,6 +822,7 @@ pub(super) mod test_support {
     pub(super) fn body_with_frames(frames: Vec<Bytes>) -> GuardedBody {
         let (_tx, cancel) = watch::channel(false);
         GuardedBody {
+            peer: None,
             response: None,
             client: None,
             source_response: true,
