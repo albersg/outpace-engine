@@ -213,6 +213,8 @@ impl Continuity {
                 contribution_observer: None,
                 requested_at: HashMap::new(),
                 hedged_cursor: None,
+                cursor_hedges: 0,
+                cursor_hedge_at: None,
                 next_needed_since: EffectiveInstant(now),
                 head: max_piece,
                 advertised_head: max_piece,
@@ -466,26 +468,41 @@ impl Continuity {
         }
     }
 
-    pub(super) fn cursor_hedge_request(&self) -> Option<(u64, EffectiveInstant)> {
+    /// Maximum backup requests sent for a single cursor piece before waiting for timeout.
+    pub(super) const MAX_CURSOR_HEDGES: u8 = 2;
+
+    /// Return `(piece, started, hedge_base)` when the cursor is eligible for another hedge.
+    /// The first hedge waits from `started`; a follow-up hedge waits one `hedge_delay` from
+    /// the later of the previous hedge and `started`.
+    pub(super) fn cursor_hedge_request(&self) -> Option<(u64, EffectiveInstant, EffectiveInstant)> {
         let piece = self.reasm.next_needed();
-        if self.hedged_cursor == Some(piece) || (!self.solo.is_empty() && self.solo.owned(piece)) {
+        if !self.solo.is_empty() && self.solo.owned(piece) {
             return None;
         }
-        self.requested_at
-            .get(&piece)
-            .map(|&started| (piece, started))
+        let started = *self.requested_at.get(&piece)?;
+        if self.hedged_cursor == Some(piece) {
+            if self.cursor_hedges >= Self::MAX_CURSOR_HEDGES {
+                return None;
+            }
+            let base = self.cursor_hedge_at.map_or(started, |at| at.max(started));
+            Some((piece, started, base))
+        } else {
+            Some((piece, started, started))
+        }
     }
 
     /// Wake at the hedge deadline even when no peer is sending. After the deadline
     /// the regular wake or a peer event can retry admission if no slot was free.
     pub(super) fn cursor_hedge_wait(&self, now: Instant) -> Option<Duration> {
-        let (piece, started) = self.cursor_hedge_request()?;
-        let deadline = started
-            + self.active_peers.hedge_delay(
-                piece,
-                &self.scheduler,
-                self.live_recovery.request_timeout(),
-            );
+        let (piece, started, hedge_base) = self.cursor_hedge_request()?;
+        let timeout = self.live_recovery.request_timeout();
+        let deadline = hedge_base
+            + self
+                .active_peers
+                .hedge_delay(piece, &self.scheduler, timeout);
+        if deadline >= started + timeout {
+            return None;
+        }
         let remaining = deadline.duration_since(self.output_clock.now(now));
         (!remaining.is_zero() && !self.playback_hold()).then_some(remaining)
     }
