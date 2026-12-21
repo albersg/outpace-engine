@@ -23,6 +23,8 @@ mod output_schedules;
 mod probe;
 mod publication;
 mod reciprocal;
+#[cfg(test)]
+mod referral_tests;
 pub(in crate::live_session) mod refresh;
 #[cfg(test)]
 mod refresh_tests;
@@ -1110,27 +1112,36 @@ impl PoolActor<'_> {
         }
     }
 
-    fn on_peer_exchange(&mut self, payload: &[u8]) {
+    fn on_peer_exchange(&mut self, addr: SocketAddrV4, payload: &[u8]) {
         let advertised = ace_wire::peer_exchange::parse_peer_exchange_detailed(payload);
         let ranked = ace_wire::peer_exchange::rank_by_window_coverage(
             &advertised,
             self.continuity.reasm.next_needed(),
         );
-        for addr in ranked {
-            self.candidates.learn(addr, CandidateKind::Pex);
+        let mut learned = false;
+        for candidate in ranked {
+            if referral_allowed(addr, candidate) {
+                learned |= self.candidates.learn(candidate, CandidateKind::Pex);
+            }
         }
-        self.maybe_refill(false);
+        if learned {
+            self.maybe_refill(false);
+        }
     }
 
     fn on_source_announce(&mut self, addr: SocketAddrV4, payload: &[u8]) {
         if let Some(source) = ace_wire::peer_exchange::parse_peer_announce(payload) {
-            self.candidates.learn(source, CandidateKind::Source);
-            crate::alog!(
-                "[ace] source-node announce from {addr}: retained {source}",
-                addr = self.seed.peer_policy.log_endpoint(addr),
-                source = self.seed.peer_policy.log_endpoint(source)
-            );
-            self.maybe_refill(false);
+            if !referral_allowed(addr, source) {
+                return;
+            }
+            if self.candidates.learn(source, CandidateKind::Source) {
+                crate::alog!(
+                    "[ace] source-node announce from {addr}: retained {source}",
+                    addr = self.seed.peer_policy.log_endpoint(addr),
+                    source = self.seed.peer_policy.log_endpoint(source)
+                );
+                self.maybe_refill(false);
+            }
         }
     }
 
@@ -1243,7 +1254,7 @@ impl PoolActor<'_> {
             PeerMessage::Unknown {
                 id: 12,
                 ref payload,
-            } => self.on_peer_exchange(payload),
+            } => self.on_peer_exchange(addr, payload),
             PeerMessage::Unknown {
                 id: 36,
                 ref payload,

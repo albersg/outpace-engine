@@ -290,6 +290,7 @@ pub(super) fn stale_gossip_job_with_policy(
         ext_id: 0,
         payload: hs.sign_and_encode(identity),
     };
+    let sender = upstream.addr;
     Box::pin(async move {
         let mut learned = SessionCandidates::default();
         let _ = tokio::time::timeout_at(deadline, async {
@@ -300,12 +301,16 @@ pub(super) fn stale_gossip_job_with_policy(
                 match upstream.session.read_message().await {
                     Ok(PeerMessage::Unknown { id: 12, payload }) => {
                         for addr in ace_wire::peer_exchange::parse_peer_exchange(&payload) {
-                            learned.learn(addr, CandidateKind::Pex);
+                            if referral_allowed(sender, addr) {
+                                learned.learn(addr, CandidateKind::Pex);
+                            }
                         }
                     }
                     Ok(PeerMessage::Unknown { id: 36, payload }) => {
                         if let Some(addr) = ace_wire::peer_exchange::parse_peer_announce(&payload) {
-                            learned.learn(addr, CandidateKind::Source);
+                            if referral_allowed(sender, addr) {
+                                learned.learn(addr, CandidateKind::Source);
+                            }
                         }
                     }
                     Ok(_) => {}
