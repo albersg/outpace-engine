@@ -19,7 +19,8 @@ const MAX_REJECTIONS: usize = 64;
 /// `sender` may be learned. Globally routable senders may only refer globally routable
 /// destinations, preventing public peers from steering reconnects toward loopback,
 /// private, link-local, CGNAT, or other non-global addresses. Non-global senders keep
-/// non-global targets so local and LAN deployments continue to work.
+/// non-global targets so local and LAN deployments continue to work: a loopback or LAN
+/// peer is trusted to refer other local addresses.
 pub(super) fn referral_allowed(sender: SocketAddrV4, target: SocketAddrV4) -> bool {
     if super::warm_peers::endpoint_allowed(sender, false) {
         super::warm_peers::endpoint_allowed(target, false)
@@ -723,6 +724,8 @@ mod tests {
             "224.0.0.1:8621",
             "255.255.255.255:8621",
             "198.51.100.1:8621",
+            "192.0.0.8:8621",
+            "192.88.99.1:8621",
             "8.8.8.8:0",
         ] {
             assert!(
