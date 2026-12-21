@@ -464,7 +464,7 @@ pub enum Nodes {
     Seeds(Vec<SocketAddrV4>),
 }
 
-async fn walk(
+pub(super) async fn walk(
     start: Nodes,
     query: LookupQuery,
     target: &[u8; 20],
