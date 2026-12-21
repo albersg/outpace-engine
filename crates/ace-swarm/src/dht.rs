@@ -1324,17 +1324,23 @@ const ANNOUNCE_PENDING_CAP: usize = 64;
 /// [`ANNOUNCE_FANOUT`] closest responders that handed out a token, by XOR distance of their
 /// node id (`r.id`) to the infohash, and the referred nodes not yet heard from that could
 /// still displace one of them.
+/// A referred node: its distance from the target and the endpoint it was referred at. A reply
+/// discharges a referral only from that endpoint, so a node claiming another's id cannot.
+type Referral = ([u8; 20], SocketAddrV4);
+
 struct AnnounceTargets {
     target: [u8; 20],
     closest: BTreeMap<[u8; 20], (SocketAddrV4, Vec<u8>)>,
-    /// Node ids (as distances) referred in `r.nodes` that have not answered yet, the closest
+    /// Nodes referred in `r.nodes` that have not answered yet, the closest
     /// [`ANNOUNCE_PENDING_CAP`] of them.
-    pending: BTreeSet<[u8; 20]>,
-    /// Lower bound on referrals evicted by the cap. An eviction cannot prove a
-    /// node won't answer, so keep this bound for the remainder of the walk.
-    evicted_min: Option<[u8; 20]>,
-    /// Node ids (as distances) that answered; bounded by the walk's query cap.
-    answered: HashSet<[u8; 20]>,
+    pending: BTreeSet<Referral>,
+    /// Referrals the cap pushed out of `pending`, the closest [`ANNOUNCE_PENDING_CAP`] of them.
+    /// An eviction cannot prove a node won't answer, so each stays until that node answers.
+    evicted: BTreeSet<Referral>,
+    /// Lower bound on referrals pushed out of `evicted` too; kept for the rest of the walk.
+    evicted_floor: Option<[u8; 20]>,
+    /// Nodes that answered; bounded by the walk's query cap.
+    answered: HashSet<Referral>,
 }
 
 impl AnnounceTargets {
@@ -1343,7 +1349,8 @@ impl AnnounceTargets {
             target,
             closest: BTreeMap::new(),
             pending: BTreeSet::new(),
-            evicted_min: None,
+            evicted: BTreeSet::new(),
+            evicted_floor: None,
             answered: HashSet::new(),
         }
     }
@@ -1356,8 +1363,10 @@ impl AnnounceTargets {
     fn note(&mut self, src: SocketAddrV4, resp: &GetPeersResponse) -> bool {
         if let Some(id) = resp.id {
             let d = distance(&id, &self.target);
-            self.answered.insert(d);
-            self.pending.remove(&d);
+            let referral = (d, src);
+            self.answered.insert(referral);
+            self.pending.remove(&referral);
+            self.evicted.remove(&referral);
             if let Some(token) = &resp.token {
                 self.closest
                     .entry(d)
@@ -1367,10 +1376,10 @@ impl AnnounceTargets {
                 }
             }
         }
-        for (id, _) in &resp.nodes {
-            let d = distance(id, &self.target);
-            if !self.answered.contains(&d) {
-                self.pending.insert(d);
+        for &(id, addr) in &resp.nodes {
+            let referral = (distance(&id, &self.target), addr);
+            if !self.answered.contains(&referral) {
+                self.pending.insert(referral);
             }
         }
         self.trim_pending();
@@ -1380,7 +1389,11 @@ impl AnnounceTargets {
     fn trim_pending(&mut self) {
         while self.pending.len() > ANNOUNCE_PENDING_CAP {
             let evicted = self.pending.pop_last().expect("pending exceeds its cap");
-            self.evicted_min = Some(self.evicted_min.map_or(evicted, |min| min.min(evicted)));
+            self.evicted.insert(evicted);
+        }
+        while self.evicted.len() > ANNOUNCE_PENDING_CAP {
+            let (d, _) = self.evicted.pop_last().expect("evicted exceeds its cap");
+            self.evicted_floor = Some(self.evicted_floor.map_or(d, |floor| floor.min(d)));
         }
     }
 
@@ -1391,10 +1404,13 @@ impl AnnounceTargets {
         let Some(farthest) = self.closest.keys().next_back() else {
             return false;
         };
-        self.pending
-            .first()
-            .is_none_or(|closest| closest > farthest)
-            && self.evicted_min.as_ref().is_none_or(|min| min > farthest)
+        let beyond = |set: &BTreeSet<Referral>| set.first().is_none_or(|(d, _)| d > farthest);
+        beyond(&self.pending)
+            && beyond(&self.evicted)
+            && self
+                .evicted_floor
+                .as_ref()
+                .is_none_or(|floor| floor > farthest)
     }
 }
 
@@ -1468,10 +1484,10 @@ mod tests {
         }
         assert!(targets.settled());
 
-        targets.pending.extend((1..=65).map(|d| [d; 20]));
+        targets.pending.extend((1..=65).map(|d| ([d; 20], addr)));
         targets.trim_pending();
         assert_eq!(targets.pending.len(), ANNOUNCE_PENDING_CAP);
-        assert!(!targets.pending.contains(&[65; 20]));
+        assert!(!targets.pending.contains(&([65; 20], addr)));
         targets.pending.clear();
         assert!(!targets.settled());
 
@@ -1482,6 +1498,51 @@ mod tests {
             targets.closest.insert([d; 20], (addr, Vec::new()));
         }
         assert!(targets.settled());
+    }
+
+    #[test]
+    fn an_evicted_referral_that_answers_no_longer_holds_the_walk() {
+        let mut targets = AnnounceTargets::new([0; 20]);
+        let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
+        for d in 100..100 + ANNOUNCE_FANOUT as u8 {
+            targets.closest.insert([d; 20], (addr, Vec::new()));
+        }
+        // Node 105 could displace the farthest holder, but 64 nearer referrals push it out.
+        targets.pending.extend((1..=64).map(|d| ([d; 20], addr)));
+        targets.pending.insert(([105; 20], addr));
+        targets.trim_pending();
+        assert!(targets.evicted.contains(&([105; 20], addr)));
+        let answer = |d: u8| GetPeersResponse {
+            id: Some([d; 20]),
+            ..Default::default()
+        };
+        for d in 1..=64 {
+            assert!(!targets.note(addr, &answer(d)), "node 105 may still answer");
+        }
+        assert!(
+            targets.note(addr, &answer(105)),
+            "once it answers, nothing nearer is outstanding"
+        );
+    }
+
+    #[test]
+    fn a_reply_from_another_endpoint_does_not_discharge_a_referral() {
+        let mut targets = AnnounceTargets::new([0; 20]);
+        let referred = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 1);
+        let impostor = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 2), 1);
+        for d in 100..100 + ANNOUNCE_FANOUT as u8 {
+            targets.closest.insert([d; 20], (referred, Vec::new()));
+        }
+        targets.pending.insert(([1; 20], referred));
+        let claim = GetPeersResponse {
+            id: Some([1; 20]),
+            ..Default::default()
+        };
+        assert!(
+            !targets.note(impostor, &claim),
+            "the referred endpoint has not answered"
+        );
+        assert!(targets.note(referred, &claim));
     }
 
     async fn bootstrap_resolution_control(slow: bool) {
