@@ -266,6 +266,10 @@ impl State {
                 }
             }
         }
+        // A broadcast that took the retiring session's store over counts its uploads itself.
+        let extra = extra.filter(|(coordinator, _)| {
+            seeds.is_none_or(|seeds| !seeds.broadcast_owns(coordinator))
+        });
         if let Some((coordinator, kind)) = extra {
             self.linger(&coordinator, kind);
             merge(coordinator, kind);
