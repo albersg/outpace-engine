@@ -294,6 +294,46 @@ async fn a_dropped_play_request_still_starts_playback_it_registered() {
 }
 
 #[tokio::test]
+async fn a_play_dropped_while_waiting_for_the_renderer_leaves_nothing_queued() {
+    // The first play holds the renderer's operation lock while the renderer is slow. A second
+    // play to the same renderer is dropped while it waits: it must not queue a sequence that
+    // runs later, and its held viewer must be released at once.
+    let (addr, renderer) = fake_renderer_paced(vec![(200, OK, 400), (200, OK, 0)]).await;
+    let cast = Arc::new(service("192.168.1.2:6878"));
+    cast.insert_target_for_test(test_support::target("t1", addr));
+    let first = tokio::spawn({
+        let cast = cast.clone();
+        async move { cast.play_detached("t1", "ace", "x", "t", ()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (hold, released) = tokio::sync::oneshot::channel::<()>();
+    let second = cast.play_detached("t1", "ace", "y", "t", hold);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), second)
+            .await
+            .is_err(),
+        "the second request is dropped while the first holds the renderer"
+    );
+    tokio::time::timeout(Duration::from_millis(100), released)
+        .await
+        .expect("a play dropped before it held the renderer releases its viewer at once")
+        .unwrap_err();
+    first.await.unwrap().unwrap();
+    let actions = action_names(
+        tokio::time::timeout(Duration::from_secs(5), renderer)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(actions, ["SetAVTransportURI", "Play"]);
+    // Nothing else reaches the renderer once the first play is done.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let casts = &cast.state.lock().unwrap().casts;
+    assert_eq!(casts.len(), 1);
+    assert_eq!(casts[0].id, "x");
+}
+
+#[tokio::test]
 async fn a_lost_set_av_transport_uri_reply_is_followed_by_a_stop() {
     // The renderer closes the connection without answering: it may still have the URI.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

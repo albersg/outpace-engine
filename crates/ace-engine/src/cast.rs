@@ -387,13 +387,20 @@ impl CastService {
         title: &str,
         hold: impl Send + 'static,
     ) -> Result<Cast, CastError> {
+        // Wait for the renderer's operation lock here, not in the task: a request dropped
+        // while another operation holds the renderer leaves nothing queued behind it, and
+        // releases `hold` at once.
+        self.check_bind()?;
+        let operation = self.operation(target_id).await;
         let service = self.clone();
         let target_id = target_id.to_owned();
         let network = network.to_owned();
         let id = id.to_owned();
         let title = title.to_owned();
         let sequence = tokio::spawn(async move {
-            let result = service.play(&target_id, &network, &id, &title).await;
+            let result = service
+                .play_holding(operation, &target_id, &network, &id, &title)
+                .await;
             drop(hold);
             result
         });
@@ -416,7 +423,20 @@ impl CastService {
         title: &str,
     ) -> Result<Cast, CastError> {
         self.check_bind()?;
-        let _operation = self.operation(target_id).await;
+        let operation = self.operation(target_id).await;
+        self.play_holding(operation, target_id, network, id, title)
+            .await
+    }
+
+    /// [`Self::play`] once the caller holds `target_id`'s operation lock.
+    async fn play_holding(
+        &self,
+        _operation: tokio::sync::OwnedMutexGuard<()>,
+        target_id: &str,
+        network: &str,
+        id: &str,
+        title: &str,
+    ) -> Result<Cast, CastError> {
         let target = self.target(target_id)?;
         let token = hex::encode(rand::random::<[u8; 16]>());
         let url = self.stream_url(target.address, &token)?;
