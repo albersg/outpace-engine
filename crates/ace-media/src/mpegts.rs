@@ -3705,6 +3705,45 @@ mod tests {
         }
     }
 
+    /// The committed vector: PAT, a PMT naming video (also the PCR PID) and audio, a video
+    /// random access point with CC 7 and an audio packet with CC 11. A viewer resuming after a
+    /// gap gets a discontinuity marker on each elementary PID that continues its CC, and none
+    /// on a PSI PID.
+    #[test]
+    fn the_resume_vector_marks_every_elementary_pid_and_no_psi_pid() {
+        let vector = include_bytes!("../../../tests/vectors/media/resume-markers.ts");
+        let mut gate = KeyframeGate::new();
+        gate.push(vector);
+        gate.rearm_for_discontinuity();
+        let out = gate.push(&with_cc(random_access_packet(VIDEO_PID), 8));
+        let packets = out.as_chunks::<TS_PACKET_LEN>().0;
+        for packet in packets {
+            let pid = pid_of(packet);
+            assert!(
+                pid != 0x0000 && pid != PMT_PID || !ts_timing(packet).discontinuity,
+                "no discontinuity marker on PSI PID {pid:#x}"
+            );
+        }
+        let audio_marker = packets
+            .iter()
+            .find(|packet| pid_of(packet.as_slice()) == AUDIO_PID)
+            .expect("the audio PID gets a marker");
+        assert!(ts_timing(audio_marker).discontinuity);
+        assert_eq!(
+            audio_marker[3] & 0x0F,
+            11,
+            "the marker continues the audio CC"
+        );
+        let video = packets
+            .iter()
+            .find(|packet| pid_of(packet.as_slice()) == VIDEO_PID)
+            .expect("the access point is sent");
+        assert!(
+            ts_timing(video).discontinuity,
+            "the access point carries the marker"
+        );
+    }
+
     #[test]
     fn a_full_discontinuity_reset_keeps_the_viewers_counters() {
         let mut gate = KeyframeGate::new();

@@ -659,9 +659,13 @@ impl HlsPackager {
             }
             if result.changed {
                 let pending = st.discontinuity_pending || !st.awaiting_access_point;
+                // Tables learned while still waiting for the first access point after a reset
+                // are no new discontinuity: the source marker that follows stays recognised.
+                let keep_marker = st.deduplicate_source_marker && st.awaiting_access_point;
                 st.access.reset();
                 self.discard_incomplete_run(st);
                 st.discontinuity_pending = pending;
+                st.deduplicate_source_marker = keep_marker;
                 let tables: Vec<_> = st.audio.tables().copied().collect();
                 for table in tables {
                     st.access.observe(&table);
@@ -4095,6 +4099,31 @@ mod tests {
             st.deduplicate_source_marker,
             "adaptation-only non-SDT discontinuity in scan() must preserve dedup token"
         );
+    }
+
+    #[test]
+    fn an_audio_pmt_learned_after_a_gap_keeps_the_dedup_token() {
+        // An audio variant's PMT after the reset reports changed tables. Learning them before
+        // the first access point is no new discontinuity, so the marked access point that
+        // follows must still be recognised as the source's own marker.
+        for audio in [false, true] {
+            let p = timed_pkg(1000);
+            let table = |p: &HlsPackager| {
+                if audio {
+                    p.feed(&audio_pmt(&[3, 15], VIDEO_PID));
+                } else {
+                    p.feed(&pmt(PMT_PID, VIDEO_PID));
+                }
+            };
+            p.feed(&valid_crc(pat(PMT_PID)));
+            table(&p);
+            p.reset_for_gap(true);
+            p.feed(&valid_crc(pat(PMT_PID)));
+            table(&p);
+            let st = p.state.lock().unwrap();
+            assert!(st.awaiting_access_point);
+            assert!(st.deduplicate_source_marker, "audio variant: {audio}");
+        }
     }
 
     #[test]
