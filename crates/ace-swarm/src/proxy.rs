@@ -575,10 +575,10 @@ async fn proxied(
 
 /// Dial a peer: directly (the unchanged `ace_peer` path) or through the active proxy. A
 /// proxied stream is a plain `TcpStream` after the handshake, so the session is identical.
-pub async fn connect_peer(endpoint: SocketAddrV4) -> ace_peer::Result<PeerSession<TcpStream>> {
-    let Some(i) = active_installed() else {
-        return ace_peer::session::connect(&endpoint.to_string()).await;
-    };
+async fn connect_proxied_peer(
+    i: &Installed,
+    endpoint: SocketAddrV4,
+) -> ace_peer::Result<PeerSession<TcpStream>> {
     // Boxed so the direct path's future stays the size it was before the proxy existed.
     let stream = Box::pin(proxied(
         i,
@@ -587,7 +587,15 @@ pub async fn connect_peer(endpoint: SocketAddrV4) -> ace_peer::Result<PeerSessio
     ))
     .await
     .map_err(|error| ace_peer::PeerError::Io(error.into()))?;
+    let _ = stream.set_nodelay(true);
     Ok(PeerSession::new(stream))
+}
+
+pub async fn connect_peer(endpoint: SocketAddrV4) -> ace_peer::Result<PeerSession<TcpStream>> {
+    let Some(i) = active_installed() else {
+        return ace_peer::session::connect(&endpoint.to_string()).await;
+    };
+    connect_proxied_peer(i, endpoint).await
 }
 
 /// Dial `host:port` for an HTTP request. Through the proxy a host name is resolved remotely.
@@ -1127,5 +1135,42 @@ mod tests {
         let mut buf = [0u8; 4];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"peer");
+    }
+
+    #[tokio::test]
+    async fn connect_peer_through_socks5_enables_tcp_nodelay() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = match target.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4,
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let accept_target = tokio::spawn(async move {
+            let (socket, _) = target.accept().await.unwrap();
+            socket
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_one(
+            listener,
+            FakeProxy {
+                require_auth: false,
+                reply: 0,
+                relay: None,
+            },
+        ));
+        let installed = Installed {
+            endpoint: ProxyEndpoint::parse(&format!("socks5://127.0.0.1:{port}")).unwrap(),
+            mode: ProxyMode::On,
+            engaged: AtomicBool::new(false),
+            udp_unsupported: AtomicBool::new(false),
+            dht_skip_logged: AtomicBool::new(false),
+            announce_skip_logged: AtomicBool::new(false),
+            failure_logged: AtomicBool::new(false),
+            connect_windows: ConnectWindows::default(),
+        };
+        let session = connect_proxied_peer(&installed, target_addr).await.unwrap();
+        assert_eq!(session.get_ref().nodelay().ok(), Some(true));
+        drop(session);
+        drop(accept_target.await.unwrap());
     }
 }
