@@ -21,6 +21,8 @@ mod output_bench;
 #[cfg(test)]
 mod output_schedules;
 mod probe;
+#[cfg(test)]
+mod progress_tests;
 mod publication;
 mod reciprocal;
 pub(in crate::live_session) mod refresh;
@@ -1349,6 +1351,15 @@ impl PoolActor<'_> {
                         "[ace] {addr}: dropped piece {piece} block: {e:?}",
                         addr = self.seed.peer_policy.log_endpoint(addr)
                     );
+                    // A block refused before it wrote anything (a bad offset or length) leaves
+                    // the piece as it was. Its offsets are what tells a new chunk from a repeat,
+                    // so keep them: dropping them would make the same valid prefix new again
+                    // after every bad block. The outstanding request stays and times out as
+                    // usual. A piece whose assembly failed no longer holds a partial and is
+                    // released below.
+                    if !signature_rejected && self.continuity.reasm.has_partial(piece) {
+                        return PieceOutcome::Skip;
+                    }
                     // Read the evidence before the piece's bookkeeping is released.
                     let solo_owner = signature_rejected
                         && !self.continuity.solo.is_empty()
@@ -1408,6 +1419,11 @@ impl PoolActor<'_> {
                 }
             }
             if outcome.contributed {
+                // Only an offset the piece did not hold before is progress: a repeat adds no
+                // bytes, and the chunk-count bookkeeping below is cleared as it fills.
+                if outcome.fresh {
+                    self.continuity.note_peer_chunk(peer_id, piece, received_at);
+                }
                 if !self.continuity.solo.is_empty() {
                     self.continuity
                         .solo

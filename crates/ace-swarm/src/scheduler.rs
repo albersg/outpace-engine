@@ -429,15 +429,10 @@ impl ActivePeers {
                         && !silent.iter().any(|&(_, quiet)| quiet == *id)
                         && slots.is_none_or(|slots| slots.get(id).is_some_and(|&n| n > 0))
                 })
-                .max_by_key(|(_, peer)| {
+                .min_by_key(|&(&id, peer)| {
                     (
-                        std::cmp::Reverse(delivery_cost(
-                            peer.delivery_ms,
-                            peer.in_flight.len(),
-                            piece - next_needed,
-                        )),
-                        scheduler.max_in_flight - peer.in_flight.len(),
-                        std::cmp::Reverse(peer.max_piece.min(head)),
+                        reissue_rank(peer, peer.in_flight.len(), piece - next_needed, head),
+                        std::cmp::Reverse(id),
                     )
                 })
                 .map(|(&id, _)| id);
@@ -510,26 +505,55 @@ impl ActivePeers {
         &self,
         piece: u64,
         scheduler: &Scheduler,
+        next_needed: u64,
         head: u64,
         has_queue_room: impl Fn(u64) -> bool,
     ) -> Option<u64> {
-        if !scheduler.is_requested(piece) {
+        if self.in_flight_peers(piece) != 1 {
             return None;
         }
+        self.backup_peer_reserving(
+            piece,
+            scheduler,
+            next_needed,
+            head,
+            &BTreeMap::new(),
+            |id, _| has_queue_room(id),
+        )
+    }
+
+    /// The peer that [`assign_reissued`](Self::assign_reissued) would place `piece` with if it
+    /// timed out now, so a check made before the retry sees what the retry will do. Every peer
+    /// holding the piece is passed over, and the peers are ranked as the retry ranks them, by
+    /// the piece's distance from `next_needed`. For one piece of a batch, `reserved` is how many
+    /// backups the batch already gave each peer, which take an in-flight slot and a command
+    /// slot each, so `has_queue_room` is also told how many of the peer's command slots are
+    /// spoken for.
+    pub(crate) fn backup_peer_reserving(
+        &self,
+        piece: u64,
+        scheduler: &Scheduler,
+        next_needed: u64,
+        head: u64,
+        reserved: &BTreeMap<u64, usize>,
+        has_queue_room: impl Fn(u64, usize) -> bool,
+    ) -> Option<u64> {
+        if piece > head || !scheduler.is_requested(piece) {
+            return None;
+        }
+        let taken = |id: u64| reserved.get(&id).copied().unwrap_or(0);
+        let distance = piece.saturating_sub(next_needed);
         let mut has_owner = false;
         let mut best = None;
         for (&id, peer) in &self.peers {
             if peer.in_flight.contains(&piece) {
-                if has_owner {
-                    return None;
-                }
                 has_owner = true;
-            } else if peer.has_request_room(piece, scheduler.max_in_flight) && has_queue_room(id) {
-                // Prefer expected delivery, then available capacity and the earlier window end.
+            } else if peer
+                .has_request_room(piece, scheduler.max_in_flight.saturating_sub(taken(id)))
+                && has_queue_room(id, taken(id))
+            {
                 let rank = (
-                    delivery_cost(peer.delivery_ms, peer.in_flight.len(), 0),
-                    peer.in_flight.len(),
-                    peer.max_piece.min(head),
+                    reissue_rank(peer, peer.in_flight.len() + taken(id), distance, head),
                     std::cmp::Reverse(id),
                 );
                 if best.is_none_or(|current| rank < current) {
@@ -537,7 +561,7 @@ impl ActivePeers {
                 }
             }
         }
-        best.filter(|_| has_owner).map(|(_, _, _, id)| id.0)
+        best.filter(|_| has_owner).map(|(_, id)| id.0)
     }
 
     /// Give `piece` to `id` when that peer can request it and has a free slot.
@@ -679,6 +703,22 @@ impl ActivePeers {
             .map(|p| p.min_piece)
             .min()
     }
+}
+
+/// How well `peer` suits a piece placed again, lowest first: expected delivery, then how many
+/// requests it already has (`occupied`), then the earlier window end. One ranking for the
+/// placement and for the check that predicts it, so the two cannot choose differently.
+fn reissue_rank(
+    peer: &ActivePeer,
+    occupied: usize,
+    distance: u64,
+    head: u64,
+) -> (usize, usize, u64) {
+    (
+        delivery_cost(peer.delivery_ms, occupied, distance),
+        occupied,
+        peer.max_piece.min(head),
+    )
 }
 
 fn delivery_cost(delivery_ms: u16, occupied: usize, distance: u64) -> usize {
@@ -1516,6 +1556,107 @@ mod tests {
         assert_eq!(active.in_flight_count(1), 0);
         assert_eq!(active.in_flight_count(2), 1);
         assert_eq!(scheduler.in_flight_count(), 1);
+    }
+
+    #[test]
+    fn a_batch_backup_spends_the_in_flight_room_of_its_peer() {
+        // Peer 1 holds piece 10 alone; peer 2 covers it but takes two requests.
+        let mut active = unchoked_peers(&[(10, 12), (10, 12)]);
+        let mut scheduler = Scheduler::new(2);
+        assert!(active.claim(1, 10, &mut scheduler));
+        let backup = |active: &ActivePeers, taken: usize| {
+            active.backup_peer_reserving(
+                10,
+                &scheduler,
+                10,
+                12,
+                &BTreeMap::from([(2, taken)]),
+                |_, _| true,
+            )
+        };
+        assert_eq!(backup(&active, 0), Some(2));
+        assert_eq!(backup(&active, 1), Some(2));
+        assert_eq!(backup(&active, 2), None, "both of its slots are spoken for");
+        assert_eq!(
+            active.backup_peer(10, &scheduler, 10, 12, |_| true),
+            Some(2),
+            "without a batch the answer is as before"
+        );
+    }
+
+    /// Peer 1 holds the piece. Peer 2 is measured faster and has one more request in flight;
+    /// peer 3 has none and delivers at the default estimate.
+    fn fast_busy_and_idle_backups(piece: u64) -> (ActivePeers, Scheduler) {
+        let mut active = unchoked_peers(&[(0, 20), (0, 20), (0, 20)]);
+        let mut scheduler = Scheduler::new(4);
+        assert!(active.claim(1, piece, &mut scheduler));
+        assert!(active.claim(2, 19, &mut scheduler));
+        active.note_delivery(2, 19, Duration::from_millis(100));
+        (active, scheduler)
+    }
+
+    #[test]
+    fn a_backup_is_ranked_by_the_distance_the_placement_uses() {
+        let backup = |piece: u64, next_needed: u64| {
+            let (active, scheduler) = fast_busy_and_idle_backups(piece);
+            active.backup_peer_reserving(
+                piece,
+                &scheduler,
+                next_needed,
+                20,
+                &BTreeMap::new(),
+                |_, _| true,
+            )
+        };
+        // Within three pieces of the cursor delivery speed counts: the faster peer 2.
+        assert_eq!(backup(1, 0), Some(2));
+        // From three pieces on the placement ignores it and takes the less loaded peer 3.
+        assert_eq!(backup(3, 0), Some(3));
+        assert_eq!(backup(13, 10), Some(3));
+
+        // And that is where the retry puts the piece.
+        let (mut active, mut scheduler) = fast_busy_and_idle_backups(3);
+        active.reissue(&mut scheduler, 3);
+        let placed = active.assign_with_queue_slots(
+            &mut scheduler,
+            0,
+            3,
+            &BTreeMap::from([(1, 4), (2, 4), (3, 4)]),
+        );
+        assert!(
+            placed.contains(&PeerAssignment {
+                peer_id: 3,
+                piece: 3
+            }),
+            "{placed:?}"
+        );
+    }
+
+    #[test]
+    fn a_piece_with_two_holders_has_a_backup_that_no_hedge_looks_for() {
+        let mut active = unchoked_peers(&[(0, 12), (0, 12), (0, 12)]);
+        let mut scheduler = Scheduler::new(4);
+        assert!(active.claim(1, 10, &mut scheduler));
+        assert!(active.claim(2, 10, &mut scheduler));
+        // The retry would place it with peer 3, the only peer that does not hold it.
+        assert_eq!(
+            active.backup_peer_reserving(10, &scheduler, 10, 12, &BTreeMap::new(), |_, _| true),
+            Some(3)
+        );
+        assert_eq!(
+            active.backup_peer_reserving(
+                10,
+                &scheduler,
+                10,
+                12,
+                &BTreeMap::from([(3, 1)]),
+                |_, taken| taken < 1
+            ),
+            None,
+            "its one command slot is spoken for"
+        );
+        // A hedge is for a piece with exactly one outstanding request.
+        assert_eq!(active.backup_peer(10, &scheduler, 10, 12, |_| true), None);
     }
 
     #[test]

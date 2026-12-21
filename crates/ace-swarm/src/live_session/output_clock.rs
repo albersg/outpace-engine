@@ -71,7 +71,12 @@ impl Continuity {
         }
         let remaining = match self.first_output {
             FirstOutput::Armed(deadline) => deadline.duration_since(now),
-            FirstOutput::Done => timeout.saturating_sub(now.duration_since(self.last_progress)),
+            FirstOutput::Done => {
+                let since = self
+                    .last_chunk
+                    .map_or(self.last_progress, |chunk| chunk.max(self.last_progress));
+                timeout.saturating_sub(now.duration_since(since))
+            }
             FirstOutput::AwaitCorroboration => unreachable!(),
         };
         if remaining.is_zero() {

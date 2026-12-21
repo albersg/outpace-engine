@@ -1,5 +1,9 @@
 use super::*;
 
+/// How many `(piece, peer)` chunk times are kept: about one piece per admitted peer. Past it the
+/// oldest is forgotten, which at worst asks a piece again as before.
+const CHUNK_CLOCKS: usize = 64;
+
 #[derive(Clone, Copy)]
 pub(crate) struct ResumeCursor {
     next_needed: u64,
@@ -186,6 +190,7 @@ impl Continuity {
                 repeat_credit: CreditTrack::default(),
                 output_ceiling: None,
                 last_progress: output_clock.now(now),
+                last_chunk: None,
                 first_output: FirstOutput::AwaitCorroboration,
                 output_clock,
                 stats_scan: pool_support::BufferScan::new(),
@@ -212,6 +217,7 @@ impl Continuity {
                 #[cfg(test)]
                 contribution_observer: None,
                 requested_at: HashMap::new(),
+                chunk_at: Vec::new(),
                 hedged_cursor: None,
                 next_needed_since: EffectiveInstant(now),
                 head: max_piece,
@@ -258,6 +264,7 @@ impl Continuity {
         self.advance_trusted_head(max_piece, None);
         self.scheduler.clear_in_flight();
         self.active_peers = ActivePeers::new();
+        self.chunk_at.clear();
         self.received_chunks.clear();
         // Peer ids restart with each pool, so no solo owner survives; its partial goes too.
         for piece in self.solo.release_all() {
@@ -490,17 +497,101 @@ impl Continuity {
         (!remaining.is_zero() && !self.playback_hold()).then_some(remaining)
     }
 
+    /// A new chunk of `piece` came from `peer_id`. That peer is delivering `piece` and works
+    /// through what it has queued behind it, so `piece` and the pieces above it that the peer
+    /// holds are not asked of it again for one more request timeout, and the pool is not
+    /// stale. A piece below `piece` that the peer holds gets nothing from this chunk: a peer
+    /// that keeps sending other pieces may never send it. Output alone no longer decides either.
+    pub(super) fn note_peer_chunk(&mut self, peer_id: u64, piece: u64, now: EffectiveInstant) {
+        // The piece being received is nearly always the newest entry.
+        match self
+            .chunk_at
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.0 == piece && entry.1 == peer_id)
+        {
+            Some(entry) => entry.2 = now,
+            None => {
+                if self.chunk_at.len() >= CHUNK_CLOCKS {
+                    self.chunk_at.remove(0);
+                }
+                self.chunk_at.push((piece, peer_id, now));
+            }
+        }
+        self.last_chunk = Some(now);
+    }
+
+    /// Whether a peer that holds `piece` delivered a chunk of `piece`, or of a lower piece,
+    /// within the request timeout.
+    fn piece_is_arriving(&self, piece: u64, now: EffectiveInstant) -> bool {
+        let timeout = self.live_recovery.request_timeout();
+        self.chunk_at.iter().any(|&(received, id, at)| {
+            received <= piece
+                && now.duration_since(at) < timeout
+                && self.active_peers.has_in_flight(id, piece)
+        })
+    }
+
+    /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
+    /// again for the whole piece only repeats the transfer (#824). Leave such a piece alone,
+    /// unless another peer can take it, which keeps the cross-peer retry. `queue_room` is how
+    /// many more requests a peer can be sent. The scheduler places the due pieces lowest
+    /// first, and each placement uses one slot of its peer, so the pieces are taken in that
+    /// order, each given the peer the scheduler would choose for its distance from the
+    /// cursor, and a peer's room is spent across the whole batch: a piece no other peer has
+    /// room for stays with its holder, and the scheduler's last-resort request to the holder
+    /// does not come.
+    pub(super) fn leave_arriving_pieces(
+        &self,
+        due: &mut Vec<u64>,
+        now: EffectiveInstant,
+        queue_room: impl Fn(u64) -> usize,
+    ) {
+        if self.chunk_at.is_empty() || !due.iter().any(|&piece| self.piece_is_arriving(piece, now))
+        {
+            return;
+        }
+        let head = self.request_head();
+        let next_needed = self.reasm.next_needed();
+        due.sort_unstable();
+        let mut reserved = BTreeMap::new();
+        due.retain(|&piece| {
+            let backup = self.active_peers.backup_peer_reserving(
+                piece,
+                &self.scheduler,
+                next_needed,
+                head,
+                &reserved,
+                |id, taken| queue_room(id) > taken,
+            );
+            if let Some(id) = backup {
+                *reserved.entry(id).or_insert(0) += 1;
+            }
+            backup.is_some() || !self.piece_is_arriving(piece, now)
+        });
+    }
+
     /// Pieces still outstanding past the configured request timeout — candidates to re-request.
     /// Also prunes timer bookkeeping for pieces the cursor has already advanced past.
     pub(super) fn timed_out_requests(&mut self, now: EffectiveInstant) -> Vec<u64> {
         let next = self.reasm.next_needed();
         self.requested_at.retain(|&p, _| p >= next);
-        self.requested_at
+        let timeout = self.live_recovery.request_timeout();
+        let due: Vec<u64> = self
+            .requested_at
             .iter()
-            .filter(|(_, &at)| now.duration_since(at) >= self.live_recovery.request_timeout())
+            .filter(|(_, &at)| now.duration_since(at) >= timeout)
             .map(|(&p, _)| p)
             .filter(|&p| self.solo.is_empty() || !self.solo.owned(p))
-            .collect()
+            .collect();
+        // This runs on every turn of the pool, but only a due piece reads the chunk times, and
+        // each read checks the age itself. Pruning the list only when a piece is due keeps it
+        // off the hot path.
+        if !due.is_empty() {
+            self.chunk_at
+                .retain(|&(_, _, at)| now.duration_since(at) < timeout);
+        }
+        due
     }
 
     /// If the cursor has been stuck past the configured request timeout on a piece no unchoked

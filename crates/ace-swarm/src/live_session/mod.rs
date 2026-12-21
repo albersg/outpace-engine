@@ -747,6 +747,10 @@ pub(super) struct Continuity {
     output_clock: OutputBudgetClock,
     first_output: FirstOutput,
     last_progress: EffectiveInstant,
+    /// When the pool last accepted a new chunk of media (`None` before the first). It keeps the
+    /// stale clock from rebuilding a pool whose new chunks arrive within the stale timeout;
+    /// output alone refreshes `last_progress`, which other decisions read.
+    last_chunk: Option<EffectiveInstant>,
     stats_scan: pool_support::BufferScan,
     publication: BTreeMap<u64, PublicationStatus>,
     observer: Option<Arc<dyn LiveObserver>>,
@@ -780,6 +784,13 @@ pub(super) struct Continuity {
     /// When each still-outstanding piece was (re-)requested — drives per-piece retransmission
     /// independent of the whole-pool stale timer.
     requested_at: HashMap<u64, EffectiveInstant>,
+    /// When a peer last delivered a new chunk of a piece, as `(piece, peer, time)`, newest last.
+    /// A chunk of piece Y from a peer shows that peer is working through Y and what it has
+    /// queued behind it, so those pieces are not asked of it again for one request timeout
+    /// (#824). Capped, and pruned of entries older than the request timeout on every timeout
+    /// sweep. An entry outlives the cursor passing its piece: the pieces queued behind it are
+    /// still on their way.
+    chunk_at: Vec<(u64, u64, EffectiveInstant)>,
     /// The cursor piece that already received its one backup, even if a holder left.
     /// It is not cleared: playback only moves forward, so the next cursor is another piece.
     hedged_cursor: Option<u64>,

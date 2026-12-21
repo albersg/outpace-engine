@@ -1114,3 +1114,124 @@ fn an_admitted_peer_claim_widens_requests_but_not_the_trusted_head() {
     assert_eq!(c.head, 100);
     assert_eq!(c.request_head(), 200);
 }
+
+/// #824: a due piece is left alone while the peer that holds it delivers a chunk of it or of
+/// a piece below it, unless another peer can take it. A piece below the delivered one, and
+/// another peer's pieces, get nothing from the chunk.
+#[test]
+fn a_due_piece_is_left_alone_only_while_its_holder_delivers_it_or_a_piece_below() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    c.register_active_peer(1, test_addr(), win(100, 110));
+    c.set_peer_unchoked(1, true);
+    let next = c.reasm.next_needed();
+    let mut held: Vec<u64> = c
+        .active_peers
+        .assign(&mut c.scheduler, next, 110)
+        .iter()
+        .map(|a| a.piece)
+        .collect();
+    held.sort();
+    assert!(held.len() >= 3, "{held:?}");
+    let (below, delivered, above) = (held[0], held[1], held[2]);
+    let old = c.output_clock.now(Instant::now());
+    for &piece in &held {
+        c.requested_at.insert(piece, old);
+    }
+    let timeout = c.live_recovery.request_timeout();
+    let due = |c: &mut Continuity, at, room: usize| {
+        let mut pieces = c.timed_out_requests(at);
+        c.leave_arriving_pieces(&mut pieces, at, |_| room);
+        pieces.sort();
+        pieces
+    };
+    let at = old + timeout;
+    assert_eq!(due(&mut c, at, 0), held, "nobody delivered");
+
+    c.note_peer_chunk(1, delivered, old + timeout / 2);
+    let expected: Vec<u64> = held.iter().copied().filter(|&p| p < delivered).collect();
+    assert_eq!(
+        due(&mut c, at, 0),
+        expected,
+        "the delivered piece and those above it are protected, those below are not"
+    );
+    assert!(expected.contains(&below) && !expected.contains(&above));
+    assert!(c.chunk_at.iter().any(|e| e.0 == delivered && e.1 == 1));
+
+    assert_eq!(
+        due(&mut c, old + timeout / 2 + timeout, 0),
+        held,
+        "a whole timeout after its last chunk the peer is silent"
+    );
+    assert!(c.chunk_at.is_empty(), "stale entries are pruned");
+    assert_eq!(c.requested_at[&below], old, "the clock is kept");
+}
+
+#[test]
+fn a_peer_chunk_does_not_protect_another_peers_pieces() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    for id in [1, 2] {
+        c.register_active_peer(id, test_addr(), win(100, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    let next = c.reasm.next_needed();
+    let assigned = c.active_peers.assign(&mut c.scheduler, next, 110);
+    let held_by = |id: u64| -> Vec<u64> {
+        let mut pieces: Vec<u64> = assigned
+            .iter()
+            .filter(|a| a.peer_id == id)
+            .map(|a| a.piece)
+            .collect();
+        pieces.sort();
+        pieces
+    };
+    let (first, second) = (held_by(1), held_by(2));
+    assert!(
+        !first.is_empty() && !second.is_empty(),
+        "{first:?} {second:?}"
+    );
+    let old = c.output_clock.now(Instant::now());
+    for a in &assigned {
+        c.requested_at.insert(a.piece, old);
+    }
+    // Peer 1 delivers its lowest piece: everything it holds is protected, peer 2's is not.
+    let timeout = c.live_recovery.request_timeout();
+    c.note_peer_chunk(1, first[0], old + timeout / 2);
+    let at = old + timeout;
+    let mut due = c.timed_out_requests(at);
+    c.leave_arriving_pieces(&mut due, at, |_| 0);
+    due.sort();
+    assert_eq!(due, second);
+
+    // With a peer that can take them, the protected pieces are due too: the cross-peer retry.
+    let mut due = c.timed_out_requests(at);
+    c.leave_arriving_pieces(&mut due, at, |_| 64);
+    due.sort();
+    let mut every: Vec<u64> = assigned.iter().map(|a| a.piece).collect();
+    every.sort();
+    assert_eq!(due, every);
+}
+
+#[test]
+fn a_peer_chunk_time_does_not_outlive_its_pool() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    c.register_active_peer(1, test_addr(), win(100, 110));
+    c.note_peer_chunk(1, 100, c.output_clock.now(Instant::now()));
+    assert!(c.chunk_at.iter().any(|e| e.0 == 100 && e.1 == 1));
+    c.resume(test_addr(), 100, 110);
+    assert!(c.chunk_at.is_empty(), "peer ids restart with each pool");
+}
+
+#[test]
+fn peer_chunk_times_stay_bounded_between_sweeps() {
+    let (mut c, _) = Continuity::fresh(&info(), 100, 110, PREFETCH_PIECES, Default::default());
+    let now = c.output_clock.now(Instant::now());
+    for piece in 0..300 {
+        c.note_peer_chunk(1, piece, now);
+    }
+    assert_eq!(c.chunk_at.len(), 64, "the oldest are forgotten");
+    assert_eq!(
+        c.chunk_at.last().map(|e| e.0),
+        Some(299),
+        "the newest is kept"
+    );
+}

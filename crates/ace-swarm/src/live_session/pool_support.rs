@@ -602,6 +602,14 @@ pub(super) fn take_ready_with_stats(
     ready
 }
 
+/// How many more request commands peer `id` can take: none when it is gone or closed.
+fn queue_room(peers: &BTreeMap<u64, PeerRuntime>, id: u64) -> usize {
+    peers
+        .get(&id)
+        .filter(|peer| !peer.commands.is_closed())
+        .map_or(0, |peer| peer.commands.capacity())
+}
+
 /// Spend one spare request slot on the cursor without restarting its timeout.
 fn hedge_cursor_request(
     peers: &BTreeMap<u64, PeerRuntime>,
@@ -628,12 +636,9 @@ fn hedge_cursor_request(
     let Some(id) = continuity.active_peers.backup_peer(
         piece,
         &continuity.scheduler,
+        continuity.reasm.next_needed(),
         continuity.request_head(),
-        |id| {
-            peers
-                .get(&id)
-                .is_some_and(|peer| !peer.commands.is_closed() && peer.commands.capacity() > 0)
-        },
+        |id| queue_room(peers, id) > 0,
     ) else {
         return;
     };
@@ -689,7 +694,8 @@ pub(super) async fn retransmit_stalled_requests(
         changed = true;
     }
     hedge_cursor_request(peers, continuity, chunks_per_piece, now);
-    let timed_out = continuity.timed_out_requests(now);
+    let mut timed_out = continuity.timed_out_requests(now);
+    continuity.leave_arriving_pieces(&mut timed_out, now, |id| queue_room(peers, id));
     if !timed_out.is_empty() {
         let request_timeout = continuity.live_recovery.request_timeout();
         crate::alog!(
