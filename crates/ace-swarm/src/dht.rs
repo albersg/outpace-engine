@@ -337,11 +337,11 @@ impl LookupQuery {
     }
 }
 
-/// Iterative `get_peers` walk toward `infohash`, shared by `dht_get_peers` (harvest peers)
-/// and `dht_announce_peer` (harvest tokens to announce back with). Seeds the frontier from
+/// Iterative `get_peers` walk toward `infohash`, used by `dht_get_peers` to harvest peers
+/// (`dht_announce_peer` runs the same walk through [`item::walk`]). Seeds the frontier from
 /// bootstrap routers, keeps queries outstanding to the closest not-yet-queried nodes, and calls
 /// `on_response` for each reply — which returns `true` to stop the walk early (e.g. "enough
-/// peers" or "enough tokens"). Bounded by `budget` regardless.
+/// peers"). Bounded by `budget` regardless.
 async fn dht_walk(
     infohash: &[u8; 20],
     budget: Duration,
@@ -1312,17 +1312,129 @@ async fn dht_stream_from_seeds(
     .await;
 }
 
-/// The DHT half of self-announcement (BEP-5's `announce_peer`), never previously
-/// implemented — `dht_get_peers` only ever read the swarm, never told it we're in it. Walks
-/// toward `infohash` exactly like `dht_get_peers`, and for every node that hands us a
-/// `get_peers` token (required — a node only accepts an announce echoing a token it itself
-/// issued), sends it `announce_peer` for our `peer_port`. Makes outpace organically
-/// discoverable via the DHT, not just tracker-discoverable (`announce_seeder`) — real
-/// Acestream swarms are largely DHT-populated (see `README.md`).
+/// How many nodes a self-announce writes to: the BEP-5 bucket size. A searcher's `get_peers`
+/// lookup ends at the nodes closest to the infohash, so those are the ones that must store us.
+const ANNOUNCE_FANOUT: usize = 8;
+
+/// Referred nodes an announce walk remembers as possibly closer than its current
+/// [`ANNOUNCE_FANOUT`] closest, matching the walk's 64-node frontier.
+const ANNOUNCE_PENDING_CAP: usize = 64;
+
+/// The nodes a self-announce writes to, gathered over a converging `get_peers` walk: the
+/// [`ANNOUNCE_FANOUT`] closest responders that handed out a token, by XOR distance of their
+/// node id (`r.id`) to the infohash, and the referred nodes not yet heard from that could
+/// still displace one of them.
+/// A referred node: its distance from the target and the endpoint it was referred at. A reply
+/// discharges a referral only from that endpoint, so a node claiming another's id cannot.
+type Referral = ([u8; 20], SocketAddrV4);
+
+struct AnnounceTargets {
+    target: [u8; 20],
+    closest: BTreeMap<[u8; 20], (SocketAddrV4, Vec<u8>)>,
+    /// Nodes referred in `r.nodes` that have not answered yet, the closest
+    /// [`ANNOUNCE_PENDING_CAP`] of them.
+    pending: BTreeSet<Referral>,
+    /// Referrals the cap pushed out of `pending`, the closest [`ANNOUNCE_PENDING_CAP`] of them.
+    /// An eviction cannot prove a node won't answer, so each stays until that node answers.
+    evicted: BTreeSet<Referral>,
+    /// Lower bound on referrals pushed out of `evicted` too; kept for the rest of the walk.
+    evicted_floor: Option<[u8; 20]>,
+    /// Nodes that answered; bounded by the walk's query cap.
+    answered: HashSet<Referral>,
+}
+
+impl AnnounceTargets {
+    fn new(target: [u8; 20]) -> Self {
+        AnnounceTargets {
+            target,
+            closest: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            evicted: BTreeSet::new(),
+            evicted_floor: None,
+            answered: HashSet::new(),
+        }
+    }
+
+    /// Note one correlated reply. Returns `true` once the closest set is settled: it holds
+    /// [`ANNOUNCE_FANOUT`] token holders and no referred node closer than the farthest of
+    /// them is still unanswered, so no reply still to come can change it. A closer node that
+    /// stays silent keeps the walk going until its frontier runs dry, its query cap or its
+    /// budget, the same end a BEP-44 `put` walk has.
+    fn note(&mut self, src: SocketAddrV4, resp: &GetPeersResponse) -> bool {
+        if let Some(id) = resp.id {
+            let d = distance(&id, &self.target);
+            let referral = (d, src);
+            self.answered.insert(referral);
+            self.pending.remove(&referral);
+            self.evicted.remove(&referral);
+            if let Some(token) = &resp.token {
+                self.closest
+                    .entry(d)
+                    .or_insert_with(|| (src, token.clone()));
+                while self.closest.len() > ANNOUNCE_FANOUT {
+                    self.closest.pop_last();
+                }
+            }
+        }
+        for &(id, addr) in &resp.nodes {
+            let referral = (distance(&id, &self.target), addr);
+            if !self.answered.contains(&referral) {
+                self.pending.insert(referral);
+            }
+        }
+        self.trim_pending();
+        self.settled()
+    }
+
+    fn trim_pending(&mut self) {
+        while self.pending.len() > ANNOUNCE_PENDING_CAP {
+            let evicted = self.pending.pop_last().expect("pending exceeds its cap");
+            self.evicted.insert(evicted);
+        }
+        while self.evicted.len() > ANNOUNCE_PENDING_CAP {
+            let (d, _) = self.evicted.pop_last().expect("evicted exceeds its cap");
+            self.evicted_floor = Some(self.evicted_floor.map_or(d, |floor| floor.min(d)));
+        }
+    }
+
+    fn settled(&self) -> bool {
+        if self.closest.len() < ANNOUNCE_FANOUT {
+            return false;
+        }
+        let Some(farthest) = self.closest.keys().next_back() else {
+            return false;
+        };
+        let beyond = |set: &BTreeSet<Referral>| set.first().is_none_or(|(d, _)| d > farthest);
+        beyond(&self.pending)
+            && beyond(&self.evicted)
+            && self
+                .evicted_floor
+                .as_ref()
+                .is_none_or(|floor| floor > farthest)
+    }
+}
+
+/// The DHT half of self-announcement (BEP-5's `announce_peer`). Walks toward `infohash` like
+/// `dht_get_peers`, but lets the lookup converge instead of stopping at the first nodes that
+/// answer: it keeps the 8 (`ANNOUNCE_FANOUT`) closest nodes, by XOR distance, that handed us a
+/// `get_peers` token (required, since a node only accepts an announce echoing a token it
+/// issued), and sends each of them `announce_peer` for our `peer_port`. Those are the nodes a
+/// searcher's lookup ends at; nodes that merely answered early, near the bootstrap routers,
+/// are rarely asked by anyone looking for the infohash. Makes outpace discoverable via the
+/// DHT, not just via trackers (`announce_seeder`).
 ///
 /// Best-effort and fire-and-forget by nature (DHT is UDP): returns how many `announce_peer`
 /// queries were sent, not a delivery/propagation guarantee.
 pub async fn dht_announce_peer(infohash: &[u8; 20], peer_port: u16, budget: Duration) -> usize {
+    announce_peer_from(item::Nodes::Mainline, infohash, peer_port, budget).await
+}
+
+async fn announce_peer_from(
+    start: item::Nodes,
+    infohash: &[u8; 20],
+    peer_port: u16,
+    budget: Duration,
+) -> usize {
     if crate::proxy::skip_dht() {
         return 0;
     }
@@ -1333,13 +1445,15 @@ pub async fn dht_announce_peer(infohash: &[u8; 20], peer_port: u16, budget: Dura
 
     // Harvest (node, token) pairs during the walk; the actual announce send happens after,
     // back in async context (the walk's per-response callback is synchronous).
-    let mut tokens: Vec<(SocketAddrV4, Vec<u8>)> = Vec::new();
-    dht_walk(infohash, budget, &sock, |src, resp| {
-        if let Some(token) = &resp.token {
-            tokens.push((src, token.clone()));
-        }
-        tokens.len() >= 8
-    })
+    let mut targets = AnnounceTargets::new(*infohash);
+    item::walk(
+        start,
+        LookupQuery::GetPeers,
+        infohash,
+        budget,
+        &sock,
+        |src, resp| targets.note(src, resp).into(),
+    )
     .await;
     if crate::proxy::active().is_some() {
         return 0;
@@ -1347,7 +1461,7 @@ pub async fn dht_announce_peer(infohash: &[u8; 20], peer_port: u16, budget: Dura
 
     let node_id = session_node_id();
     let mut announced = 0usize;
-    for (i, (addr, token)) in tokens.iter().enumerate() {
+    for (i, (addr, token)) in targets.closest.values().enumerate() {
         let txid = (i as u16).to_be_bytes();
         let q = build_announce_peer(&node_id, infohash, peer_port, token, &txid);
         if sock.send_to(&q, SocketAddr::V4(*addr)).await.is_ok() {
@@ -1360,6 +1474,76 @@ pub async fn dht_announce_peer(infohash: &[u8; 20], peer_port: u16, budget: Dura
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn announce_does_not_settle_after_closer_referral_is_evicted() {
+        let mut targets = AnnounceTargets::new([0; 20]);
+        let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
+        for d in 100..100 + ANNOUNCE_FANOUT as u8 {
+            targets.closest.insert([d; 20], (addr, Vec::new()));
+        }
+        assert!(targets.settled());
+
+        targets.pending.extend((1..=65).map(|d| ([d; 20], addr)));
+        targets.trim_pending();
+        assert_eq!(targets.pending.len(), ANNOUNCE_PENDING_CAP);
+        assert!(!targets.pending.contains(&([65; 20], addr)));
+        targets.pending.clear();
+        assert!(!targets.settled());
+
+        // Once the retained token holders are closer than all evicted
+        // referrals, overflow no longer prevents early completion.
+        targets.closest.clear();
+        for d in 1..=ANNOUNCE_FANOUT as u8 {
+            targets.closest.insert([d; 20], (addr, Vec::new()));
+        }
+        assert!(targets.settled());
+    }
+
+    #[test]
+    fn an_evicted_referral_that_answers_no_longer_holds_the_walk() {
+        let mut targets = AnnounceTargets::new([0; 20]);
+        let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
+        for d in 100..100 + ANNOUNCE_FANOUT as u8 {
+            targets.closest.insert([d; 20], (addr, Vec::new()));
+        }
+        // Node 105 could displace the farthest holder, but 64 nearer referrals push it out.
+        targets.pending.extend((1..=64).map(|d| ([d; 20], addr)));
+        targets.pending.insert(([105; 20], addr));
+        targets.trim_pending();
+        assert!(targets.evicted.contains(&([105; 20], addr)));
+        let answer = |d: u8| GetPeersResponse {
+            id: Some([d; 20]),
+            ..Default::default()
+        };
+        for d in 1..=64 {
+            assert!(!targets.note(addr, &answer(d)), "node 105 may still answer");
+        }
+        assert!(
+            targets.note(addr, &answer(105)),
+            "once it answers, nothing nearer is outstanding"
+        );
+    }
+
+    #[test]
+    fn a_reply_from_another_endpoint_does_not_discharge_a_referral() {
+        let mut targets = AnnounceTargets::new([0; 20]);
+        let referred = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 1);
+        let impostor = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 2), 1);
+        for d in 100..100 + ANNOUNCE_FANOUT as u8 {
+            targets.closest.insert([d; 20], (referred, Vec::new()));
+        }
+        targets.pending.insert(([1; 20], referred));
+        let claim = GetPeersResponse {
+            id: Some([1; 20]),
+            ..Default::default()
+        };
+        assert!(
+            !targets.note(impostor, &claim),
+            "the referred endpoint has not answered"
+        );
+        assert!(targets.note(referred, &claim));
+    }
 
     async fn bootstrap_resolution_control(slow: bool) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3760,6 +3944,183 @@ mod tests {
             "summary runs={runs} with_peers_cache={} with_peers_no_cache={}",
             rescued[1], rescued[0]
         );
+    }
+
+    /// One node of a synthetic DHT: answers `get_peers` with its id, a token and the nodes it
+    /// refers, and records every `announce_peer` it receives.
+    struct AnnounceNode {
+        id: [u8; 20],
+        queries: std::sync::atomic::AtomicUsize,
+        announces: std::sync::Mutex<Vec<(u16, Vec<u8>)>>,
+    }
+
+    fn announce_node_token(id: &[u8; 20]) -> Vec<u8> {
+        let mut token = b"tk".to_vec();
+        token.extend_from_slice(&id[..2]);
+        token
+    }
+
+    fn spawn_announce_node(
+        sock: UdpSocket,
+        node: std::sync::Arc<AnnounceNode>,
+        refers: Vec<([u8; 20], SocketAddrV4)>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let Ok(q) = Bencode::parse(&buf[..n]) else {
+                    continue;
+                };
+                let txid = buf_txid(&buf[..n]);
+                match q.get(b"q").and_then(Bencode::as_bytes) {
+                    Some(b"get_peers") => {
+                        node.queries.fetch_add(1, Ordering::SeqCst);
+                        let mut r: BTreeMap<Vec<u8>, Bencode> = BTreeMap::new();
+                        r.insert(b"id".to_vec(), Bencode::Bytes(node.id.to_vec()));
+                        r.insert(
+                            b"token".to_vec(),
+                            Bencode::Bytes(announce_node_token(&node.id)),
+                        );
+                        if !refers.is_empty() {
+                            let mut nodes = Vec::new();
+                            for (id, addr) in &refers {
+                                nodes.extend_from_slice(id);
+                                nodes.extend_from_slice(&addr.ip().octets());
+                                nodes.extend_from_slice(&addr.port().to_be_bytes());
+                            }
+                            r.insert(b"nodes".to_vec(), Bencode::Bytes(nodes));
+                        }
+                        let mut top: BTreeMap<Vec<u8>, Bencode> = BTreeMap::new();
+                        top.insert(b"t".to_vec(), Bencode::Bytes(txid));
+                        top.insert(b"y".to_vec(), Bencode::Bytes(b"r".to_vec()));
+                        top.insert(b"r".to_vec(), Bencode::Dict(r));
+                        let _ = sock.send_to(&Bencode::Dict(top).encode(), from).await;
+                    }
+                    Some(b"announce_peer") => {
+                        let a = q.get(b"a").expect("announce_peer carries arguments");
+                        let port = a.get(b"port").and_then(Bencode::as_int).unwrap() as u16;
+                        let token = a.get(b"token").and_then(Bencode::as_bytes).unwrap();
+                        node.announces.lock().unwrap().push((port, token.to_vec()));
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn announce_goes_to_the_closest_token_holders_not_the_first_responders() {
+        // A synthetic DHT of 24 nodes at known XOR distances from the infohash, every one of
+        // them handing out a token. Node i has distance i + 1, so node 0 is the closest. The
+        // walk starts at the four farthest nodes, and each node refers the four nodes just
+        // closer than itself, so the first eight token holders to answer are all far away.
+        // The announce must still reach the eight closest nodes, the ones a searcher's
+        // lookup ends at, and nobody else.
+        const NODES: usize = 24;
+        let target = [0u8; 20];
+        let socks = bind_loopback(NODES).await;
+        let addrs: Vec<SocketAddrV4> = socks.iter().map(v4_addr).collect();
+        let ids: Vec<[u8; 20]> = (0..NODES)
+            .map(|i| {
+                let mut id = [0u8; 20];
+                id[0] = i as u8 + 1;
+                id
+            })
+            .collect();
+        let nodes: Vec<std::sync::Arc<AnnounceNode>> = ids
+            .iter()
+            .map(|id| {
+                std::sync::Arc::new(AnnounceNode {
+                    id: *id,
+                    queries: std::sync::atomic::AtomicUsize::new(0),
+                    announces: std::sync::Mutex::new(Vec::new()),
+                })
+            })
+            .collect();
+        let mut tasks = Vec::new();
+        for (i, sock) in socks.into_iter().enumerate() {
+            let refers = (i.saturating_sub(4)..i)
+                .map(|j| (ids[j], addrs[j]))
+                .collect();
+            tasks.push(spawn_announce_node(sock, nodes[i].clone(), refers));
+        }
+        let seeds = addrs[NODES - 4..].to_vec();
+
+        let announced = announce_peer_from(
+            item::Nodes::Seeds(seeds),
+            &target,
+            8621,
+            Duration::from_secs(5),
+        )
+        .await;
+        // The announces are fire-and-forget; give the loopback nodes a moment to read them.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for task in tasks {
+            task.abort();
+        }
+
+        let queries: usize = nodes
+            .iter()
+            .map(|node| node.queries.load(Ordering::SeqCst))
+            .sum();
+        let receivers: Vec<usize> = (0..NODES)
+            .filter(|&i| !nodes[i].announces.lock().unwrap().is_empty())
+            .collect();
+        eprintln!(
+            "announce round: get_peers queries={queries} announced={announced} \
+             receivers={receivers:?}"
+        );
+        assert_eq!(announced, ANNOUNCE_FANOUT);
+        assert_eq!(receivers, (0..ANNOUNCE_FANOUT).collect::<Vec<_>>());
+        for node in &nodes[..ANNOUNCE_FANOUT] {
+            let announces = node.announces.lock().unwrap();
+            assert_eq!(
+                *announces,
+                vec![(8621, announce_node_token(&node.id))],
+                "each closest node gets one announce echoing its own token"
+            );
+        }
+    }
+
+    #[test]
+    fn announce_targets_wait_for_a_closer_referred_node() {
+        let target = [0u8; 20];
+        let addr: SocketAddrV4 = "127.0.0.1:1000".parse().unwrap();
+        let id = |d: u8| {
+            let mut id = [0u8; 20];
+            id[0] = d;
+            id
+        };
+        let reply = |d: u8, nodes: Vec<([u8; 20], SocketAddrV4)>| GetPeersResponse {
+            id: Some(id(d)),
+            token: Some(vec![d]),
+            nodes,
+            ..Default::default()
+        };
+        let mut targets = AnnounceTargets::new(target);
+        // The first responder refers a node closer than everyone who will answer next.
+        assert!(!targets.note(addr, &reply(20, vec![(id(1), addr)])));
+        for d in 10..17 {
+            assert!(!targets.note(addr, &reply(d, Vec::new())));
+        }
+        // Eight token holders, but node 1 could still displace the farthest: keep walking.
+        assert_eq!(targets.closest.len(), ANNOUNCE_FANOUT);
+        assert!(!targets.settled());
+        // Once it answers, the closest set can no longer change.
+        assert!(targets.note(addr, &reply(1, Vec::new())));
+        let closest: Vec<u8> = targets.closest.keys().map(|d| d[0]).collect();
+        assert_eq!(closest, vec![1, 10, 11, 12, 13, 14, 15, 16]);
+        // A reply without a token is no candidate, but it is no longer pending either.
+        let mut targets = AnnounceTargets::new(target);
+        let mut no_token = reply(2, Vec::new());
+        no_token.token = None;
+        targets.note(addr, &reply(30, vec![(id(2), addr)]));
+        targets.note(addr, &no_token);
+        assert!(targets.pending.is_empty());
+        assert!(targets.closest.keys().all(|d| d[0] == 30));
     }
 
     // Live DHT self-announce against a real infohash — confirms we can get tokens from real
