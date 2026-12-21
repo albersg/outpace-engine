@@ -361,10 +361,14 @@ impl RepeatFilter {
                     bytes.extend_from_slice(&data[range.clone()]);
                 }
                 if out.consumed < data.len() {
-                    // Keep the tail in place: the buffer's capacity (at most this input plus
-                    // what was held, itself bounded by `MAX_HELD`) takes the next input
-                    // without growing again. `reset` releases it.
+                    // Keep the tail in place: the buffer's capacity takes the next input
+                    // without growing again. `reset` releases it. Growth can leave more
+                    // capacity than the tail and an input need; past `MAX_HELD` it is given
+                    // back, so a held tail never keeps more than that bound allocated.
                     data.drain(..out.consumed);
+                    if data.capacity() > MAX_HELD {
+                        data.shrink_to_fit();
+                    }
                     self.held = data;
                 }
                 bytes
