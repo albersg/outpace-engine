@@ -522,6 +522,8 @@ pub struct KeyframeGate {
     /// Cleared on full [`reset`](Self::reset); preserved across same-stream
     /// [`rearm_for_discontinuity`](Self::rearm_for_discontinuity).
     last_cc: Vec<(u16, u8)>,
+    /// Index of the `last_cc` entry recorded last (see [`record_cc_at`]).
+    last_cc_hit: usize,
     mark_discontinuity: bool,
 }
 
@@ -594,6 +596,7 @@ impl KeyframeGate {
             max_scan_packets,
             next_sdt_counter: 0,
             last_cc: Vec::new(),
+            last_cc_hit: 0,
             mark_discontinuity: false,
         }
     }
@@ -683,7 +686,7 @@ impl KeyframeGate {
                 } else {
                     forwarded.push(i..i + TS_PACKET_LEN);
                 }
-                record_cc(&mut self.last_cc, pkt);
+                record_cc_at(&mut self.last_cc, &mut self.last_cc_hit, pkt);
                 out.extend_from_slice(pkt);
                 i += TS_PACKET_LEN;
                 continue;
@@ -730,7 +733,7 @@ impl KeyframeGate {
                 withheld_bytes += TS_PACKET_LEN;
             }
             if self.locked {
-                record_cc(&mut self.last_cc, pkt);
+                record_cc_at(&mut self.last_cc, &mut self.last_cc_hit, pkt);
                 if let Some(last) = forwarded.last_mut().filter(|last| last.end == i) {
                     last.end += TS_PACKET_LEN;
                 } else {
@@ -773,21 +776,36 @@ fn is_psi_pid(pid: u16, pmt_pid: Option<u16>) -> bool {
     matches!(pid, 0x0000 | 0x0001 | 0x0002 | 0x0010..=0x0014) || pmt_pid == Some(pid)
 }
 
+#[cfg(test)]
 fn record_cc(last_cc: &mut Vec<(u16, u8)>, packet: &[u8]) {
+    record_cc_at(last_cc, &mut 0, packet);
+}
+
+/// Record `packet`'s continuity counter. `hit` is the index of the last PID recorded:
+/// packets of one PID come in runs, so most packets update that entry without a search.
+fn record_cc_at(last_cc: &mut Vec<(u16, u8)>, hit: &mut usize, packet: &[u8]) {
     let pid = ts_pid(packet);
+    let has_payload = matches!((packet[3] >> 4) & 0x03, 0b01 | 0b11);
+    if let Some(entry) = last_cc.get_mut(*hit).filter(|entry| entry.0 == pid) {
+        if has_payload {
+            entry.1 = packet[3] & 0x0f;
+        }
+        return;
+    }
     if pid == 0x1fff {
         return;
     }
     let cc = packet[3] & 0x0f;
-    let has_payload = matches!((packet[3] >> 4) & 0x03, 0b01 | 0b11);
-    if let Some(entry) = last_cc.iter_mut().rev().find(|entry| entry.0 == pid) {
+    if let Some(at) = last_cc.iter().position(|entry| entry.0 == pid) {
+        *hit = at;
         if has_payload {
-            entry.1 = cc;
+            last_cc[at].1 = cc;
         }
     } else {
         if last_cc.len() >= MAX_TRACKED_CC_PIDS {
             last_cc.remove(0);
         }
+        *hit = last_cc.len();
         last_cc.push((pid, cc));
     }
 }
