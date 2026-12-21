@@ -43,6 +43,8 @@ struct Candidate {
     /// `held_until` comes from [`SessionCandidates::cool_down_choked`] alone, so refill may
     /// lift it when nothing else is left to dial.
     choked_hold: bool,
+    /// The live-edge part of `held_until` (#601), which releasing a choked hold must keep.
+    edge_until: Option<Instant>,
     /// End of the ordinary failure backoff set by [`SessionCandidates::failed`], kept apart
     /// from the holds so releasing a choked hold cannot cut it short.
     backoff_until: Option<Instant>,
@@ -142,6 +144,7 @@ impl SessionCandidates {
             rejected_until,
             held_until: None,
             choked_hold: false,
+            edge_until: None,
             backoff_until: None,
             origin,
         });
@@ -306,6 +309,7 @@ impl SessionCandidates {
     pub(super) fn cool_down(&mut self, addr: SocketAddrV4, until: Instant) {
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
             c.choked_hold = false;
+            c.edge_until = Some(c.edge_until.map_or(until, |old| old.max(until)));
             c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
             c.retry_after(c.retry_at);
         }
@@ -324,12 +328,13 @@ impl SessionCandidates {
 
     /// Lift every hold set only by [`Self::cool_down_choked`]: the alternative that justified
     /// it is gone, and waiting would leave the pool with nothing to dial. Returns whether
-    /// any candidate became ready.
+    /// any hold was lifted; a live-edge cooldown or failure backoff beneath it still runs.
     pub(super) fn release_choked_holds(&mut self, now: Instant) -> bool {
         let mut released = false;
         for c in &mut self.entries {
             if c.choked_hold && c.held_until.is_some_and(|until| until > now) {
-                c.held_until = None;
+                // A live-edge cooldown under the choked hold still runs to its end.
+                c.held_until = c.edge_until.filter(|until| *until > now);
                 c.choked_hold = false;
                 // Only the hold goes: a failure backoff still running stays.
                 c.retry_after(c.backoff_until.map_or(now, |until| until.max(now)));
@@ -793,6 +798,19 @@ mod private_policy_tests {
         candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
         candidates.cool_down(a, now + Duration::from_secs(10));
         assert!(!candidates.release_choked_holds(now));
+    }
+
+    #[test]
+    fn releasing_a_choked_hold_keeps_a_shorter_live_edge_cooldown() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        let now = Instant::now();
+        candidates.cool_down(a, now + Duration::from_secs(10));
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        assert!(candidates.release_choked_holds(now));
+        assert!(candidates.eligible(now + Duration::from_secs(9)).is_empty());
+        assert_eq!(candidates.eligible(now + Duration::from_secs(10)), vec![a]);
     }
 
     #[test]
