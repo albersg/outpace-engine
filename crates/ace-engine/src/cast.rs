@@ -216,7 +216,9 @@ struct State {
     casts: Vec<Cast>,
 }
 
-/// Shared cast state. Holds no tasks; every network operation runs inside a request.
+/// Shared cast state. Holds no long-lived tasks: every network operation runs for one request,
+/// and a `play` sequence runs in its own task so that it finishes even if its request is dropped
+/// ([`CastService::play_detached`]).
 #[derive(Default)]
 pub struct CastService {
     http_bind: RwLock<Option<SocketAddr>>,
@@ -371,7 +373,48 @@ impl CastService {
         }
     }
 
-    /// Point `target_id` at a live stream and start playback.
+    /// [`Self::play`] in its own task, which runs the SOAP sequence to its end even if the
+    /// caller stops waiting. An HTTP request's future is dropped when its client goes away; a
+    /// `play` dropped mid-sequence would leave its cast registered with no renderer playing
+    /// it, and skip the cleanup a failed play does (removing the cast, a best-effort `Stop`).
+    /// `hold` is dropped when the sequence ends, for example a viewer that keeps the stream
+    /// running while the renderer opens it.
+    pub async fn play_detached(
+        self: &Arc<Self>,
+        target_id: &str,
+        network: &str,
+        id: &str,
+        title: &str,
+        hold: impl Send + 'static,
+    ) -> Result<Cast, CastError> {
+        // Wait for the renderer's operation lock here, not in the task: a request dropped
+        // while another operation holds the renderer leaves nothing queued behind it, and
+        // releases `hold` at once.
+        self.check_bind()?;
+        let operation = self.operation(target_id).await;
+        let service = self.clone();
+        let target_id = target_id.to_owned();
+        let network = network.to_owned();
+        let id = id.to_owned();
+        let title = title.to_owned();
+        let sequence = tokio::spawn(async move {
+            let result = service
+                .play_holding(operation, &target_id, &network, &id, &title)
+                .await;
+            drop(hold);
+            result
+        });
+        match sequence.await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            // Nothing aborts the task, so it was cancelled only because the runtime is
+            // shutting down.
+            Err(_) => Err(CastError::Unreachable),
+        }
+    }
+
+    /// Point `target_id` at a live stream and start playback. A caller that may be dropped
+    /// before it finishes, like an HTTP handler, uses [`Self::play_detached`].
     pub async fn play(
         &self,
         target_id: &str,
@@ -380,7 +423,20 @@ impl CastService {
         title: &str,
     ) -> Result<Cast, CastError> {
         self.check_bind()?;
-        let _operation = self.operation(target_id).await;
+        let operation = self.operation(target_id).await;
+        self.play_holding(operation, target_id, network, id, title)
+            .await
+    }
+
+    /// [`Self::play`] once the caller holds `target_id`'s operation lock.
+    async fn play_holding(
+        &self,
+        _operation: tokio::sync::OwnedMutexGuard<()>,
+        target_id: &str,
+        network: &str,
+        id: &str,
+        title: &str,
+    ) -> Result<Cast, CastError> {
         let target = self.target(target_id)?;
         let token = hex::encode(rand::random::<[u8; 16]>());
         let url = self.stream_url(target.address, &token)?;
