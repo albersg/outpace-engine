@@ -162,6 +162,70 @@ async fn play_starts_the_stream_then_drives_the_renderer() {
     assert!(actions[1].ends_with("#Play\""));
 }
 
+/// An `ace` provider that opens any id, so a cast of a `key:` name needs no DHT.
+struct AnyAceId;
+
+#[async_trait]
+impl StreamProvider for AnyAceId {
+    fn network(&self) -> &'static str {
+        "ace"
+    }
+    async fn open(&self, id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        TestProvider { chunks: 1_000 }.open(id).await
+    }
+}
+
+#[tokio::test]
+async fn play_accepts_key_names_whose_label_has_a_dot() {
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(AnyAceId));
+    let mut st = state();
+    st.manager = StreamManager::new(registry);
+    st.networks = vec!["ace".into()];
+    let cast = Arc::new(CastService::new());
+    cast.set_http_bind("192.168.1.2:6878".parse().unwrap());
+    let app = router_with_services(st, None, Some(cast.clone()));
+    let key = hex::encode(ace_resolve::bundle::public_key(&[7; 32]));
+    let route_id = format!("key:{key}~live.hd");
+    // Both spellings the stream routes take: `~` and a (decoded) `/` before the label, with
+    // or without the `.ts` suffix.
+    for (n, id) in [
+        route_id.clone(),
+        format!("key:{key}/live.hd"),
+        format!("key:{key}~live.hd.ts"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (addr, renderer) = crate::cast::tests::fake_renderer(vec![
+            (200, crate::cast::tests::OK),
+            (200, crate::cast::tests::OK),
+        ])
+        .await;
+        let target = format!("t{n}");
+        cast.insert_target_for_test(crate::cast::test_support::target(&target, addr));
+        let body = json!({ "network": "ace", "id": id }).to_string();
+        let uri = format!("/cast/targets/{target}/play");
+        let (status, json) = send(&app, "POST", &uri, &body).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {json}");
+        assert_eq!(json["id"], route_id.as_str(), "{id}");
+        assert_eq!(renderer.await.unwrap().len(), 2, "{id}");
+    }
+    // A dot is still refused outside a key name, and a key name is still checked in full.
+    for id in [
+        "live.hd".to_string(),
+        "../x".to_string(),
+        format!("key:{key}~Live.hd"),
+        format!("key:{key}~.hd"),
+        format!("key:{key}/../x"),
+    ] {
+        let body = json!({ "network": "ace", "id": id }).to_string();
+        let (status, json) = send(&app, "POST", "/cast/targets/t0/play", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
+        assert_eq!(json["error"], "invalid_id", "{id}");
+    }
+}
+
 #[tokio::test]
 async fn cast_stream_answers_head_and_routes_check_the_method() {
     let (app, cast) = cast_app("192.168.1.2:6878");
