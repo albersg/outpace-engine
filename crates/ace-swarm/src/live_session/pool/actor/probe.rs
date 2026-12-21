@@ -453,8 +453,15 @@ impl PoolActor<'_> {
             recovery_piece,
         );
         let addr = replaced.expect("probe victim rechecked in this turn");
-        self.candidates
-            .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        if victim_choked {
+            // Its window was not behind: it only never served. Refill may lift the hold
+            // if every other candidate is gone, so it stays a fallback.
+            self.candidates
+                .cool_down_choked(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        } else {
+            self.candidates
+                .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        }
         self.candidates.admitted(runtime.addr);
         runtime.stats.stats().set_origin(
             PeerDirection::Outbound,

@@ -1763,6 +1763,7 @@ async fn stalled_pool_probe_replaces_choked_zero_output_victim_at_same_max_but_r
     assert!(!actor.continuity.active_peers.ever_unchoked(victim));
     actor.refresh.start_probe(now, victim, true);
     actor.candidates.learn(CANDIDATE, CandidateKind::Pex);
+    actor.candidates.learn(addr(1), CandidateKind::Pex);
     let (upstream, remote) = make_probe_upstream(CANDIDATE, 100).await;
     actor.on_probe_receipt(upstream, now, true);
     assert!(
@@ -1792,6 +1793,11 @@ async fn stalled_pool_probe_replaces_choked_zero_output_victim_at_same_max_but_r
     assert_eq!(actor.peers.len(), 4);
     assert!(!actor.peers.contains_key(&victim));
     assert!(actor.peers.values().any(|peer| peer.addr == CANDIDATE));
+    // Its window was not behind, so its hold stays a fallback that refill can lift.
+    assert!(
+        actor.candidates.release_choked_holds(Instant::now()),
+        "the retired choked victim gets a releasable hold"
+    );
     assert_eq!(actor.refresh.evictions, 1);
     shutdown_peer_runtimes(&mut actor.peers).await;
 

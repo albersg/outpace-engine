@@ -754,6 +754,7 @@ pub(super) async fn retransmit_stalled_requests(
 }
 
 /// Shared terminal path, after the generation's queued reliable events are handled.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // terminal pool path already threads the shared state
 pub(super) async fn handle_pool_peer_loss(
     peer_id: u64,
@@ -764,6 +765,35 @@ pub(super) async fn handle_pool_peer_loss(
     candidates: &mut SessionCandidates,
     loss_count: &mut usize,
     peer_count: &AtomicU32,
+) -> bool {
+    handle_pool_peer_loss_with(
+        peer_id,
+        reason,
+        peers,
+        continuity,
+        chunks_per_piece,
+        candidates,
+        loss_count,
+        peer_count,
+        |_| false,
+    )
+    .await
+}
+
+/// [`handle_pool_peer_loss`] for a pool that also holds endpoints refill will not dial yet:
+/// `unavailable` names them (an activation's socket, admissions still deferred), so they do
+/// not count as a ready alternative when deciding a choked peer's cooldown.
+#[allow(clippy::too_many_arguments)] // terminal pool path already threads the shared state
+pub(super) async fn handle_pool_peer_loss_with(
+    peer_id: u64,
+    reason: PeerLossReason,
+    peers: &mut BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+    chunks_per_piece: u16,
+    candidates: &mut SessionCandidates,
+    loss_count: &mut usize,
+    peer_count: &AtomicU32,
+    unavailable: impl Fn(SocketAddrV4) -> bool,
 ) -> bool {
     let lost_producer = peers.get(&peer_id).is_some_and(|peer| peer.produced_output);
     let choked_zero_output = !lost_producer
@@ -777,7 +807,7 @@ pub(super) async fn handle_pool_peer_loss(
         );
         if choked_zero_output {
             let now = Instant::now();
-            let active = |addr| peers.values().any(|peer| peer.addr == addr);
+            let active = |addr| unavailable(addr) || peers.values().any(|peer| peer.addr == addr);
             if candidates.has_ready_alternative(lost, now, active) {
                 candidates.cool_down_choked(lost, now + reconnect::CHOKED_DROP_COOLDOWN);
             }

@@ -3420,6 +3420,44 @@ fn prefetch_floor_stays_armed_until_a_media_byte_is_emitted() {
 }
 
 #[tokio::test]
+async fn a_candidate_the_pool_cannot_dial_yet_is_no_reason_to_cool_down_a_choked_peer() {
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
+    let addr1 = SocketAddrV4::new([198, 51, 100, 1].into(), 8622);
+    let addr2 = SocketAddrV4::new([198, 51, 100, 2].into(), 8622);
+    let deferred = SocketAddrV4::new([198, 51, 100, 3].into(), 8622);
+    let (peer1, _rx1) = test_pool_peer(addr1);
+    let (peer2, _rx2) = test_pool_peer(addr2);
+    let mut peers = BTreeMap::from([(1, peer1), (2, peer2)]);
+    c.register_active_peer(1, addr1, live_pos(7, 10));
+    c.register_active_peer(2, addr2, live_pos(7, 10));
+    c.set_peer_unchoked(2, true);
+    let mut candidates = SessionCandidates::default();
+    for addr in [addr1, addr2, deferred] {
+        candidates.learn(addr, CandidateKind::Pex);
+    }
+    let mut loss_count = 0;
+    let peer_count = AtomicU32::new(2);
+    // The only other candidate is an admission still deferred (or an activation's socket).
+    handle_pool_peer_loss_with(
+        1,
+        PeerLossReason::WorkerClosed,
+        &mut peers,
+        &mut c,
+        1,
+        &mut candidates,
+        &mut loss_count,
+        &peer_count,
+        |addr| addr == deferred,
+    )
+    .await;
+    let (_, retry_at) = candidates.failure_snapshot(addr1).unwrap();
+    assert!(
+        retry_at < Instant::now() + reconnect::CHOKED_DROP_COOLDOWN / 2,
+        "only the ordinary failure backoff applies"
+    );
+}
+
+#[tokio::test]
 async fn choked_zero_output_drop_receives_cooldown_surviving_productive_output() {
     let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
     let addr1 = SocketAddrV4::new([198, 51, 100, 1].into(), 8622);

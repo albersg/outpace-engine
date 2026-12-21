@@ -43,6 +43,9 @@ struct Candidate {
     /// `held_until` comes from [`SessionCandidates::cool_down_choked`] alone, so refill may
     /// lift it when nothing else is left to dial.
     choked_hold: bool,
+    /// End of the ordinary failure backoff set by [`SessionCandidates::failed`], kept apart
+    /// from the holds so releasing a choked hold cannot cut it short.
+    backoff_until: Option<Instant>,
     /// How the address was first learned. Reported only (#700): later upgrades of `kind`
     /// and the source-announce limit never change it, and it never ranks the peer.
     origin: super::PeerSource,
@@ -139,6 +142,7 @@ impl SessionCandidates {
             rejected_until,
             held_until: None,
             choked_hold: false,
+            backoff_until: None,
             origin,
         });
     }
@@ -327,7 +331,8 @@ impl SessionCandidates {
             if c.choked_hold && c.held_until.is_some_and(|until| until > now) {
                 c.held_until = None;
                 c.choked_hold = false;
-                c.retry_after(now);
+                // Only the hold goes: a failure backoff still running stays.
+                c.retry_after(c.backoff_until.map_or(now, |until| until.max(now)));
                 released = true;
             }
         }
@@ -384,9 +389,10 @@ impl SessionCandidates {
             } else {
                 8
             };
-            c.retry_after(
-                now + Duration::from_secs((1u64 << c.failures.saturating_sub(1).min(3)).min(cap)),
-            );
+            let until =
+                now + Duration::from_secs((1u64 << c.failures.saturating_sub(1).min(3)).min(cap));
+            c.backoff_until = Some(until);
+            c.retry_after(until);
         }
     }
 
@@ -418,6 +424,7 @@ impl SessionCandidates {
         }
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
             c.failures = 0;
+            c.backoff_until = None;
             c.retry_after(Instant::now());
         }
     }
@@ -786,6 +793,22 @@ mod private_policy_tests {
         candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
         candidates.cool_down(a, now + Duration::from_secs(10));
         assert!(!candidates.release_choked_holds(now));
+    }
+
+    #[test]
+    fn releasing_a_choked_hold_keeps_the_failure_backoff() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        let now = Instant::now();
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        candidates.failed(a, now);
+        assert!(candidates.release_choked_holds(now));
+        assert!(
+            candidates.eligible(now).is_empty(),
+            "the one-second failure backoff still runs"
+        );
+        assert_eq!(candidates.eligible(now + Duration::from_secs(1)), vec![a]);
     }
 
     #[test]

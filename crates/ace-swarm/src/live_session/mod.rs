@@ -528,6 +528,11 @@ async fn follow_live_session_inner(
             }
         }
         drain_discovery(rediscovery, &mut candidates);
+        // With no pool left, a choked peer's cooldown has no alternative to wait for once
+        // nothing else is ready to dial: lift it, as refill does inside a pool.
+        if candidates.eligible(Instant::now()).is_empty() {
+            candidates.release_choked_holds(Instant::now());
+        }
         let ready = candidates.eligible(Instant::now());
         let known_before_round: HashSet<SocketAddrV4> = candidates.all().into_iter().collect();
         let (sources, pex) = candidates.learned_counts();
@@ -564,6 +569,11 @@ async fn follow_live_session_inner(
                 .any(|addr| !known_before_round.contains(addr))
             {
                 continue;
+            }
+            // A failed round leaves its candidates backing off; a choked peer's hold must not
+            // outlast them when it is all that is left.
+            if newly_ready.is_empty() {
+                candidates.release_choked_holds(Instant::now());
             }
             let delay = candidates
                 .retry_delay(Instant::now())
