@@ -336,7 +336,9 @@ impl SessionCandidates {
     /// [`Self::release_choked_holds`] when no other candidate is left to dial.
     pub(super) fn cool_down_choked(&mut self, addr: SocketAddrV4, until: Instant) {
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
-            c.choked_hold = c.held_until.is_none_or(|old| old <= until);
+            // A longer hold already there keeps the flag only if it is a choked hold too: a
+            // live-edge cooldown clears it and is never lifted early.
+            c.choked_hold = c.held_until.is_none_or(|old| old <= until || c.choked_hold);
             c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
             c.retry_after(c.retry_at);
         }
@@ -873,6 +875,18 @@ mod private_policy_tests {
         assert!(candidates.release_choked_holds(now));
         assert!(candidates.eligible(now + Duration::from_secs(9)).is_empty());
         assert_eq!(candidates.eligible(now + Duration::from_secs(10)), vec![a]);
+    }
+
+    #[test]
+    fn a_shorter_choked_hold_over_a_longer_one_stays_releasable() {
+        let a: SocketAddrV4 = "198.51.100.1:8622".parse().unwrap();
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(a, CandidateKind::Pex);
+        let now = Instant::now();
+        candidates.cool_down_choked(a, now + CHOKED_DROP_COOLDOWN);
+        candidates.cool_down_choked(a, now + Duration::from_secs(1));
+        assert!(candidates.release_choked_holds(now));
+        assert_eq!(candidates.eligible(now), vec![a]);
     }
 
     #[test]
