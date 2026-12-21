@@ -15,6 +15,20 @@ pub(super) const REJECTED_PEER_COOLDOWN: Duration = Duration::from_secs(120);
 /// concurrently rejected peers, the one whose cooldown ends first is forgotten.
 const MAX_REJECTIONS: usize = 64;
 
+/// Whether a gossip referral (`id=12` PEX or `id=36` source announce) of `target` from
+/// `sender` may be learned. Globally routable senders may only refer globally routable
+/// destinations, preventing public peers from steering reconnects toward loopback,
+/// private, link-local, CGNAT, or other non-global addresses. Non-global senders keep
+/// non-global targets so local and LAN deployments continue to work: a loopback or LAN
+/// peer is trusted to refer other local addresses.
+pub(super) fn referral_allowed(sender: SocketAddrV4, target: SocketAddrV4) -> bool {
+    if super::warm_peers::endpoint_allowed(sender, false) {
+        super::warm_peers::endpoint_allowed(target, false)
+    } else {
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CandidateKind {
     Source,
@@ -77,7 +91,8 @@ impl SessionCandidates {
         &self.policy
     }
 
-    pub(super) fn learn(&mut self, addr: SocketAddrV4, mut kind: CandidateKind) {
+    /// Remember `addr`. Returns whether it was not known before and is now stored.
+    pub(super) fn learn(&mut self, addr: SocketAddrV4, mut kind: CandidateKind) -> bool {
         let origin = match kind {
             CandidateKind::Source => super::PeerSource::SourceAnnounce,
             CandidateKind::Pex => super::PeerSource::Pex,
@@ -89,7 +104,7 @@ impl SessionCandidates {
             || addr.ip().is_multicast()
             || addr.ip().is_broadcast()
         {
-            return;
+            return false;
         }
         if kind == CandidateKind::Source
             && self
@@ -104,7 +119,7 @@ impl SessionCandidates {
         }
         if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
             candidate.kind = candidate.kind.min(kind);
-            return; // Repeated gossip must not reset a failed connection's cooldown.
+            return false; // Repeated gossip must not reset a failed connection's cooldown.
         }
         if self.entries.len() == MAX_CANDIDATES {
             // A strictly lower-priority kind is evicted first. When every slot is the
@@ -112,7 +127,7 @@ impl SessionCandidates {
             // (#734). An active rejection or explicit cooldown is not that entry.
             let now = Instant::now();
             let Some(index) = self.eviction_index(kind, addr, now) else {
-                return;
+                return false;
             };
             self.entries.remove(index);
         }
@@ -134,6 +149,7 @@ impl SessionCandidates {
             held_until: None,
             origin,
         });
+        true
     }
 
     /// Who loses a slot at [`MAX_CANDIDATES`]. Lower priority wins; otherwise the failed
@@ -690,6 +706,52 @@ mod tests {
             );
             assert!(held.failure_snapshot(addr(1)).is_some());
         }
+    }
+
+    #[test]
+    fn referral_allowed_blocks_non_global_targets_from_global_senders_only() {
+        let global_sender: SocketAddrV4 = "93.184.216.34:8621".parse().unwrap();
+        for rejected in [
+            "127.0.0.1:8642",
+            "192.168.1.5:8621",
+            "10.0.0.5:8621",
+            "172.16.0.1:8621",
+            "100.64.0.1:8621",
+            "169.254.1.1:8621",
+            "198.18.0.1:8621",
+            "0.0.0.1:8621",
+            "240.0.0.1:8621",
+            "224.0.0.1:8621",
+            "255.255.255.255:8621",
+            "198.51.100.1:8621",
+            "192.0.0.8:8621",
+            "192.88.99.1:8621",
+            "8.8.8.8:0",
+        ] {
+            assert!(
+                !referral_allowed(global_sender, rejected.parse().unwrap()),
+                "global sender must not refer {rejected}"
+            );
+        }
+        for accepted in ["8.8.8.8:8621", "1.2.3.4:8621"] {
+            assert!(referral_allowed(global_sender, accepted.parse().unwrap()));
+        }
+        for local_sender in ["127.0.0.1:8621", "10.0.0.2:8621", "192.168.1.2:8621"] {
+            let sender = local_sender.parse().unwrap();
+            assert!(referral_allowed(sender, "127.0.0.1:8642".parse().unwrap()));
+            assert!(referral_allowed(sender, "10.0.0.9:8621".parse().unwrap()));
+            assert!(referral_allowed(sender, "8.8.8.8:8621".parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn learn_returns_true_only_when_newly_stored() {
+        let mut candidates = SessionCandidates::default();
+        let target: SocketAddrV4 = "1.2.3.4:8621".parse().unwrap();
+        assert!(!candidates.learn(addr(0), CandidateKind::Source));
+        assert!(candidates.learn(target, CandidateKind::Source));
+        assert!(!candidates.learn(target, CandidateKind::Source));
+        assert!(!candidates.learn(target, CandidateKind::Pex));
     }
 }
 
