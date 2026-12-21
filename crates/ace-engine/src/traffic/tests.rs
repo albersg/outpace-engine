@@ -376,6 +376,10 @@ fn repeated_broadcast_deletes_without_reads_keep_only_unfinished_coordinators() 
             traffic.lock().lingering.len() <= 1,
             "finished coordinators are dropped at the next retirement"
         );
+        assert!(
+            traffic.lock().coordinators.len() <= 1,
+            "and so are the cursors of coordinators that are gone"
+        );
     }
     let report = read(&traffic, &[]);
     assert_eq!(report.broadcast.uploaded, 8 * 110);
@@ -408,5 +412,29 @@ fn a_retired_session_counts_inbound_bytes_until_its_coordinator_finishes() {
     let report = read(&traffic, &[]);
     assert_eq!(report.seeding.uploaded, 2_700);
     assert_eq!(report.played.uploaded, 0);
+    assert!(traffic.lock().lingering.is_empty(), "finished");
+}
+
+#[test]
+fn a_retirement_without_a_final_sample_still_counts_its_coordinators_last_bytes() {
+    let seeds = SeedRegistry::new();
+    let key = [9u8; 20];
+    let lease = seeds.lease_store(key, || PieceStore::new(4, 4, 1024)).1;
+    let coordinator = seeds.coordinator_for(&key, 4).unwrap();
+    let traffic = Arc::new(EngineTraffic::default());
+    traffic.attach(seeds.clone(), None);
+    let support = Arc::new(Fake::default());
+    support.seeding.set(true);
+    support.seed_key.set(Some(key));
+    let (peer, _choke) = coordinator.join();
+    let sent = coordinator.track(peer, [192, 0, 2, 1]);
+    sent.fetch_add(2_000, Ordering::Relaxed);
+    let retirement = traffic.begin_retire(support.clone(), TrafficKind::Seeding);
+    drop(lease);
+    // The source's counters could not be read, but the coordinator was captured.
+    retirement.finish(None, std::iter::empty::<&Fake>());
+    sent.fetch_add(700, Ordering::Relaxed);
+    coordinator.leave(peer);
+    assert_eq!(read(&traffic, &[]).seeding.uploaded, 2_700);
     assert!(traffic.lock().lingering.is_empty(), "finished");
 }

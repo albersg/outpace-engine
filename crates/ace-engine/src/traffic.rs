@@ -218,6 +218,9 @@ impl State {
                 self.add(kind, 0, delta(last, total));
             }
         }
+        // Cursors of coordinators that are gone now would only lengthen later searches.
+        self.coordinators
+            .retain(|(coordinator, _)| coordinator.strong_count() > 0);
     }
 
     /// Mark `total` of `coordinator`'s bytes as counted.
@@ -344,12 +347,14 @@ impl State {
                         sample.downloaded,
                         sample.uploaded,
                     );
-                    let coordinator = leaving.coordinator.clone().or_else(|| {
-                        let key = sample.seed_key?;
-                        seeds?.leech_coordinators(&[key]).pop().flatten()
-                    });
-                    extra = coordinator.map(|coordinator| (coordinator, leaving.kind));
                 }
+                // The coordinator captured while the lease held lingers even without a final
+                // sample, so the bytes its peers are still sent are counted.
+                let coordinator = leaving.coordinator.clone().or_else(|| {
+                    let key = leaving.sample?.seed_key?;
+                    seeds?.leech_coordinators(&[key]).pop().flatten()
+                });
+                extra = coordinator.map(|coordinator| (coordinator, leaving.kind));
             }
         }
         self.account_coordinators(seeds, &seed_keys, extra);
