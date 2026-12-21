@@ -832,10 +832,13 @@ service on the LAN and tell one to play a live stream. The user guide is the
   cached for 60 seconds; `?refresh=1` or `?refresh=true` searches again. The response is
   `{"targets":[...],"age_secs":N}`.
 - `POST /cast/targets/<target>/play` requires `Content-Type: application/json` and the body
-  `{"network":"ace","id":"<id>"}`, where `id` takes the same forms as `/streams/ace/<id>`
+  `{"network":"ace","id":"<id>"}`, where `id` takes the same forms as `/streams/ace/<id>`,
+  including a `key:` name written with `~` or `/` before its label, whose label may contain `.`
   (an optional `.ts` suffix is stripped). It holds a viewer on the shared live session while the
   renderer is told about it, then returns `target`, `network`, the canonical `id` and the
-  stream `url`. Each `play` mints a new random `/cast/s/<token>.ts` URL; `stop`, a `play` that
+  stream `url`. The renderer sequence runs in its own task: a client that disconnects before
+  the answer does not cut it short, so the cast either ends up playing or is cleaned up as a
+  failed `play` (cast removed, best-effort `Stop`). Each `play` mints a new random `/cast/s/<token>.ts` URL; `stop`, a `play` that
   fails while controlling the renderer, and a successful `play` to the same renderer retire the
   old one and end any response still open. A `play` rejected before that (validation `400`s,
   an unknown target, or a stream that cannot start) returns its error and leaves the current

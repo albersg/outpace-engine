@@ -67,6 +67,10 @@ while a `play` is still talking to the same TV waits for it to finish, then stop
 can take several seconds. The TV fetches the stream like any other player: it shares the
 running session with your other viewers and counts as one of the stream's clients.
 
+(edge) `play` finishes talking to the TV even if your client gives up or disconnects
+before the answer. The TV then either plays the stream, and `status` shows the cast, or the
+failed cast is removed as described next.
+
 If `play` fails after the TV may already have acted on it, for example when the TV doesn't
 answer in time or drops the connection, Outpace sends the TV one `Stop` before it reports the
 error, which can add up to 5 seconds. A TV that refuses the stream URL itself (a UPnP error
@@ -87,7 +91,10 @@ All bodies are JSON. Every route answers `404` when `OUTPACE_ENABLE_CAST` is off
 | `GET /cast/s/{token}.ts` | The stream URL handed to the renderer. Each `play` makes a new random token. `stop`, a failed `play` and a new `play` to the same TV retire it, which also ends a response the TV still has open. You don't call this yourself. |
 
 The `id` in `play` takes the same forms as `/streams/ace/<id>`: a bare 40-hex content id,
-`cid:<content id>` or `ih:<infohash>`.
+`cid:<content id>` or `ih:<infohash>`. (edge) It also takes a
+[key name](Broadcasting#key-names), `key:<public key>~<label>` or `key:<public key>/<label>`,
+including a label with dots such as `live.hd`. As on `/streams/ace/<id>`, a trailing `.ts` is
+dropped, so a label that itself ends in `.ts` needs a second `.ts`.
 
 `GET /cast/targets`:
 
