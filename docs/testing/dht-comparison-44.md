@@ -153,8 +153,9 @@ because the boundary admits no unsolicited inbound traffic.
 Ending the process does not prove that either library's actor has joined.
 
 **Announce semantics.**
-- The custom `dht_announce_peer` announces to the first 8 nodes that return a token, in
-  walk order. It reports sends, not acceptance.
+- The custom `dht_announce_peer` announced to the first 8 nodes that returned a token, in
+  walk order, when this comparison ran. Since #738 it lets the walk converge and announces
+  to the 8 closest token holders by XOR distance. It reports sends, not acceptance.
 - Both libraries announce to the up-to-20 closest responding nodes from a completed
   query, and support the implied-port flag. This is the more faithful BEP-5 behavior,
   and a useful reference for improving the custom announce.
