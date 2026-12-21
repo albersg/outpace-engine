@@ -613,10 +613,19 @@ fn replay_capture() {
     }
 }
 
-/// Audio and video packets without their continuity counters.
+/// All packets without their continuity counters. Program tables in a row count once per
+/// kind, because those before a copy can get out ahead of it.
 fn uncounted(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut packets: Vec<_> = media(bytes).into_iter().map(<[u8]>::to_vec).collect();
-    packets.iter_mut().for_each(|p| p[3] &= 0xf0);
+    let mut packets: Vec<Vec<u8>> = vec![];
+    for packet in bytes.chunks(PKT) {
+        let mut packet = packet.to_vec();
+        packet[3] &= 0xf0;
+        let is_table = |p: &[u8]| ![VIDEO, AUDIO].contains(&ts_pid(p));
+        let mut row = packets.iter().rev().take_while(|p| is_table(p));
+        if !is_table(&packet) || row.all(|p| *p != packet) {
+            packets.push(packet);
+        }
+    }
     packets
 }
 
