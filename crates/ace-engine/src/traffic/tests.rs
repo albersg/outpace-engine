@@ -643,3 +643,61 @@ fn a_late_session_retirement_leaves_a_retired_broadcasts_bytes_to_the_broadcast(
     assert_eq!(report.broadcast.uploaded, 700);
     assert_eq!(report.played.uploaded, 0);
 }
+
+#[test]
+fn a_read_that_saw_a_broadcast_before_it_retired_keeps_its_lingering_coordinator() {
+    let seeds = SeedRegistry::new();
+    let (ih, cid) = ([9u8; 20], [8u8; 20]);
+    let lease = seeds
+        .lease_broadcast(ih, cid, vec![9], || PieceStore::new(4, 4, 1024))
+        .1;
+    let _leech = seeds.lease_store(ih, || PieceStore::new(4, 4, 1024)).1;
+    let coordinator = seeds.coordinator_for(&ih, 4).unwrap();
+    let traffic = EngineTraffic::default();
+    traffic.attach(seeds.clone(), None);
+    let broadcast = Arc::new(BroadcastTraffic::default());
+    // A reader collected the running broadcast before it retired.
+    let stale = [([ih, cid], broadcast.clone())];
+    let coordinators = traffic.broadcast_coordinators(&[ih, cid]);
+    let (peer, _choke) = coordinator.join();
+    let sent = coordinator.track(peer, [192, 0, 2, 1]);
+    sent.fetch_add(400, Ordering::Relaxed);
+    drop(lease);
+    traffic.retire_broadcast(&coordinators, &broadcast);
+    let none: [&Fake; 0] = [];
+    traffic.read_with(none, &stale, Instant::now());
+    sent.fetch_add(300, Ordering::Relaxed);
+    assert_eq!(read(&traffic, &[]).broadcast.uploaded, 700);
+}
+
+#[test]
+fn a_late_session_retirement_does_not_recount_a_finished_broadcast_coordinator() {
+    let seeds = SeedRegistry::new();
+    let (key, cid) = ([9u8; 20], [8u8; 20]);
+    let lease = seeds.lease_store(key, || PieceStore::new(4, 4, 1024)).1;
+    let _coordinator = seeds.coordinator_for(&key, 4).unwrap();
+    let traffic = Arc::new(EngineTraffic::default());
+    traffic.attach(seeds.clone(), None);
+    let played = Arc::new(Fake::default());
+    played.seed_key.set(Some(key));
+    let retirement = traffic.begin_retire(played.clone(), TrafficKind::Played);
+    let broadcast_lease = seeds
+        .lease_broadcast(key, cid, vec![9], || PieceStore::new(4, 4, 1024))
+        .1;
+    drop(lease);
+    let coordinator = seeds.coordinator_for(&key, 4).unwrap();
+    let broadcast = BroadcastTraffic::default();
+    let coordinators = traffic.broadcast_coordinators(&[key, cid]);
+    let (peer, _choke) = coordinator.join();
+    let sent = coordinator.track(peer, [192, 0, 2, 1]);
+    sent.fetch_add(500, Ordering::Relaxed);
+    // Its last peer leaves before the broadcast is deleted: the coordinator is finished.
+    drop(broadcast_lease);
+    coordinator.leave(peer);
+    traffic.retire_broadcast(&coordinators, &broadcast);
+    retirement.finish(played.traffic_sample(), std::iter::empty::<&Fake>());
+    let report = read(&traffic, &[]);
+    assert_eq!(report.broadcast.uploaded, 500);
+    assert_eq!(report.played.uploaded, 0);
+    assert_eq!(report.total.uploaded, 500);
+}

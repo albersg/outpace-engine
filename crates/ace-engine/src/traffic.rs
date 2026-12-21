@@ -469,9 +469,17 @@ impl EngineTraffic {
         let mut state = self.lock();
         let served: Vec<Vec<Arc<ServeCoordinator>>> = sources
             .map(|sources| {
+                // A broadcast that retired since `broadcasts` was collected counts nothing here
+                // and must not take its lingering coordinators away from the lingering list.
                 broadcasts
                     .iter()
-                    .map(|(keys, _)| sources.seeds.coordinators(keys))
+                    .map(|(keys, traffic)| {
+                        if traffic.cursor.retired.load(Ordering::Relaxed) {
+                            Vec::new()
+                        } else {
+                            sources.seeds.coordinators(keys)
+                        }
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -597,8 +605,10 @@ impl EngineTraffic {
             state.settle_finished_lingering();
             if first {
                 for (coordinator, (finished, total)) in coordinators.iter().zip(read) {
+                    // Counted up to `total` even when finished, so a session retirement that
+                    // still holds the coordinator does not count the same bytes again.
+                    state.set_coordinator_cursor(coordinator, total);
                     if !finished {
-                        state.set_coordinator_cursor(coordinator, total);
                         state.linger(coordinator, TrafficKind::Broadcast);
                     }
                 }
