@@ -223,6 +223,10 @@ fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
             kept.extend_from_slice(&pending[range.clone()]);
             last = range.end;
         }
+        if let Some(at) = output.marked {
+            assert!(at.is_multiple_of(TS_PACKET_LEN));
+            kept[at + 5] |= 0x80;
+        }
         assert_eq!(kept, output.bytes);
         if let Some(at) = output.rejoined {
             assert!(jump.is_some_and(|jump| index >= jump));

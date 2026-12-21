@@ -49,12 +49,26 @@ impl Source {
             let packets = if n % 25 == 0 { 20 } else { 5 };
             for i in 0..packets {
                 let head = if i == 0 { pes(0xe0, dts) } else { vec![] };
+                if i == 0 && n % 2 == 0 {
+                    let head = [&pcr(dts)[..], &head].concat();
+                    out.extend(self.packet(2, VIDEO, true, &head, n * 64 + 10));
+                    let start = out.len() - PKT;
+                    out[start + 3] |= 0x20;
+                    continue;
+                }
                 out.extend(self.packet(2, VIDEO, i == 0, &head, n * 64 + i + 10));
             }
             out.extend(self.packet(3, AUDIO, true, &pes(0xc0, dts), n * 64 + 60));
         }
         out
     }
+}
+
+/// An adaptation field with a program clock reference.
+fn pcr(dts: u64) -> [u8; 8] {
+    let t = dts & ((1 << 33) - 1);
+    let [a, b, c, d] = ((t >> 1) as u32).to_be_bytes();
+    [7, 0x10, a, b, c, d, (t as u8) << 7 | 0x7e, 0]
 }
 
 fn pes(id: u8, dts: u64) -> Vec<u8> {
@@ -217,6 +231,95 @@ fn a_clock_restart_with_new_video_passes_through() {
         );
         assert!(got.skipped.is_empty());
     }
+}
+
+/// Clear the marks the filter puts on a restarted clock, and return where they were.
+fn unmark(bytes: &mut [u8], source: &[u8]) -> Vec<usize> {
+    let mut marked = vec![];
+    for (i, (got, want)) in bytes.chunks_mut(PKT).zip(source.chunks(PKT)).enumerate() {
+        if has_pcr(got) && got[5] != want[5] {
+            assert_eq!(got[5], want[5] | 0x80);
+            got[5] = want[5];
+            marked.push(i);
+        }
+    }
+    marked
+}
+
+#[test]
+fn a_repeat_on_a_restarted_clock_is_left_out_and_goes_on_at_the_cut() {
+    // The new clock is far back, near, or so far back that it wraps to look ahead.
+    for old in [2_000 * 90_000, 0, 15 * 3_600 * 90_000] {
+        for within in [0, 52] {
+            let a = Source::new(1).frames(0..1000, old);
+            let cut = key(750) + 40 * PKT + within;
+            // Sent again from frame 500, whose time is now 0.
+            let b = Source::new(1).frames(0..1000, (1 << 33) - 500 * FRAME);
+            let raw = [&a[..cut], &b[key(500)..]].concat();
+            for chunk in [1 << 20, 7_777, PKT * 3] {
+                if within == 0 && chunk == PKT * 3 {
+                    // Tables read before the frame that goes back get out ahead of it.
+                    continue;
+                }
+                let mut got = run_at(&raw, chunk, |_| Duration::ZERO);
+                let cut = cut / PKT * PKT;
+                let want = [&a[..cut], &aligned(&b)[cut..]].concat();
+                let marked = unmark(&mut got.bytes, &want);
+                assert_same(&got.bytes, &want);
+                assert!(got.gaps.is_empty(), "no wait for a keyframe");
+                assert_eq!(got.skipped.len(), 1);
+                assert_eq!(marked.len(), 1, "the new clock is announced once");
+                assert!((0..12).contains(&(marked[0] - cut / PKT)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repeat_on_a_restarted_clock_is_left_out_every_time_it_is_sent() {
+    // As recorded: the copy itself is sent twice, and later the new clock goes back to
+    // video that was only shown on the old one.
+    let a = Source::new(1).frames(0..1000, 2_000 * 90_000);
+    let b = Source::new(1).frames(0..1000, (1 << 33) - 500 * FRAME);
+    let (cut, short) = (key(750) + 40 * PKT, key(725) + 9 * PKT + 24);
+    let raw = [
+        &a[..cut],
+        &b[key(500)..short],
+        &b[key(500)..key(775)],
+        &b[key(600)..],
+    ]
+    .concat();
+    let mut got = run(&raw);
+    let want = [&a[..cut], &aligned(&b)[cut..]].concat();
+    assert_eq!(unmark(&mut got.bytes, &want).len(), 1);
+    assert_same(&got.bytes, &want);
+    assert!(got.gaps.is_empty());
+    assert_eq!(got.skipped.len(), 2);
+}
+
+#[test]
+fn a_restarted_clock_after_a_still_picture_passes_through() {
+    // Every group of pictures is the same, so the first frame says nothing about a repeat.
+    let still = |groups: u64, from: u64| {
+        let groups = (0..groups).map(|g| Source::new(1).frames(0..25, from + g * 25 * FRAME));
+        groups.collect::<Vec<_>>().concat()
+    };
+    let raw = [still(10, 2_000 * 90_000), still(10, 0)].concat();
+    let got = run(&raw);
+    assert_same(&got.bytes, &aligned(&raw));
+    assert!(got.skipped.is_empty());
+}
+
+#[test]
+fn new_video_after_a_partial_copy_on_a_restarted_clock_is_kept() {
+    let a = Source::new(1).frames(0..750, 2_000 * 90_000);
+    let copy = Source::new(1).frames(0..600, (1 << 33) - 500 * FRAME);
+    let b = Source::new(2).frames(100..400, 0);
+    let raw = [&a[..], &copy[key(500)..], &b].concat();
+    let got = run(&raw);
+    assert_same(&got.bytes, &aligned(&[&a[..], &b].concat()));
+    assert_eq!(got.gaps, vec![a.len()]);
+    assert_eq!(got.skipped.len(), 1);
 }
 
 #[test]
@@ -608,5 +711,26 @@ fn random_jumps_into_the_copy_rejoin_where_the_output_stopped() {
         let label = format!("round {round}: stopped {stopped} landed {landed} chunk {chunk}");
         assert_eq!(rejoined, 1, "{label}");
         assert!(media(&got).starts_with(&want), "{label}");
+    }
+}
+
+#[test]
+fn every_cut_position_is_seamless_on_a_restarted_clock() {
+    let a = Source::new(1).frames(0..450, 2_000 * 90_000);
+    let b = Source::new(1).frames(0..450, (1 << 33) - 100 * FRAME);
+    let first = key(325);
+    for packet in 0..(key(350) - first) / PKT {
+        let at = first + packet * PKT;
+        let raw = [&a[..at + packet * 37 % PKT], &b[key(100)..]].concat();
+        let mut got = run(&raw);
+        let want = [&a[..at], &aligned(&b)[at..]].concat();
+        unmark(&mut got.bytes, &want);
+        assert_eq!(got.bytes.len(), want.len(), "packet {packet}");
+        // A cut frame may keep its old timestamp or program tables.
+        let media = |bytes: &[u8]| -> Vec<Vec<u8>> {
+            media(bytes).iter().map(|p| p[60..].to_vec()).collect()
+        };
+        assert!(media(&got.bytes) == media(&want), "packet {packet}");
+        assert!(got.gaps.is_empty() && got.skipped.len() == 1);
     }
 }

@@ -11,6 +11,11 @@
 //! a time until the packets that preceded the cut come by again, and the stream goes on
 //! where the copy gets past them. Whatever cannot be shown to be a copy passes through.
 //!
+//! An emitter may also restart its clock and send the same media with new timestamps (#853),
+//! so frames are compared without theirs. When the clock jumps to a frame whose media was sent
+//! exactly once lately, what is remembered moves to the new clock and the copy is followed as
+//! above. The first program clock reference after it is marked as a discontinuity.
+//!
 //! Nothing is held back while the clock advances. One frame is held while a copy is being
 //! checked, and the packets around a loss until the next video frame starts, because
 //! emitters cut inside a packet and that is how a repeat usually begins.
@@ -44,6 +49,7 @@ const SENT: usize = 1024;
 /// Packets in a row that identify a place among them.
 const MATCH: usize = 8;
 const CLOCK_BITS: u32 = 33;
+const CLOCK_MASK: u64 = (1 << CLOCK_BITS) - 1;
 
 /// A repeat that was left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +76,9 @@ pub struct RepeatOutput {
     /// Where `bytes` goes on exactly from what was forwarded before the last
     /// [`reset`](RepeatFilter::reset), because the copy led back there.
     pub rejoined: Option<usize>,
+    /// Offset in `bytes` of a packet that got the discontinuity indicator, because its clock
+    /// reference is the first one after a copy on a restarted clock.
+    pub marked: Option<usize>,
 }
 
 impl RepeatOutput {
@@ -128,6 +137,8 @@ enum Expect {
     New,
     /// Held: a copy if the whole frame hashes to this.
     Copy(u64),
+    /// Held: the clock jumped here, and only the media can tell whether it was sent before.
+    Restart,
     /// Held: part of a copy, but what was sent before is damaged and cannot be compared.
     Damaged,
     /// Held: the frame that was cut. Only the copy has all of it.
@@ -170,6 +181,8 @@ struct Behind {
     /// Part of the frame that was cut has come by again.
     in_cut: bool,
     looping: bool,
+    /// The copy has a new clock, and `cut` was moved to it.
+    restarted: bool,
 }
 
 /// Hashes of the latest elementary-stream packets.
@@ -229,6 +242,8 @@ pub struct RepeatFilter {
     sent: Sent,
     /// No frame was forwarded since the last [`reset`](Self::reset).
     interrupted: bool,
+    /// The next clock reference forwarded is the first one of a restarted clock.
+    mark_clock: bool,
     /// End of the last elementary-stream packet, in the undecided data.
     stream_end: usize,
     video_pid: Option<u16>,
@@ -307,7 +322,10 @@ impl RepeatFilter {
             data.extend_from_slice(&input);
             data
         };
-        let mut out = RepeatOutput::default();
+        let mut out = RepeatOutput {
+            marked: self.mark_clock.then_some(0),
+            ..RepeatOutput::default()
+        };
         let mut losses = losses.into_iter().peekable();
         let mut at = base;
         loop {
@@ -360,6 +378,18 @@ impl RepeatFilter {
                 bytes
             }
         };
+        if let Some(from) = out.marked.take() {
+            let packets = out.bytes[from..]
+                .as_chunks_mut::<TS_PACKET_LEN>()
+                .0
+                .iter_mut();
+            if let Some((i, packet)) = packets.enumerate().find(|(_, packet)| has_pcr(&packet[..]))
+            {
+                packet[5] |= 0x80;
+                out.marked = Some(from + i * TS_PACKET_LEN);
+            }
+            self.mark_clock = out.marked.is_none();
+        }
         out
     }
 
@@ -398,9 +428,13 @@ impl RepeatFilter {
             return;
         };
         let pid = ts_pid(packet);
+        let mut media = payload;
         if packet[1] & 0x40 != 0 {
             if let [0, 0, 1, id @ 0xbd..=0xfd, rest @ ..] = &packet[payload..] {
                 self.learn(pid, *id);
+                if let [_, _, 0x80..=0xbf, _, length, ..] = rest {
+                    media = TS_PACKET_LEN.min(payload + 9 + usize::from(*length));
+                }
                 // Video without a timestamp is checked together with the frame before it.
                 if let Some(dts) = decode_time(rest).filter(|_| self.video_pid == Some(pid)) {
                     self.frame(dts, at, now, out);
@@ -410,7 +444,7 @@ impl RepeatFilter {
         if !self.stream_pids[..self.stream_pid_count].contains(&pid) {
             return;
         }
-        let hash = packet_hash(packet);
+        let hash = packet_hash(packet, media);
         self.sent.push(hash);
         let before = std::mem::replace(&mut self.stream_end, at + TS_PACKET_LEN);
         if let Some(current) = self
@@ -482,8 +516,13 @@ impl RepeatFilter {
         };
         if gap || behind.forwarded {
             out.mark(0);
-        } else if exact && interrupted {
-            out.rejoined = Some(out.len());
+        } else {
+            if behind.restarted {
+                out.marked.get_or_insert(out.len());
+            }
+            if exact && interrupted {
+                out.rejoined = Some(out.len());
+            }
         }
         out.skipped.extend(behind.skipping);
     }
@@ -507,7 +546,10 @@ impl RepeatFilter {
     fn frame(&mut self, dts: u64, at: usize, now: Instant, out: &mut RepeatOutput) {
         self.finish_frame(at, now, out);
         let previous = self.last_dts.replace(dts);
-        let went_back = previous.is_some_and(|previous| clock_delta(previous, dts) < 0);
+        let went_back = previous.is_some_and(|previous| {
+            let step = clock_delta(previous, dts);
+            step < 0 || is_restart(step)
+        });
         let loss_cut = self.loss_cut.take();
         let undecided = self.behind.as_ref().is_some_and(|b| !b.forwarded);
         if went_back && !self.skipping() && !undecided {
@@ -524,6 +566,7 @@ impl RepeatFilter {
                 reached: None,
                 in_cut: false,
                 looping,
+                restarted: false,
             });
         }
         if self.behind.is_some() && !self.holding {
@@ -567,18 +610,16 @@ impl RepeatFilter {
             // A loss inside a copy already under way is the emitter stopping short.
             Expect::Copy(sent) if hash == Some(sent) || (hash.is_none() && self.skipping()) => {
                 // Program tables after it may belong to new video.
-                out.drop_to(self.stream_end, &mut self.losses);
-                if let Some(behind) = &mut self.behind {
-                    let back = clock_delta(current.dts, behind.cut.dts).max(0) as u64;
-                    let skipped = behind.skipping.get_or_insert(SkippedRepeat {
-                        frames: 0,
-                        duration: Duration::from_millis(back / 90),
-                    });
-                    self.repeating_since.get_or_insert(now);
-                    skipped.frames += 1;
-                }
+                self.leave_out(current.dts, now, out);
                 return;
             }
+            Expect::Copy(_) | Expect::Restart
+                if hash.is_some_and(|hash| self.follow_restart(current.dts, hash)) =>
+            {
+                self.leave_out(current.dts, now, out);
+                return;
+            }
+            Expect::Restart => self.forward_held(at, out),
             Expect::Copy(_) => {
                 self.forward_held(at, out);
                 if hash.is_some() {
@@ -588,6 +629,44 @@ impl RepeatFilter {
             }
         }
         self.remember(current.dts, hash);
+    }
+
+    /// Drop the held frame, which is a copy.
+    fn leave_out(&mut self, dts: u64, now: Instant, out: &mut RepeatOutput) {
+        out.drop_to(self.stream_end, &mut self.losses);
+        if let Some(behind) = &mut self.behind {
+            let back = clock_delta(dts, behind.cut.dts).max(0) as u64;
+            let skipped = behind.skipping.get_or_insert(SkippedRepeat {
+                frames: 0,
+                duration: Duration::from_millis(back / 90),
+            });
+            self.repeating_since.get_or_insert(now);
+            skipped.frames += 1;
+        }
+    }
+
+    /// Whether the frame the clock jumped to is a copy with other timestamps. If so, move what
+    /// is remembered to the new clock, so the rest of the copy is found by its time again.
+    fn follow_restart(&mut self, dts: u64, hash: u64) -> bool {
+        let Some(behind) = self.behind.as_mut().filter(|b| b.skipping.is_none()) else {
+            return false;
+        };
+        let cut = behind.cut.dts;
+        let mut same = self.frames.iter().filter(|frame| {
+            frame.hash == Some(hash) && (0..=MAX_BACK).contains(&clock_delta(frame.dts, cut))
+        });
+        // A still picture is encoded the same way every time, which proves nothing.
+        let (Some(sent), None) = (same.next(), same.next()) else {
+            return false;
+        };
+        let shift = dts.wrapping_sub(sent.dts);
+        let to_new_clock = |dts: &mut u64| *dts = dts.wrapping_add(shift) & CLOCK_MASK;
+        to_new_clock(&mut behind.cut.dts);
+        behind.restarted = true;
+        for frame in &mut self.frames {
+            to_new_clock(&mut frame.dts);
+        }
+        true
     }
 
     fn remember(&mut self, dts: u64, hash: Option<u64>) {
@@ -609,7 +688,15 @@ impl RepeatFilter {
         let ahead = clock_delta(behind.cut.dts, dts);
         let skipping = behind.skipping.is_some();
         let (damaged, in_cut) = (behind.damaged, behind.in_cut);
+        let unknown = if is_restart(ahead) && !skipping && !behind.forwarded && !behind.looping {
+            Expect::Restart
+        } else {
+            Expect::New
+        };
         if !(-MAX_BACK..=0).contains(&ahead) {
+            if unknown == Expect::Restart {
+                return unknown;
+            }
             if skipping {
                 out.drop_to(self.stream_end, &mut self.losses);
                 let near = (0..=MAX_STEP).contains(&ahead);
@@ -638,12 +725,24 @@ impl RepeatFilter {
         match sent {
             Some(Some(hash)) => Expect::Copy(hash),
             Some(None) if skipping => Expect::Damaged,
+            _ if unknown == Expect::Restart => unknown,
             _ => {
                 self.forward_held(at, out);
                 Expect::New
             }
         }
     }
+}
+
+/// Whether a clock step is too large for frames out of order or a gap in the stream. A clock
+/// restarted after more than half of its range looks like one that went ahead.
+fn is_restart(step: i64) -> bool {
+    !(-MAX_STEP..=MAX_BACK).contains(&step)
+}
+
+/// Whether an adaptation field carries a program clock reference.
+fn has_pcr(packet: &[u8]) -> bool {
+    packet[3] & 0x20 != 0 && packet[4] >= 7 && packet[5] & 0x10 != 0
 }
 
 /// Signed distance between two 33-bit clock values.
@@ -681,18 +780,34 @@ fn mix(a: u64, b: u64) -> u64 {
     (wide as u64) ^ (wide >> 64) as u64
 }
 
-/// Hash of a packet except its continuity counter. The input is signed by the emitter, so
-/// this only has to separate different media, not resist crafted collisions.
-fn packet_hash(packet: &[u8]) -> u64 {
-    let head = [packet[1], packet[2], packet[3] & 0xf0, 0];
-    let mut hash = u64::from(u32::from_le_bytes(head));
-    let (pairs, rest) = packet[4..].as_chunks::<16>();
+/// Hash of what a packet carries from `media` on. Its continuity counter, adaptation field and
+/// PES header are left out: a copy on a restarted clock differs in those. The input is signed
+/// by the emitter, so this only has to separate different media, not resist crafted collisions.
+fn packet_hash(packet: &[u8], media: usize) -> u64 {
+    let head = [packet[1], packet[2], packet[3] & 0xc0, media as u8];
+    let head = u64::from(u32::from_le_bytes(head));
+    // Most packets are all media, and a known length saves time on them.
+    match packet[4..].first_chunk::<{ TS_PACKET_LEN - 4 }>() {
+        Some(all) if media == 4 => media_hash(head, all),
+        _ => media_hash(head, &packet[media..]),
+    }
+}
+
+#[inline(always)]
+fn media_hash(mut hash: u64, media: &[u8]) -> u64 {
+    let (pairs, rest) = media.as_chunks::<16>();
     for pair in pairs {
         let pair = u128::from_le_bytes(*pair);
         hash = mix(hash ^ pair as u64, (pair >> 64) as u64);
     }
-    for byte in rest.as_chunks::<8>().0 {
-        hash = mix(hash, u64::from_le_bytes(*byte));
+    let (words, rest) = rest.as_chunks::<8>();
+    for word in words {
+        hash = mix(hash, u64::from_le_bytes(*word));
+    }
+    if !rest.is_empty() {
+        let mut word = [0; 8];
+        word[..rest.len()].copy_from_slice(rest);
+        hash = mix(hash, u64::from_le_bytes(word));
     }
     hash
 }
