@@ -554,6 +554,9 @@ fn a_retired_broadcast_a_leech_lease_still_holds_keeps_counting_its_uploads() {
         seeds.broadcast_owns(&coordinator),
         "the leech lease keeps the entry"
     );
+    // A repeated retirement keeps the coordinator lingering.
+    traffic.retire_broadcast(&coordinators, &broadcast);
+    assert_eq!(traffic.lock().lingering.len(), 1);
     assert_eq!(read(&traffic, &[]).broadcast.uploaded, 400);
     sent.fetch_add(300, Ordering::Relaxed);
     assert_eq!(read(&traffic, &[]).broadcast.uploaded, 700);

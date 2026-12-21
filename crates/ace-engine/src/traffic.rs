@@ -539,16 +539,20 @@ impl EngineTraffic {
                 traffic.ingested(),
                 uploaded,
             );
+            let first = !traffic.cursor.retired.load(Ordering::Relaxed);
             // The broadcast's cursor has just counted these coordinators. A retired session
             // still lingering on one (the broadcast took its store over between two reads)
-            // must not count the same bytes again.
-            state.lingering.retain(|(lingering, _)| {
-                !coordinators
-                    .iter()
-                    .any(|captured| Arc::ptr_eq(captured, lingering))
-            });
+            // must not count the same bytes again. Only on the first retirement: a repeat
+            // would drop the broadcast's own lingering entry without putting it back.
+            if first {
+                state.lingering.retain(|(lingering, _)| {
+                    !coordinators
+                        .iter()
+                        .any(|captured| Arc::ptr_eq(captured, lingering))
+                });
+            }
             state.settle_finished_lingering();
-            if !traffic.cursor.retired.load(Ordering::Relaxed) {
+            if first {
                 for (coordinator, (finished, total)) in coordinators.iter().zip(read) {
                     if !finished {
                         state.set_coordinator_cursor(coordinator, total);
