@@ -285,6 +285,8 @@ async fn manager_stop_joins_signed_ace_source_with_retained_media_handle() {
         held.raw_receiver().try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Closed)
     );
+    // The stopped source's seed lease closed the store's serve coordinator (#759), so the
+    // admitted reader is sent nothing more and its connection ends.
     let retained_read = tokio::time::timeout(Duration::from_secs(2), async {
         let Some(reader) = reader.as_mut() else {
             return Ok::<_, ace_peer::PeerError>(false);
@@ -336,10 +338,13 @@ async fn manager_stop_joins_signed_ace_source_with_retained_media_handle() {
         "retained media handle must not retain the ACE resource"
     );
     assert!(terminal);
-    assert!(reader_admitted && matches!(retained_read, Ok(Ok(true))), "independently admitted reader must retain its verified snapshot after producer removal: {retained_read:?}");
     assert!(
-        matches!(inbound_closed, Ok(Ok(Err(ace_peer::PeerError::Closed)))),
-        "fixture must independently close/join its admitted inbound reader: {inbound_closed:?}"
+        reader_admitted && matches!(retained_read, Ok(Err(_))),
+        "an admitted reader must not be served after its producer's lease dropped: {retained_read:?}"
+    );
+    assert!(
+        matches!(inbound_closed, Ok(Ok(Ok(())))),
+        "the admitted inbound reader's session must end when the lease drops: {inbound_closed:?}"
     );
     assert!(
         matches!(source_closed, Ok(Ok(Err(ace_peer::PeerError::Closed)))),
