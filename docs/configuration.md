@@ -183,8 +183,8 @@ Other environment variables parsed by the daemon include:
   player drains in realtime, so raising this leaves a stuck piece to be healed by the much slower
   `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` pool teardown instead, which is a visible playback gap.
 - `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` - whole-upstream no-progress timeout before reconnecting,
-  default `12000`. After first output, output or a new chunk from any peer counts as progress, so a pool is not
-  rebuilt while new chunks arrive less than this far apart.
+  default `12000`. After first output, output and new chunks from peers working on their assigned pieces
+  count as progress. Unsolicited chunks do not restart this timer.
   Before first output, a new chunk does not extend the first-output deadline.
 - `OUTPACE_REQUEST_CHECK_INTERVAL_MS` - request timeout sweep interval, default `1000`; must be
   lower than or equal to `OUTPACE_REQUEST_TIMEOUT_MS`.

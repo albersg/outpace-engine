@@ -24,7 +24,7 @@ impl LiveRecoveryOptions {
 
     /// How long a peer fetching a piece alone after a signature failure (#561) may stay
     /// silent before the piece moves to another peer, measured from assignment or the
-    /// owner's latest contributing chunk: twice the request timeout (3 s by default),
+    /// owner's latest new chunk offset: twice the request timeout (3 s by default),
     /// kept one check interval inside the stale-upstream timeout so the handover runs
     /// before the pool is declared stale, and never below the request timeout.
     pub(crate) fn solo_silence_timeout(&self) -> Duration {

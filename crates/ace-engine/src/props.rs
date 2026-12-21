@@ -498,7 +498,7 @@ props! {
         flags: NONE,
         default: Fixed(Value::Uint(12_000)),
         get: |c| Value::Uint(c.live_recovery.stale_upstream_timeout_ms),
-        doc: "After first output, time without output or a new chunk after which the peer pool is rebuilt. Before first output, a new chunk does not extend the first-output deadline.",
+        doc: "After first output, rebuild the peer pool after this long without progress. Output and new chunks from peers working on their assigned pieces count as progress. Before first output, a new chunk does not extend the first-output deadline.",
     }
     STREAM_RECOVERY_REQUEST_CHECK_INTERVAL_MS {
         path: "stream.recovery.request_check_interval_ms",

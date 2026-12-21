@@ -1422,12 +1422,14 @@ impl PoolActor<'_> {
                 // Only an offset the piece did not hold before is progress: a repeat adds no
                 // bytes, and the chunk-count bookkeeping below is cleared as it fills.
                 if outcome.fresh {
-                    self.continuity.note_peer_chunk(peer_id, piece, received_at);
-                }
-                if !self.continuity.solo.is_empty() {
-                    self.continuity
-                        .solo
-                        .touch(piece, self.continuity.output_clock.now(Instant::now()));
+                    // Late or unsolicited bytes may still help assembly, but only
+                    // a holder can demonstrate progress on an outstanding request.
+                    if self.continuity.active_peers.has_in_flight(peer_id, piece) {
+                        self.continuity.note_peer_chunk(peer_id, piece, received_at);
+                    }
+                    if !self.continuity.solo.is_empty() {
+                        self.continuity.solo.touch(piece, received_at);
+                    }
                 }
                 self.continuity
                     .piece_producers

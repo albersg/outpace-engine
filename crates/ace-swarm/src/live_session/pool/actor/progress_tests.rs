@@ -737,3 +737,55 @@ async fn a_full_retry_finishes_after_a_short_chunk_and_a_refused_block() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn unassigned_chunks_do_not_renew_recovery_clocks() {
+    with_peers(2, 0, async |actor, requests| {
+        assert_eq!(take_requests(&mut requests[0]), vec![0]);
+        actor.on_message(2, addr(2), chunk_message(0, 0)).await;
+        assert!(actor.continuity.reasm.has_partial(0));
+        assert!(actor.continuity.last_chunk.is_none());
+        assert!(actor.continuity.chunk_at.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_duplicate_cannot_extend_solo_ownership() {
+    with_peers(1, 0, async |actor, _requests| {
+        let old = ago(actor.continuity, Duration::from_secs(10));
+        assert!(actor.continuity.solo.mark(0));
+        actor.continuity.solo.assign(0, 1, addr(1), old);
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        let now = actor.continuity.output_clock.now(Instant::now());
+        assert!(actor.continuity.release_silent_solo(now).is_empty());
+        actor.continuity.solo.touch(0, old);
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        let now = actor.continuity.output_clock.now(Instant::now());
+        assert_eq!(actor.continuity.release_silent_solo(now), vec![0]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_expiring_parked_solo_does_not_reserve_the_only_backup_slot() {
+    with_queues(2, 1, 2, async |actor, requests| {
+        assert_eq!(take_requests(&mut requests[0]), vec![0, 1]);
+        actor.on_message(1, addr(1), chunk_message(1, 0)).await;
+        let c = &mut *actor.continuity;
+        let old = age_requests(c, Duration::from_secs(10));
+        c.active_peers.release_everywhere(0);
+        assert!(c.solo.mark(0));
+        c.solo.assign(0, 2, addr(2), old);
+        actor.peers[&2]
+            .commands
+            .try_send(PeerCommand::RequestPiece {
+                piece: 100,
+                chunks_per_piece: CHUNKS,
+            })
+            .unwrap();
+        retransmit_stalled_requests(&mut actor.peers, c, CHUNKS, Instant::now()).await;
+        assert_eq!(take_requests(&mut requests[1]), vec![1, 100]);
+    })
+    .await;
+}

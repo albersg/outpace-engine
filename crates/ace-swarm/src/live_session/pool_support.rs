@@ -712,6 +712,17 @@ pub(super) async fn retransmit_stalled_requests(
         changed = true;
     }
     hedge_cursor_request(peers, continuity, chunks_per_piece, now);
+    // Expiring parked owners must not reserve a backup slot in this sweep.
+    let silent = continuity.release_silent_solo(now);
+    if !silent.is_empty() {
+        crate::alog!(
+            "[ace] handing over {} solo piece(s) whose peer stayed silent > {:?} (from {})",
+            silent.len(),
+            continuity.live_recovery.solo_silence_timeout(),
+            continuity.reasm.next_needed()
+        );
+        changed = true;
+    }
     let mut timed_out = continuity.timed_out_requests(now);
     // A worker can drain its queue between prediction and placement. Use one
     // snapshot for both, taken lazily so idle sweeps allocate nothing.
@@ -737,16 +748,6 @@ pub(super) async fn retransmit_stalled_requests(
                 .reissue(&mut continuity.scheduler, piece);
             continuity.requested_at.remove(&piece);
         }
-        changed = true;
-    }
-    let silent = continuity.release_silent_solo(now);
-    if !silent.is_empty() {
-        crate::alog!(
-            "[ace] handing over {} solo piece(s) whose peer stayed silent > {:?} (from {})",
-            silent.len(),
-            continuity.live_recovery.solo_silence_timeout(),
-            continuity.reasm.next_needed()
-        );
         changed = true;
     }
     if changed {
