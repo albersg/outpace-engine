@@ -1002,7 +1002,7 @@ impl PeerListener {
                 _ = listener_shutdown(&mut shutdown) => break,
                 // Reap finished connections so the owned set stays bounded by admission.
                 _ = connections.join_next(), if !connections.is_empty() => continue,
-                accepted = listener.accept() => accepted,
+                accepted = accept_peer(&listener) => accepted,
             };
             let (stream, addr) = match accepted {
                 Ok(pair) => pair,
@@ -1056,6 +1056,16 @@ impl PeerListener {
         connections.abort_all();
         while connections.join_next().await.is_some() {}
     }
+}
+
+/// Accept an inbound peer TCP socket with `TCP_NODELAY` enabled so small protocol frames
+/// and chunk requests/ACKs are not held by delayed ACKs.
+async fn accept_peer(
+    listener: &TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    let (stream, addr) = listener.accept().await?;
+    let _ = stream.set_nodelay(true);
+    Ok((stream, addr))
 }
 
 /// Resolves once an owned listener must stop; never resolves for the detached API.
@@ -1596,5 +1606,19 @@ mod owned_listener_tests {
             "shutdown must close the accepted idle socket"
         );
         assert!(TcpListener::bind(address).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn accepted_inbound_peer_socket_enables_tcp_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_task = tokio::spawn(async move { TcpStream::connect(address).await.unwrap() });
+        let (server_stream, _peer_addr) = timeout(Duration::from_secs(2), accept_peer(&listener))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server_stream.nodelay().ok(), Some(true));
+        drop(server_stream);
+        drop(client_task.await.unwrap());
     }
 }
