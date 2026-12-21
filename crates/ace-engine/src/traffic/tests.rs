@@ -438,3 +438,33 @@ fn a_retirement_without_a_final_sample_still_counts_its_coordinators_last_bytes(
     assert_eq!(read(&traffic, &[]).seeding.uploaded, 2_700);
     assert!(traffic.lock().lingering.is_empty(), "finished");
 }
+
+#[test]
+fn a_lingering_coordinator_a_broadcast_takes_over_is_no_longer_the_sessions() {
+    let seeds = SeedRegistry::new();
+    let key = [9u8; 20];
+    let lease = seeds.lease_store(key, || PieceStore::new(4, 4, 1024)).1;
+    let coordinator = seeds.coordinator_for(&key, 4).unwrap();
+    let traffic = Arc::new(EngineTraffic::default());
+    traffic.attach(seeds.clone(), None);
+    let played = Arc::new(Fake::default());
+    played.seed_key.set(Some(key));
+    let (peer, _choke) = coordinator.join();
+    let sent = coordinator.track(peer, [192, 0, 2, 1]);
+    sent.fetch_add(1_000, Ordering::Relaxed);
+    let retirement = traffic.begin_retire(played.clone(), TrafficKind::Played);
+    // A broadcast of the same infohash takes the store over before the session's lease drops.
+    let _broadcast = seeds
+        .lease_broadcast(key, [8u8; 20], vec![9], || PieceStore::new(4, 4, 1024))
+        .1;
+    drop(lease);
+    retirement.finish(played.traffic_sample(), std::iter::empty::<&Fake>());
+    assert!(seeds.broadcast_owns(&coordinator));
+    sent.fetch_add(500, Ordering::Relaxed);
+    let report = read(&traffic, &[]);
+    assert_eq!(
+        report.played.uploaded, 1_000,
+        "what the broadcast's peer is sent after the takeover is not the session's"
+    );
+    assert!(traffic.lock().lingering.is_empty());
+}

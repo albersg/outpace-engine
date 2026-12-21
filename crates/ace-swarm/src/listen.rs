@@ -777,6 +777,18 @@ impl SeedRegistry {
             .collect()
     }
 
+    /// Whether a broadcast owns the store `coordinator` serves. A broadcast can take over a
+    /// leech's store, coordinator included; its uploads are then the broadcast's.
+    pub fn broadcast_owns(&self, coordinator: &Arc<ServeCoordinator>) -> bool {
+        self.stores.lock().unwrap().values().any(|entry| {
+            entry.kind == OwnerKind::Broadcast
+                && entry
+                    .coordinator
+                    .as_ref()
+                    .is_some_and(|owned| Arc::ptr_eq(owned, coordinator))
+        })
+    }
+
     /// How many inbound peers are served under any of `keys`.
     pub fn served_count(&self, keys: &[[u8; 20]]) -> usize {
         self.coordinators(keys)

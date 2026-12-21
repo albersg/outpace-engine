@@ -270,6 +270,12 @@ impl State {
             self.linger(&coordinator, kind);
             merge(coordinator, kind);
         }
+        // A broadcast that took over a lingering coordinator's store counts its uploads from
+        // now on, through the store's total.
+        if let Some(seeds) = seeds.filter(|_| !self.lingering.is_empty()) {
+            self.lingering
+                .retain(|(coordinator, _)| !seeds.broadcast_owns(coordinator));
+        }
         // A running session sharing a lingering coordinator decides its kind.
         for (coordinator, kind) in &self.lingering {
             if !found
