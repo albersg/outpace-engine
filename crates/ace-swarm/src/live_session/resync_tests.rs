@@ -381,6 +381,40 @@ pub(in crate::live_session) mod repeats {
     }
 
     #[test]
+    fn a_repeat_on_a_restarted_clock_does_not_wait_for_a_keyframe() {
+        let (before, _, whole) = repeated();
+        // The same media from group 3 on, with timestamps that start at 0 again.
+        let mut after = whole[whole.len() / 20 * 3..].to_vec();
+        for p in after.as_chunks_mut::<TS_PACKET_LEN>().0 {
+            let at = if p[3] & 0x20 != 0 { 6 } else { 4 };
+            if ts_pid(p) == VIDEO && p[at..at + 4] == [0, 0, 1, 0xe0] {
+                let n = u64::from_be_bytes(p[40..48].try_into().unwrap());
+                let t = (n - 75) * FRAME;
+                p[at + 9..at + 14].copy_from_slice(&[
+                    0x21 | ((t >> 29) as u8 & 0x0e),
+                    (t >> 22) as u8,
+                    (t >> 14) as u8 | 1,
+                    (t >> 7) as u8,
+                    (t << 1) as u8 | 1,
+                ]);
+            }
+        }
+        let numbers = |bytes: &[u8]| -> Vec<u64> {
+            let packets = bytes.as_chunks::<TS_PACKET_LEN>().0.iter();
+            packets
+                .filter(|p| ts_pid(p.as_slice()) == VIDEO)
+                .map(|p| u64::from_be_bytes(p[40..48].try_into().unwrap()))
+                .collect()
+        };
+        let mut c = filtering();
+        let mut out = c.resync_output(&before);
+        out.extend(c.resync_output(&after));
+        assert!(out.iter().all(|chunk| !chunk.discontinuity));
+        let want = output_bytes(filtering().resync_output(&whole));
+        assert_eq!(numbers(&output_bytes(out)), numbers(&want));
+    }
+
+    #[test]
     fn a_repeat_passes_when_the_setting_is_off() {
         let (before, after, whole) = repeated();
         let mut c = continuity();
