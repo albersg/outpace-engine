@@ -221,8 +221,12 @@ async fn signed_support_lifecycle(private: bool) {
         "receiver close must join the real follower"
     );
     assert!(
-        matches!(inbound_joined, Some(Err(ace_peer::PeerError::Closed)))
-            && matches!(source_joined, Some(Err(ace_peer::PeerError::Closed))),
+        // The support peer's session ends when the leecher leaves, or first, when the follower
+        // releases its lease and the serve coordinator closes (#759).
+        matches!(
+            inbound_joined,
+            Some(Ok(()) | Err(ace_peer::PeerError::Closed))
+        ) && matches!(source_joined, Some(Err(ace_peer::PeerError::Closed))),
         "both admitted peers must close cleanly: inbound={inbound_joined:?}, source={source_joined:?}"
     );
     assert!(support_removed, "follower must release its producer lease");

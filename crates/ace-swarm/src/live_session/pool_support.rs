@@ -170,21 +170,34 @@ pub(super) fn spawn_candidate_connects(mut inputs: CandidateConnectInputs<'_>) {
     if !inputs.include_discovered && sources + pex == 0 {
         return;
     }
-    let active = inputs
+    let active: HashSet<SocketAddrV4> = inputs
         .peers
         .values()
         .map(|peer| peer.addr)
         .chain(inputs.held)
         .collect();
     let now = Instant::now();
+    let include_discovered = inputs.include_discovered;
+    let list = |candidates: &SessionCandidates| {
+        if include_discovered {
+            candidates.eligible(now)
+        } else {
+            candidates.eligible_learned(now)
+        }
+    };
+    let mut eligible = list(inputs.candidates);
+    // A choked peer's cooldown assumed another candidate to dial. If that one is gone too,
+    // dial the choked peer again rather than leave the pool waiting.
+    if inputs.pending.is_empty()
+        && inputs.tasks.is_empty()
+        && eligible.iter().all(|addr| active.contains(addr))
+        && inputs.candidates.release_choked_holds(now)
+    {
+        eligible = list(inputs.candidates);
+    }
     let cohort = inputs
         .candidates
         .exploration_cohort(now, &active, inputs.pending);
-    let eligible = if inputs.include_discovered {
-        inputs.candidates.eligible(now)
-    } else {
-        inputs.candidates.eligible_learned(now)
-    };
     for addr in eligible {
         if Some(inputs.candidates.explorations(addr)) != cohort {
             continue;
@@ -290,6 +303,7 @@ pub(super) fn stale_gossip_job_with_policy(
         ext_id: 0,
         payload: hs.sign_and_encode(identity),
     };
+    let sender = upstream.addr;
     Box::pin(async move {
         let mut learned = SessionCandidates::default();
         let _ = tokio::time::timeout_at(deadline, async {
@@ -300,12 +314,16 @@ pub(super) fn stale_gossip_job_with_policy(
                 match upstream.session.read_message().await {
                     Ok(PeerMessage::Unknown { id: 12, payload }) => {
                         for addr in ace_wire::peer_exchange::parse_peer_exchange(&payload) {
-                            learned.learn(addr, CandidateKind::Pex);
+                            if referral_allowed(sender, addr) {
+                                learned.learn(addr, CandidateKind::Pex);
+                            }
                         }
                     }
                     Ok(PeerMessage::Unknown { id: 36, payload }) => {
                         if let Some(addr) = ace_wire::peer_exchange::parse_peer_announce(&payload) {
-                            learned.learn(addr, CandidateKind::Source);
+                            if referral_allowed(sender, addr) {
+                                learned.learn(addr, CandidateKind::Source);
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -361,15 +379,11 @@ pub(super) async fn advance_pool_requests(
     continuity: &mut Continuity,
     chunks_per_piece: u16,
 ) -> Vec<SocketAddrV4> {
-    if continuity.playback_hold() {
-        return Vec::new();
-    }
-    // Requests proceed during the initial corroboration interval (#521): only output
-    // waits for the decision. A newer window later raises the floor and drops these.
-    continuity.skip_far_behind_live(continuity.output_clock.now(Instant::now()));
-    // Only this actor produces commands; workers can only release these slots.
-    // Keep snapshot, selection and enqueue free of awaits.
-    let mut queue_slots = peers
+    advance_with_slots(peers, continuity, chunks_per_piece, None)
+}
+
+fn command_slots(peers: &BTreeMap<u64, PeerRuntime>) -> BTreeMap<u64, usize> {
+    peers
         .iter()
         .map(|(&id, peer)| {
             let slots = if peer.commands.is_closed() {
@@ -379,7 +393,24 @@ pub(super) async fn advance_pool_requests(
             };
             (id, slots)
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect()
+}
+
+fn advance_with_slots(
+    peers: &mut BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+    chunks_per_piece: u16,
+    slots: Option<BTreeMap<u64, usize>>,
+) -> Vec<SocketAddrV4> {
+    if continuity.playback_hold() {
+        return Vec::new();
+    }
+    // Requests proceed during the initial corroboration interval (#521): only output
+    // waits for the decision. A newer window later raises the floor and drops these.
+    continuity.skip_far_behind_live(continuity.output_clock.now(Instant::now()));
+    // Only this actor produces commands; workers can only release these slots.
+    // Keep snapshot, selection and enqueue free of awaits.
+    let mut queue_slots = slots.unwrap_or_else(|| command_slots(peers));
     let request_head = continuity.request_head();
     let next_needed = continuity.reasm.next_needed();
     // The tracker is empty on the normal path, so scheduling stays the single assign
@@ -602,6 +633,14 @@ pub(super) fn take_ready_with_stats(
     ready
 }
 
+/// How many more request commands peer `id` can take: none when it is gone or closed.
+fn queue_room(peers: &BTreeMap<u64, PeerRuntime>, id: u64) -> usize {
+    peers
+        .get(&id)
+        .filter(|peer| !peer.commands.is_closed())
+        .map_or(0, |peer| peer.commands.capacity())
+}
+
 /// Spend a spare request slot on the cursor without restarting its timeout, up to
 /// [`Continuity::MAX_CURSOR_HEDGES`] distinct backups spaced by `hedge_delay`.
 fn hedge_cursor_request(
@@ -629,11 +668,7 @@ fn hedge_cursor_request(
         piece,
         &continuity.scheduler,
         continuity.request_head(),
-        |id| {
-            peers
-                .get(&id)
-                .is_some_and(|peer| !peer.commands.is_closed() && peer.commands.capacity() > 0)
-        },
+        |id| queue_room(peers, id) > 0,
     ) else {
         return;
     };
@@ -695,7 +730,28 @@ pub(super) async fn retransmit_stalled_requests(
         changed = true;
     }
     hedge_cursor_request(peers, continuity, chunks_per_piece, now);
-    let timed_out = continuity.timed_out_requests(now);
+    // Expiring parked owners must not reserve a backup slot in this sweep.
+    let silent = continuity.release_silent_solo(now);
+    if !silent.is_empty() {
+        crate::alog!(
+            "[ace] handing over {} solo piece(s) whose peer stayed silent > {:?} (from {})",
+            silent.len(),
+            continuity.live_recovery.solo_silence_timeout(),
+            continuity.reasm.next_needed()
+        );
+        changed = true;
+    }
+    let mut timed_out = continuity.timed_out_requests(now);
+    // A worker can drain its queue between prediction and placement. Use one
+    // snapshot for both, taken lazily so idle sweeps allocate nothing.
+    let slots = std::cell::OnceCell::new();
+    continuity.leave_arriving_pieces(&mut timed_out, now, |id| {
+        slots
+            .get_or_init(|| command_slots(peers))
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    });
     if !timed_out.is_empty() {
         let request_timeout = continuity.live_recovery.request_timeout();
         crate::alog!(
@@ -712,18 +768,8 @@ pub(super) async fn retransmit_stalled_requests(
         }
         changed = true;
     }
-    let silent = continuity.release_silent_solo(now);
-    if !silent.is_empty() {
-        crate::alog!(
-            "[ace] handing over {} solo piece(s) whose peer stayed silent > {:?} (from {})",
-            silent.len(),
-            continuity.live_recovery.solo_silence_timeout(),
-            continuity.reasm.next_needed()
-        );
-        changed = true;
-    }
     if changed {
-        let mut lost = advance_pool_requests(peers, continuity, chunks_per_piece).await;
+        let mut lost = advance_with_slots(peers, continuity, chunks_per_piece, slots.into_inner());
         let mut released = false;
         for piece in timed_out.into_iter().chain(silent) {
             if !continuity.requested_at.contains_key(&piece) {
@@ -741,6 +787,7 @@ pub(super) async fn retransmit_stalled_requests(
 }
 
 /// Shared terminal path, after the generation's queued reliable events are handled.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // terminal pool path already threads the shared state
 pub(super) async fn handle_pool_peer_loss(
     peer_id: u64,
@@ -752,13 +799,52 @@ pub(super) async fn handle_pool_peer_loss(
     loss_count: &mut usize,
     peer_count: &AtomicU32,
 ) -> bool {
+    handle_pool_peer_loss_with(
+        peer_id,
+        reason,
+        peers,
+        continuity,
+        chunks_per_piece,
+        candidates,
+        loss_count,
+        peer_count,
+        |_| false,
+    )
+    .await
+}
+
+/// [`handle_pool_peer_loss`] for a pool that also holds endpoints refill will not dial yet:
+/// `unavailable` names them (an activation's socket, admissions still deferred), so they do
+/// not count as a ready alternative when deciding a choked peer's cooldown.
+#[allow(clippy::too_many_arguments)] // terminal pool path already threads the shared state
+pub(super) async fn handle_pool_peer_loss_with(
+    peer_id: u64,
+    reason: PeerLossReason,
+    peers: &mut BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+    chunks_per_piece: u16,
+    candidates: &mut SessionCandidates,
+    loss_count: &mut usize,
+    peer_count: &AtomicU32,
+    unavailable: impl Fn(SocketAddrV4) -> bool,
+) -> bool {
     let lost_producer = peers.get(&peer_id).is_some_and(|peer| peer.produced_output);
+    let choked_zero_output = !lost_producer
+        && peers.contains_key(&peer_id)
+        && !continuity.active_peers.ever_unchoked(peer_id);
     if let Some(lost) = drop_peer_runtime(peer_id, peers, continuity) {
         crate::alog!(
             "[ace] {lost}: upstream peer lost ({reason})",
             lost = candidates.policy().log_endpoint(lost),
             reason = reason
         );
+        if choked_zero_output {
+            let now = Instant::now();
+            let active = |addr| unavailable(addr) || peers.values().any(|peer| peer.addr == addr);
+            if candidates.has_ready_alternative(lost, now, active) {
+                candidates.cool_down_choked(lost, now + reconnect::CHOKED_DROP_COOLDOWN);
+            }
+        }
         record_pool_losses(candidates, loss_count, [lost]);
         let newly_lost = advance_pool_requests(peers, continuity, chunks_per_piece).await;
         record_pool_losses(candidates, loss_count, newly_lost);

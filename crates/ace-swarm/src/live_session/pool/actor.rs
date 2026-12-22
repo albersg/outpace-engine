@@ -21,8 +21,12 @@ mod output_bench;
 #[cfg(test)]
 mod output_schedules;
 mod probe;
+#[cfg(test)]
+mod progress_tests;
 mod publication;
 mod reciprocal;
+#[cfg(test)]
+mod referral_tests;
 pub(in crate::live_session) mod refresh;
 #[cfg(test)]
 mod refresh_tests;
@@ -1047,7 +1051,9 @@ impl PoolActor<'_> {
             PeerEvent::Lost {
                 peer_id, reason, ..
             } => {
-                if handle_pool_peer_loss(
+                let held = self.activation.as_ref().map(|job| job.addr);
+                let deferred = &self.learned_pending;
+                if handle_pool_peer_loss_with(
                     peer_id,
                     reason,
                     &mut self.peers,
@@ -1056,6 +1062,7 @@ impl PoolActor<'_> {
                     self.candidates,
                     &mut self.loss_count,
                     self.peer_count,
+                    |addr| held == Some(addr) || deferred.contains(&addr),
                 )
                 .await
                     && !self.has_work_without_peers()
@@ -1110,27 +1117,36 @@ impl PoolActor<'_> {
         }
     }
 
-    fn on_peer_exchange(&mut self, payload: &[u8]) {
+    fn on_peer_exchange(&mut self, addr: SocketAddrV4, payload: &[u8]) {
         let advertised = ace_wire::peer_exchange::parse_peer_exchange_detailed(payload);
         let ranked = ace_wire::peer_exchange::rank_by_window_coverage(
             &advertised,
             self.continuity.reasm.next_needed(),
         );
-        for addr in ranked {
-            self.candidates.learn(addr, CandidateKind::Pex);
+        let mut learned = false;
+        for candidate in ranked {
+            if referral_allowed(addr, candidate) {
+                learned |= self.candidates.learn(candidate, CandidateKind::Pex);
+            }
         }
-        self.maybe_refill(false);
+        if learned {
+            self.maybe_refill(false);
+        }
     }
 
     fn on_source_announce(&mut self, addr: SocketAddrV4, payload: &[u8]) {
         if let Some(source) = ace_wire::peer_exchange::parse_peer_announce(payload) {
-            self.candidates.learn(source, CandidateKind::Source);
-            crate::alog!(
-                "[ace] source-node announce from {addr}: retained {source}",
-                addr = self.seed.peer_policy.log_endpoint(addr),
-                source = self.seed.peer_policy.log_endpoint(source)
-            );
-            self.maybe_refill(false);
+            if !referral_allowed(addr, source) {
+                return;
+            }
+            if self.candidates.learn(source, CandidateKind::Source) {
+                crate::alog!(
+                    "[ace] source-node announce from {addr}: retained {source}",
+                    addr = self.seed.peer_policy.log_endpoint(addr),
+                    source = self.seed.peer_policy.log_endpoint(source)
+                );
+                self.maybe_refill(false);
+            }
         }
     }
 
@@ -1243,7 +1259,7 @@ impl PoolActor<'_> {
             PeerMessage::Unknown {
                 id: 12,
                 ref payload,
-            } => self.on_peer_exchange(payload),
+            } => self.on_peer_exchange(addr, payload),
             PeerMessage::Unknown {
                 id: 36,
                 ref payload,
@@ -1328,7 +1344,7 @@ impl PoolActor<'_> {
             {
                 return PieceOutcome::Skip;
             }
-            let outcome = match self.continuity.reasm.add_live_chunk(
+            let outcome = match self.continuity.reasm.add_live_chunk_with_progress(
                 piece,
                 lc.chunk,
                 self.info.chunk_length,
@@ -1349,6 +1365,15 @@ impl PoolActor<'_> {
                         "[ace] {addr}: dropped piece {piece} block: {e:?}",
                         addr = self.seed.peer_policy.log_endpoint(addr)
                     );
+                    // A block refused before it wrote anything (a bad offset or length) leaves
+                    // the piece as it was. Its offsets are what tells a new chunk from a repeat,
+                    // so keep them: dropping them would make the same valid prefix new again
+                    // after every bad block. The outstanding request stays and times out as
+                    // usual. A piece whose assembly failed no longer holds a partial and is
+                    // released below.
+                    if !signature_rejected && self.continuity.reasm.has_partial(piece) {
+                        return PieceOutcome::Skip;
+                    }
                     // Read the evidence before the piece's bookkeeping is released.
                     let solo_owner = signature_rejected
                         && !self.continuity.solo.is_empty()
@@ -1408,10 +1433,17 @@ impl PoolActor<'_> {
                 }
             }
             if outcome.contributed {
-                if !self.continuity.solo.is_empty() {
-                    self.continuity
-                        .solo
-                        .touch(piece, self.continuity.output_clock.now(Instant::now()));
+                // Only an offset the piece did not hold before is progress: a repeat adds no
+                // bytes, and the chunk-count bookkeeping below is cleared as it fills.
+                if outcome.fresh {
+                    // Late or unsolicited bytes may still help assembly, but only
+                    // a holder can demonstrate progress on an outstanding request.
+                    if self.continuity.active_peers.has_in_flight(peer_id, piece) {
+                        self.continuity.note_peer_chunk(peer_id, piece, received_at);
+                    }
+                    if !self.continuity.solo.is_empty() {
+                        self.continuity.solo.touch(piece, received_at);
+                    }
                 }
                 self.continuity
                     .piece_producers
@@ -1488,7 +1520,9 @@ impl PoolActor<'_> {
         );
         // The ordinary loss path also refreshes stale source transports when the
         // last producer goes; an empty pool ends after this message is handled.
-        handle_pool_peer_loss(
+        let held = self.activation.as_ref().map(|job| job.addr);
+        let deferred = &self.learned_pending;
+        handle_pool_peer_loss_with(
             peer_id,
             PeerLossReason::SignatureRejected,
             &mut self.peers,
@@ -1497,6 +1531,7 @@ impl PoolActor<'_> {
             self.candidates,
             &mut self.loss_count,
             self.peer_count,
+            |addr| held == Some(addr) || deferred.contains(&addr),
         )
         .await;
         self.candidates.rejected(addr, Instant::now());

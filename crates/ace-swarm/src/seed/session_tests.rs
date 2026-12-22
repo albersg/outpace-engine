@@ -209,3 +209,148 @@ async fn coordinated_serve_tracks_the_peer_its_client_and_sent_bytes() {
         "a closed connection is dropped"
     );
 }
+
+/// A store holding complete piece 7 (two 16 KiB chunks), as the serve-loop benchmark uses.
+fn piece_7_store() -> PieceStore {
+    PieceStore::new(32 * 1024, 16 * 1024, 64 * 1024)
+}
+
+/// Read the signed handshake, ask for interest and wait for the coordinator's unchoke.
+async fn unchoked_peer(client: tokio::io::DuplexStream) -> PeerSession<tokio::io::DuplexStream> {
+    let mut peer = PeerSession::new(client).with_timeout(std::time::Duration::from_secs(2));
+    assert!(matches!(
+        peer.read_message().await.unwrap(),
+        PeerMessage::Extended { ext_id: 0, .. }
+    ));
+    peer.send(&PeerMessage::Interested).await.unwrap();
+    while peer.read_message().await.unwrap() != PeerMessage::Unchoke {}
+    peer
+}
+
+/// Request chunk 0 of piece 7 and wait for its piece reply; false once the connection ended.
+async fn served(peer: &mut PeerSession<tokio::io::DuplexStream>) -> bool {
+    if peer
+        .send(&ace_wire::live_codec::chunk_request(7, 0))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    loop {
+        match peer.read_message().await {
+            Ok(PeerMessage::Piece { .. }) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_last_seed_lease_ends_the_connections_served_from_it() {
+    let registry = crate::listen::SeedRegistry::new();
+    let key = [71; 20];
+    let (store, first) = registry.lease_store(key, piece_7_store);
+    let (_, second) = registry.lease_store(key, || unreachable!("the entry exists"));
+    PieceStore::shared_put_complete_piece(&store, 7, [9; 8], &[17; 32 * 1024])
+        .await
+        .unwrap();
+    let coordinator = registry.coordinator_for(&key, 4).unwrap();
+    let (client, serve) = ServeDuplex {
+        coordinator: Some(coordinator.clone()),
+        ..ServeDuplex::live(store)
+    }
+    .open();
+    let task = tokio::spawn(serve);
+    let mut peer = unchoked_peer(client).await;
+    assert!(served(&mut peer).await);
+
+    // Another producer still holds the key: serving goes on.
+    drop(first);
+    assert!(served(&mut peer).await, "one lease is left");
+    assert!(!coordinator.is_finished());
+
+    // The last lease drops: the connection ends cleanly and the coordinator keeps its bytes.
+    drop(second);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("the session must end when the last lease drops");
+    assert!(ended.unwrap().is_ok());
+    assert!(
+        !served(&mut peer).await,
+        "nothing is served after the lease dropped"
+    );
+    assert!(coordinator.is_finished());
+    assert_eq!(coordinator.uploaded_total(), 2 * 16 * 1024);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_closed_coordinator_answers_no_request_already_received() {
+    // `select!` polls a received request and the closed watch in random order, so a request
+    // queued when the coordinator closes was answered about half the time before #759.
+    for _ in 0..20 {
+        let store = Arc::new(Mutex::new(piece_7_store()));
+        PieceStore::shared_put_complete_piece(&store, 7, [9; 8], &[17; 32 * 1024])
+            .await
+            .unwrap();
+        let coordinator = ServeCoordinator::new(4);
+        let (client, serve) = ServeDuplex {
+            coordinator: Some(coordinator.clone()),
+            ..ServeDuplex::live(store)
+        }
+        .open();
+        let task = tokio::spawn(serve);
+        let mut peer = unchoked_peer(client).await;
+        // On this single-threaded runtime the serve loop does not run between these two
+        // steps, so the request is waiting when the coordinator closes.
+        peer.send(&ace_wire::live_codec::chunk_request(7, 0))
+            .await
+            .unwrap();
+        coordinator.close();
+        loop {
+            match peer.read_message().await {
+                Ok(PeerMessage::Piece { .. }) => panic!("a closed coordinator served a reply"),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(task.await.unwrap().is_ok());
+        assert!(coordinator.is_finished());
+        assert_eq!(coordinator.uploaded_total(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_coordinator_closed_while_a_reply_is_prepared_sends_no_reply() {
+    // The serve loop checks for a closed coordinator before it prepares a reply, but preparing
+    // waits for the store lock. A lease dropping in that wait must still stop the reply.
+    let store = Arc::new(Mutex::new(piece_7_store()));
+    PieceStore::shared_put_complete_piece(&store, 7, [9; 8], &[17; 32 * 1024])
+        .await
+        .unwrap();
+    let coordinator = ServeCoordinator::new(4);
+    let (client, serve) = ServeDuplex {
+        coordinator: Some(coordinator.clone()),
+        ..ServeDuplex::live(store.clone())
+    }
+    .open();
+    let task = tokio::spawn(serve);
+    let mut peer = unchoked_peer(client).await;
+    let held = store.lock().await;
+    peer.send(&ace_wire::live_codec::chunk_request(7, 0))
+        .await
+        .unwrap();
+    // Let the serve loop pass its first check and block on the store.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    coordinator.close();
+    drop(held);
+    loop {
+        match peer.read_message().await {
+            Ok(PeerMessage::Piece { .. }) => panic!("a closed coordinator served a reply"),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(task.await.unwrap().is_ok());
+    assert!(coordinator.is_finished());
+    assert_eq!(coordinator.uploaded_total(), 0);
+}

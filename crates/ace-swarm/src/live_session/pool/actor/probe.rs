@@ -158,6 +158,7 @@ impl PoolActor<'_> {
             max_piece: peer.max_piece,
             in_flight: self.continuity.active_peers.in_flight_count(id),
             unchoked: self.continuity.active_peers.is_unchoked(id),
+            ever_unchoked: self.continuity.active_peers.ever_unchoked(id) || peer.produced_output,
             produced_output: peer.produced_output,
         }
     }
@@ -301,6 +302,12 @@ impl PoolActor<'_> {
             self.end_probe(now, ProbeOutcome::Abandoned);
             return;
         };
+        let can_skip = stalled_pool && self.windows_exhausted(freshness.next_needed);
+        let victim_choked = !can_skip
+            && self
+                .peers
+                .get(&victim)
+                .is_some_and(|peer| self.upstream_view(victim, peer).is_choked_zero_output());
         if !stalled_pool {
             self.refresh
                 .probe
@@ -310,8 +317,12 @@ impl PoolActor<'_> {
                     (upstream.window.max_piece.max(0) as u64) < freshness.eviction_floor(),
                 );
         }
-        let can_skip = stalled_pool && self.windows_exhausted(freshness.next_needed);
-        if !covers_for_swap(freshness, victim_max, &upstream.window, can_skip) {
+        let swap_ok = if victim_choked {
+            refresh::covers_for_choked_swap(freshness, &upstream.window)
+        } else {
+            covers_for_swap(freshness, victim_max, &upstream.window, can_skip)
+        };
+        if !swap_ok {
             self.candidates.refresh_stale_transport(upstream.addr, now);
             return;
         }
@@ -396,7 +407,17 @@ impl PoolActor<'_> {
             return;
         };
         let can_skip = stalled_pool && self.windows_exhausted(freshness.next_needed);
-        if !covers_for_swap(freshness, victim_max, &upstream.window, can_skip) {
+        let victim_choked = !can_skip
+            && self
+                .peers
+                .get(&victim)
+                .is_some_and(|peer| self.upstream_view(victim, peer).is_choked_zero_output());
+        let swap_ok = if victim_choked {
+            refresh::covers_for_choked_swap(freshness, &upstream.window)
+        } else {
+            covers_for_swap(freshness, victim_max, &upstream.window, can_skip)
+        };
+        if !swap_ok {
             return;
         }
 
@@ -432,8 +453,15 @@ impl PoolActor<'_> {
             recovery_piece,
         );
         let addr = replaced.expect("probe victim rechecked in this turn");
-        self.candidates
-            .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        if victim_choked {
+            // Its window was not behind: it only never served. Refill may lift the hold
+            // if every other candidate is gone, so it stays a fallback.
+            self.candidates
+                .cool_down_choked(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        } else {
+            self.candidates
+                .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        }
         self.candidates.admitted(runtime.addr);
         runtime.stats.stats().set_origin(
             PeerDirection::Outbound,
@@ -469,7 +497,9 @@ impl PoolActor<'_> {
                     self.peer_stat(job.peer_id, |stats| stats.observe_received(&message));
                     self.on_interested(job.peer_id).await
                 }
-                PeerMessage::Unknown { id: 12, payload } => self.on_peer_exchange(&payload),
+                PeerMessage::Unknown { id: 12, payload } => {
+                    self.on_peer_exchange(job.addr, &payload)
+                }
                 PeerMessage::Unknown { id: 36, payload } => {
                     self.on_source_announce(job.addr, &payload)
                 }

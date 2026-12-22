@@ -16,6 +16,7 @@ fn view(id: u64, max_piece: u64) -> UpstreamView {
         max_piece,
         in_flight: 0,
         unchoked: true,
+        ever_unchoked: true,
         produced_output: true,
     }
 }
@@ -23,6 +24,7 @@ fn view(id: u64, max_piece: u64) -> UpstreamView {
 fn choking(view: UpstreamView) -> UpstreamView {
     UpstreamView {
         unchoked: false,
+        ever_unchoked: false,
         ..view
     }
 }
@@ -350,6 +352,7 @@ fn simulate(swarm: &[SimPeer], initial: &[usize], replace: bool, secs: u64) -> S
                 .iter()
                 .map(|s| UpstreamView {
                     unchoked: !swarm[s.peer].chokes,
+                    ever_unchoked: !swarm[s.peer].chokes || s.produced,
                     produced_output: s.produced,
                     ..view(s.id, max_of(s.peer))
                 })
@@ -1659,4 +1662,161 @@ async fn silent_covering_pool_recovers_before_teardown() {
     }
     drop(output);
     assert!(matches!(run.await, FollowEnd::ConsumerGone));
+}
+
+#[test]
+fn persistent_choked_zero_output_peer_is_replaced_after_grace_when_covered() {
+    let base = Instant::now();
+    let f = freshness(80, 100);
+    let mut refresh = UpstreamRefresh::starting(base);
+    let choked = UpstreamView {
+        id: 2,
+        min_piece: 0,
+        max_piece: 100,
+        in_flight: 0,
+        unchoked: false,
+        ever_unchoked: false,
+        produced_output: false,
+    };
+    let peers = [view(1, 100), choked];
+
+    // Before grace: never evict a freshly admitted choked peer.
+    let before_grace = base + CHOKED_REPLACE_GRACE - Duration::from_millis(1);
+    assert_eq!(refresh.lagging_victim(before_grace, f, &peers), None);
+    assert!(!refresh.victim_lags(before_grace, f, &choked));
+
+    // At grace: select the persistent choked zero-output peer even though max_piece == head.
+    let at_grace = base + CHOKED_REPLACE_GRACE;
+    assert_eq!(refresh.lagging_victim(at_grace, f, &peers), Some(2));
+    assert!(refresh.victim_lags(at_grace, f, &choked));
+
+    // Swap eligibility accepts a fresh covering peer matching the choked peer's advertised head.
+    assert!(!covers_for_swap(f, 100, &window(0, 100), false));
+    assert!(covers_for_choked_swap(f, &window(0, 100)));
+    assert!(!covers_for_choked_swap(f, &window(81, 100)));
+    assert!(!covers_for_choked_swap(f, &window(0, 89)));
+
+    // Without a producing peer covering the cursor, keep the choked peer.
+    let uncovered = [choking(view(1, 100)), choked];
+    assert_eq!(refresh.lagging_victim(at_grace, f, &uncovered), None);
+
+    // A peer that was previously unchoked (temporarily re-choked) is not treated as choked zero-output.
+    let rechoked = UpstreamView {
+        ever_unchoked: true,
+        ..choked
+    };
+    assert_eq!(
+        refresh.lagging_victim(at_grace, f, &[view(1, 100), rechoked]),
+        None
+    );
+}
+
+#[tokio::test]
+async fn stalled_pool_probe_replaces_choked_zero_output_victim_at_same_max_but_rejects_ever_unchoked(
+) {
+    async fn setup_stalled_actor(victim_ever_unchoked: bool) -> (Fixture, Instant, u64) {
+        let mut f = Fixture::new(100, 80, &[(0, 100); 4]);
+        f.unproductive = vec![1];
+        // Re-register victim 1 without calling set_peer_unchoked(1, true).
+        f.continuity
+            .register_active_peer(1, addr(1), window(0, 100));
+        if victim_ever_unchoked {
+            f.continuity.set_peer_unchoked(1, true);
+            f.continuity.set_peer_unchoked(1, false);
+        }
+        let now = Instant::now();
+        let timeout = f.policy.request_timeout();
+        f.continuity.next_needed_since = f.continuity.output_clock.now(now - timeout * 2);
+        f.continuity.last_progress = f.continuity.output_clock.now(now - timeout * 2);
+        f.continuity
+            .requested_at
+            .insert(80, f.continuity.output_clock.now(now - timeout * 2));
+        (f, now, 1)
+    }
+
+    async fn make_probe_upstream(
+        candidate: SocketAddrV4,
+        max_piece: u64,
+    ) -> (ConnectedUpstream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (remote, _) = listener.accept().await.unwrap();
+        (
+            ConnectedUpstream {
+                session: PeerSession::new(ours),
+                addr: candidate,
+                window: window(0, max_piece),
+                unchoked: false,
+                yourip: None,
+                client: Default::default(),
+            },
+            remote,
+        )
+    }
+
+    // (a) Under stalled_pool && !can_skip, a choked zero-output victim (ever_unchoked == false,
+    // !produced_output, past CHOKED_REPLACE_GRACE) is swapped out at max_piece == victim_max.
+    let (mut f, now, victim) = setup_stalled_actor(false).await;
+    let mut actor = f.actor(CHOKED_REPLACE_GRACE);
+    assert!(!actor.continuity.active_peers.ever_unchoked(victim));
+    actor.refresh.start_probe(now, victim, true);
+    actor.candidates.learn(CANDIDATE, CandidateKind::Pex);
+    actor.candidates.learn(addr(1), CandidateKind::Pex);
+    let (upstream, remote) = make_probe_upstream(CANDIDATE, 100).await;
+    actor.on_probe_receipt(upstream, now, true);
+    assert!(
+        actor.activation.is_some(),
+        "stalled_pool && !can_skip must accept replacement at same max_piece for choked zero-output victim"
+    );
+    let mut remote = PeerSession::new(remote);
+    remote.send(&PeerMessage::Unchoke).await.unwrap();
+    let serve = async {
+        for (chunk, data) in [(0u16, b"ab"), (1u16, b"cd")] {
+            loop {
+                let message = remote.read_message().await.unwrap();
+                if matches!(message, PeerMessage::Unknown { id: 6, .. }) {
+                    assert_eq!(message, chunk_request(80, chunk));
+                    break;
+                }
+            }
+            remote
+                .send(&ace_wire::live_codec::build_piece(
+                    0, 80, chunk, [0; 8], data,
+                ))
+                .await
+                .unwrap();
+        }
+    };
+    tokio::join!(finish(&mut actor), serve);
+    assert_eq!(actor.peers.len(), 4);
+    assert!(!actor.peers.contains_key(&victim));
+    assert!(actor.peers.values().any(|peer| peer.addr == CANDIDATE));
+    // Its window was not behind, so its hold stays a fallback that refill can lift.
+    assert!(
+        actor.candidates.release_choked_holds(Instant::now()),
+        "the retired choked victim gets a releasable hold"
+    );
+    assert_eq!(actor.refresh.evictions, 1);
+    shutdown_peer_runtimes(&mut actor.peers).await;
+
+    // (b) Once the victim has ever unchoked (even if now re-choked), the same replacement at
+    // max_piece == victim_max is rejected.
+    let (mut f, now, victim) = setup_stalled_actor(true).await;
+    let mut actor = f.actor(CHOKED_REPLACE_GRACE);
+    assert!(actor.continuity.active_peers.ever_unchoked(victim));
+    actor.refresh.start_probe(now, victim, true);
+    actor.candidates.learn(CANDIDATE, CandidateKind::Pex);
+    let (upstream, _remote) = make_probe_upstream(CANDIDATE, 100).await;
+    actor.on_probe_receipt(upstream, now, true);
+    assert!(
+        actor.refresh.probe.is_some(),
+        "probe must not be abandoned; victim_max must confirm stalled_pool"
+    );
+    assert!(
+        actor.activation.is_none(),
+        "ever_unchoked victim must reject replacement at same max_piece"
+    );
+    shutdown_peer_runtimes(&mut actor.peers).await;
 }
