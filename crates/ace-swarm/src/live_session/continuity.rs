@@ -532,7 +532,6 @@ impl Continuity {
     /// stale. A piece below `piece` that the peer holds gets nothing from this chunk: a peer
     /// that keeps sending other pieces may never send it. Output alone no longer decides either.
     pub(super) fn note_peer_chunk(&mut self, peer_id: u64, piece: u64, now: EffectiveInstant) {
-        self.active_peers.note_answered(peer_id);
         // The piece being received is nearly always the newest entry, and otherwise one of the
         // few that the other admitted peers are sending: a peer sends its pieces one after
         // another, so about one entry per admitted peer is active at once. Only that many of

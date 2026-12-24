@@ -820,8 +820,9 @@ async fn a_peer_is_unresponsive_only_after_silence_through_several_timeouts() {
         // Throughout, the only source was asked again for all it was asked before.
         assert_eq!(actor.continuity.active_peers.in_flight_count(1), 3);
 
-        // A chunk that nobody asked it for proves nothing, but one that was asked for does.
-        actor.on_message(1, addr(1), chunk_message(9, 0)).await;
+        // A choke takes the requests back, but a new chunk of them still shows that it serves.
+        actor.on_message(1, addr(1), PeerMessage::Choke).await;
+        assert_eq!(actor.continuity.active_peers.in_flight_count(1), 0);
         assert_eq!(unanswered(actor), 3);
         actor.on_message(1, addr(1), chunk_message(0, 0)).await;
         assert_eq!(unanswered(actor), 0);

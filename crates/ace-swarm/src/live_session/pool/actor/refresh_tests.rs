@@ -1700,6 +1700,15 @@ fn persistent_choked_zero_output_peer_is_replaced_after_grace_when_covered() {
     assert_eq!(refresh.lagging_victim(before_grace, f, &mixed), None);
     assert_eq!(refresh.lagging_victim(at_grace, f, &mixed), Some(2));
     assert_eq!(stalled_victim(&mixed, None), Some(2));
+    // When every peer went quiet, for example with the network down, none covers for a swap.
+    let quiet = UpstreamView {
+        unanswered_timeouts: crate::scheduler::UNANSWERED_TIMEOUT_LIMIT,
+        ..view(1, 100)
+    };
+    assert_eq!(
+        refresh.lagging_victim(at_grace, f, &[quiet, unresponsive]),
+        None
+    );
     // One timeout fewer is an ordinary slow moment of a peer at the live edge.
     let slow = UpstreamView {
         unanswered_timeouts: crate::scheduler::UNANSWERED_TIMEOUT_LIMIT - 1,
