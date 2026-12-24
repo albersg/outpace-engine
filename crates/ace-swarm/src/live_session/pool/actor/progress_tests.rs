@@ -789,3 +789,84 @@ async fn an_expiring_parked_solo_does_not_reserve_the_only_backup_slot() {
     })
     .await;
 }
+
+/// Runs one retransmit sweep `at` after `start`.
+async fn sweep(actor: &mut PoolActor<'_>, start: Instant, at: Duration) {
+    retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, start + at).await;
+}
+
+#[tokio::test]
+async fn a_peer_is_unresponsive_only_after_silence_through_several_timeouts() {
+    with_peers(1, LAST_PIECE, async |actor, requests| {
+        assert_eq!(take_requests(&mut requests[0]), vec![0, 1, 2]);
+        let unanswered =
+            |actor: &PoolActor<'_>| actor.continuity.active_peers.unanswered_timeouts(1);
+        let timeout = actor.live_recovery.request_timeout();
+        let start = Instant::now();
+        age_requests(actor.continuity, Duration::from_secs(10));
+
+        // Three pieces come due together: that is one timeout, not three.
+        sweep(actor, start, Duration::ZERO).await;
+        assert_eq!(unanswered(actor), 1);
+        // The next sweeps run before another whole timeout has passed.
+        age_requests(actor.continuity, Duration::from_secs(10));
+        sweep(actor, start, timeout / 2).await;
+        assert_eq!(unanswered(actor), 1);
+        for (round, expected) in [(1, 2), (2, 3)] {
+            age_requests(actor.continuity, Duration::from_secs(10));
+            sweep(actor, start, timeout * round).await;
+            assert_eq!(unanswered(actor), expected);
+        }
+        // Throughout, the only source was asked again for all it was asked before.
+        assert_eq!(actor.continuity.active_peers.in_flight_count(1), 3);
+
+        // A choke takes the requests back, but a new chunk of them still shows that it serves.
+        actor.on_message(1, addr(1), PeerMessage::Choke).await;
+        assert_eq!(actor.continuity.active_peers.in_flight_count(1), 0);
+        assert_eq!(unanswered(actor), 3);
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        assert_eq!(unanswered(actor), 0);
+
+        // The same chunk again brings nothing new, so it does not clear a later timeout.
+        actor.on_message(1, addr(1), PeerMessage::Unchoke).await;
+        age_requests(actor.continuity, Duration::from_secs(10));
+        sweep(actor, start, timeout * 4).await;
+        assert_eq!(unanswered(actor), 1);
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        assert_eq!(unanswered(actor), 1);
+        actor.on_message(1, addr(1), chunk_message(0, 1)).await;
+        assert_eq!(unanswered(actor), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_slow_peer_that_still_delivers_is_never_unresponsive() {
+    // Peer 2 can take what peer 1 is slow with, so the pieces of peer 1 do time out.
+    with_peers(2, LAST_PIECE, async |actor, _requests| {
+        let slow = (1..=2)
+            .find(|&id| actor.continuity.active_peers.has_in_flight(id, 0))
+            .unwrap();
+        for chunk in 0..2u8 {
+            let piece = u32::from(chunk);
+            if !actor
+                .continuity
+                .active_peers
+                .has_in_flight(slow, u64::from(piece))
+            {
+                continue;
+            }
+            age_requests(actor.continuity, Duration::from_secs(10));
+            actor
+                .on_message(slow, addr(slow as u8), chunk_message(piece, 0))
+                .await;
+            sweep(actor, Instant::now(), Duration::ZERO).await;
+            assert_eq!(
+                actor.continuity.active_peers.unanswered_timeouts(slow),
+                0,
+                "its chunk is newer than the timeout"
+            );
+        }
+    })
+    .await;
+}

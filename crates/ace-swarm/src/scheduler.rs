@@ -8,6 +8,7 @@
 //! [`ace_wire::live::LivePicker`] / [`ace_wire::reassembly::PieceReassembler`].
 
 use ace_wire::extended::LivePosition;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
@@ -59,6 +60,9 @@ pub struct PeerAssignment {
     pub piece: u64,
 }
 
+/// Request timeouts in a row without a new chunk after which a peer counts as unresponsive.
+pub(crate) const UNANSWERED_TIMEOUT_LIMIT: u32 = 3;
+
 #[derive(Debug, Clone)]
 struct ActivePeer {
     /// The peer's host. Every connection to one host shares a single trusted-head vote
@@ -97,6 +101,9 @@ pub struct ActivePeers {
     /// assignment places such a piece on another covering peer first. Usually empty;
     /// bounded by the request window and pruned as the cursor moves.
     reissued: Vec<(u64, u64)>,
+    /// Peers that left request timeouts unanswered: how many in a row, and when the last one
+    /// counted. Usually empty, which keeps [`note_answered`](Self::note_answered) cheap.
+    unanswered: BTreeMap<u64, (u32, std::time::Instant)>,
 }
 
 /// One host's trusted-head vote: its highest advertised edge and the connection holding it.
@@ -133,6 +140,7 @@ impl ActivePeers {
                 delivery_ms: 0,
             },
         );
+        self.unanswered.remove(&id);
         if replaced.is_some() && self.holds_top_edge(id) {
             // A re-registered id may have moved host; recompute rather than patch.
             self.rebuild_top_edges();
@@ -699,6 +707,7 @@ impl ActivePeers {
         let Some(peer) = self.peers.remove(&id) else {
             return Vec::new();
         };
+        self.unanswered.remove(&id);
         if self.holds_top_edge(id) {
             self.rebuild_top_edges();
         }
@@ -747,6 +756,52 @@ impl ActivePeers {
         let start = self.reissued.partition_point(|&(p, _)| p < piece);
         let end = self.reissued.partition_point(|&(p, _)| p <= piece);
         self.reissued.drain(start..end);
+    }
+
+    /// The requests for `due` timed out at `now`. Count it against each peer that holds one of
+    /// them, once however many it holds and at most once per `timeout`, unless `delivering`
+    /// says that the peer is still sending. Decides only which peer to replace first: request
+    /// placement does not read it.
+    pub(crate) fn note_timeout(
+        &mut self,
+        due: &[u64],
+        now: std::time::Instant,
+        timeout: std::time::Duration,
+        delivering: impl Fn(u64) -> bool,
+    ) {
+        for (&id, peer) in &self.peers {
+            if !due.iter().any(|piece| peer.in_flight.contains(piece)) {
+                continue;
+            }
+            if delivering(id) {
+                self.unanswered.remove(&id);
+                continue;
+            }
+            match self.unanswered.entry(id) {
+                Entry::Vacant(entry) => {
+                    entry.insert((1, now));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (count, last) = entry.get_mut();
+                    if now.saturating_duration_since(*last) >= timeout {
+                        *count = count.saturating_add(1);
+                        *last = now;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Peer `id` sent bytes that we did not have, so it does serve us.
+    pub(crate) fn note_answered(&mut self, id: u64) {
+        if !self.unanswered.is_empty() {
+            self.unanswered.remove(&id);
+        }
+    }
+
+    /// Request timeouts in a row that peer `id` left unanswered.
+    pub(crate) fn unanswered_timeouts(&self, id: u64) -> u32 {
+        self.unanswered.get(&id).map_or(0, |&(count, _)| count)
     }
 
     /// A request for `piece` timed out: requeue it, and prefer a covering peer other than

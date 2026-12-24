@@ -836,5 +836,58 @@ async fn http_stays_when_its_new_address_cannot_be_recorded() {
     .await;
 }
 
+#[tokio::test]
+async fn shutdown_waits_for_port_mapping_removal() {
+    let dir = TestDir::new("units-unmap-shutdown");
+    let config = Config {
+        bind: ANY.parse().unwrap(),
+        data_dir: dir.to_path_buf(),
+        cache_dir: dir.join("cache"),
+        networks: vec![],
+        enable_inbound: false,
+        ..Config::default()
+    };
+    let runtime = build_runtime(config.clone(), vec![]).await.unwrap();
+    let cast = Arc::new(crate::cast::CastService::new());
+    let summary = crate::engine_summary::EngineSummary::from_config(&config, vec![]);
+    let units = ListenerUnits::new(
+        Shared {
+            broadcasts: runtime.broadcasts.clone(),
+            seed_registry: runtime.seed_registry.clone(),
+            identity: runtime.identity.clone(),
+            announce_port: runtime.announce_port_tx.clone(),
+            reachability: runtime.reachability_tx.clone(),
+            relay_sources: runtime.relay_sources,
+            network: summary.network(),
+            cast,
+            data_dir: config.data_dir.clone(),
+            support: crate::support::SupportService::new(
+                runtime.manager.clone(),
+                runtime.seed_registry.clone(),
+            ),
+        },
+        &config,
+    );
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let removed = Arc::new(AtomicBool::new(false));
+    let removed_flag = removed.clone();
+    let task = tokio::spawn(async move {
+        let _ = shutdown_rx.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        removed_flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+    units.running.lock().await.mapping.handle = Some(PortMapHandle::from_shutdown_task_for_test(
+        shutdown_tx,
+        task,
+    ));
+    units.shutdown().await.unwrap();
+    assert!(
+        removed.load(std::sync::atomic::Ordering::Acquire),
+        "ListenerUnits::shutdown must wait for the port mapping removal task"
+    );
+    runtime.broadcasts.shutdown().await.unwrap();
+    assert!(runtime.manager.shutdown().await);
+}
+
 #[path = "tests_declarations.rs"]
 mod declarations;

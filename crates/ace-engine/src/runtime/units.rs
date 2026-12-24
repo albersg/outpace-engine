@@ -360,7 +360,7 @@ impl ListenerUnits {
             rtmp.stop(deadline).await;
         }
         let srt = running.stop_srt().await;
-        running.mapping.tasks.shutdown().await;
+        running.mapping.stop().await;
         if let Some(inbound) = &mut running.inbound {
             inbound.tasks.shutdown().await;
         }
