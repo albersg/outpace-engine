@@ -160,6 +160,7 @@ impl PoolActor<'_> {
             unchoked: self.continuity.active_peers.is_unchoked(id),
             ever_unchoked: self.continuity.active_peers.ever_unchoked(id) || peer.produced_output,
             produced_output: peer.produced_output,
+            unanswered_timeouts: self.continuity.active_peers.unanswered_timeouts(id),
         }
     }
 
@@ -303,11 +304,11 @@ impl PoolActor<'_> {
             return;
         };
         let can_skip = stalled_pool && self.windows_exhausted(freshness.next_needed);
-        let victim_choked = !can_skip
+        let victim_idle = !can_skip
             && self
                 .peers
                 .get(&victim)
-                .is_some_and(|peer| self.upstream_view(victim, peer).is_choked_zero_output());
+                .is_some_and(|peer| self.upstream_view(victim, peer).serves_nothing());
         if !stalled_pool {
             self.refresh
                 .probe
@@ -317,7 +318,7 @@ impl PoolActor<'_> {
                     (upstream.window.max_piece.max(0) as u64) < freshness.eviction_floor(),
                 );
         }
-        let swap_ok = if victim_choked {
+        let swap_ok = if victim_idle {
             refresh::covers_for_choked_swap(freshness, &upstream.window)
         } else {
             covers_for_swap(freshness, victim_max, &upstream.window, can_skip)
@@ -407,12 +408,12 @@ impl PoolActor<'_> {
             return;
         };
         let can_skip = stalled_pool && self.windows_exhausted(freshness.next_needed);
-        let victim_choked = !can_skip
+        let victim_idle = !can_skip
             && self
                 .peers
                 .get(&victim)
-                .is_some_and(|peer| self.upstream_view(victim, peer).is_choked_zero_output());
-        let swap_ok = if victim_choked {
+                .is_some_and(|peer| self.upstream_view(victim, peer).serves_nothing());
+        let swap_ok = if victim_idle {
             refresh::covers_for_choked_swap(freshness, &upstream.window)
         } else {
             covers_for_swap(freshness, victim_max, &upstream.window, can_skip)
@@ -453,8 +454,8 @@ impl PoolActor<'_> {
             recovery_piece,
         );
         let addr = replaced.expect("probe victim rechecked in this turn");
-        if victim_choked {
-            // Its window was not behind: it only never served. Refill may lift the hold
+        if victim_idle {
+            // Its window was not behind: it only did not serve. Refill may lift the hold
             // if every other candidate is gone, so it stays a fallback.
             self.candidates
                 .cool_down_choked(addr, now + refresh::LAGGING_PEER_COOLDOWN);

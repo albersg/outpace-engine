@@ -18,6 +18,7 @@ fn view(id: u64, max_piece: u64) -> UpstreamView {
         unchoked: true,
         ever_unchoked: true,
         produced_output: true,
+        unanswered_timeouts: 0,
     }
 }
 
@@ -946,6 +947,7 @@ async fn probe_rechecks_the_current_cursor_cover_victim_and_effective_stale_budg
     for changed in [
         "cursor",
         "cover",
+        "quiet-cover",
         "coverage-floor",
         "victim",
         "terminal-worker",
@@ -961,6 +963,20 @@ async fn probe_rechecks_the_current_cursor_cover_victim_and_effective_stale_budg
             "cover" => {
                 actor.continuity.set_peer_unchoked(1, false);
                 actor.continuity.set_peer_unchoked(2, false);
+            }
+            "quiet-cover" => {
+                let Continuity {
+                    active_peers,
+                    scheduler,
+                    ..
+                } = &mut *actor.continuity;
+                assert!(active_peers.claim(1, 80, scheduler));
+                assert!(active_peers.claim(2, 81, scheduler));
+                let timeout = Duration::from_secs(1);
+                for round in 0..crate::scheduler::UNANSWERED_TIMEOUT_LIMIT {
+                    let at = Instant::now() + timeout * round;
+                    active_peers.note_timeout(&[80, 81], at, timeout, |_| false);
+                }
             }
             "coverage-floor" => {
                 for id in [1, 2] {
@@ -1677,6 +1693,7 @@ fn persistent_choked_zero_output_peer_is_replaced_after_grace_when_covered() {
         unchoked: false,
         ever_unchoked: false,
         produced_output: false,
+        unanswered_timeouts: 0,
     };
     let peers = [view(1, 100), choked];
 
@@ -1689,6 +1706,38 @@ fn persistent_choked_zero_output_peer_is_replaced_after_grace_when_covered() {
     let at_grace = base + CHOKED_REPLACE_GRACE;
     assert_eq!(refresh.lagging_victim(at_grace, f, &peers), Some(2));
     assert!(refresh.victim_lags(at_grace, f, &choked));
+
+    let unresponsive = UpstreamView {
+        unanswered_timeouts: crate::scheduler::UNANSWERED_TIMEOUT_LIMIT,
+        ..view(2, 10_000)
+    };
+    let mixed = [view(1, 100), unresponsive];
+    assert_eq!(refresh.lagging_victim(before_grace, f, &mixed), None);
+    assert_eq!(refresh.lagging_victim(at_grace, f, &mixed), Some(2));
+    assert_eq!(stalled_victim(&mixed, None), Some(2));
+    // It goes before a peer that never unchoked us: that one holds none of our requests.
+    let never_unchoked = UpstreamView { id: 3, ..choked };
+    let both = [view(1, 100), never_unchoked, unresponsive];
+    assert_eq!(refresh.lagging_victim(at_grace, f, &both), Some(2));
+    assert_eq!(stalled_victim(&both, None), Some(2));
+    // When every peer went quiet, for example with the network down, none covers for a swap.
+    let quiet = UpstreamView {
+        unanswered_timeouts: crate::scheduler::UNANSWERED_TIMEOUT_LIMIT,
+        ..view(1, 100)
+    };
+    assert_eq!(
+        refresh.lagging_victim(at_grace, f, &[quiet, unresponsive]),
+        None
+    );
+    // One timeout fewer is an ordinary slow moment of a peer at the live edge.
+    let slow = UpstreamView {
+        unanswered_timeouts: crate::scheduler::UNANSWERED_TIMEOUT_LIMIT - 1,
+        ..unresponsive
+    };
+    assert_eq!(
+        refresh.lagging_victim(at_grace, f, &[view(1, 100), slow]),
+        None
+    );
 
     // Swap eligibility accepts a fresh covering peer matching the choked peer's advertised head.
     assert!(!covers_for_swap(f, 100, &window(0, 100), false));

@@ -297,7 +297,8 @@ never a problem; with tiny budgets, startup fails with `broadcast_store_too_smal
 
 `OUTPACE_TRACKERS` (comma-separated tracker URLs) replaces the default tracker for **new**
 broadcasts. Outpace announces itself only to `udp://` trackers. To announce to a tracker on a
-private address, also set `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1`.
+private address (a Tailscale `100.64.x.x` one counts as private), also set
+`OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1`.
 
 The same variable also matters on the **receiving** side. When another Outpace daemon or
 `outpace play` looks up a broadcast's content id through the peer-metadata fallback, it asks
