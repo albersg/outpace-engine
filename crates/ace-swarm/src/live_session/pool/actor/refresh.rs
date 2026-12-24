@@ -104,6 +104,8 @@ impl UpstreamView {
         self.is_choked_zero_output() || self.is_unresponsive()
     }
 
+    /// The peer delivers at the cursor, so another one may be replaced. A peer that stopped
+    /// answering does not vouch for a swap, whatever it delivered before.
     pub(super) fn covers(self, freshness: Freshness) -> bool {
         self.covers_at(freshness.next_needed, freshness.eviction_floor())
     }
@@ -111,6 +113,7 @@ impl UpstreamView {
     fn covers_at(&self, next_needed: u64, floor: u64) -> bool {
         self.unchoked
             && self.produced_output
+            && !self.is_unresponsive()
             && self.max_piece >= floor
             && self.max_piece >= next_needed
             && self.min_piece <= next_needed
@@ -322,7 +325,8 @@ impl UpstreamRefresh {
     }
 
     /// The lagging upstream to replace, if any, among those past their minimum tenure:
-    /// one that serves nothing first, then one that chokes us, then one with nothing in
+    /// one that leaves requests unanswered first, since each request it holds costs a timeout,
+    /// then any other that serves nothing, then one that chokes us, then one with nothing in
     /// flight, then the oldest window end, the fewest requests in flight and the lowest id.
     /// Only while another upstream that is not lagging, has unchoked us, has produced output
     /// and still answers covers the cursor, so replacement never removes our only working
@@ -342,6 +346,7 @@ impl UpstreamRefresh {
             .filter(|peer| self.eligible_victim(now, floor, peer))
             .min_by_key(|peer| {
                 (
+                    !peer.is_unresponsive(),
                     !peer.serves_nothing(),
                     peer.unchoked,
                     peer.in_flight > 0,
@@ -352,17 +357,13 @@ impl UpstreamRefresh {
             })?;
         peers
             .iter()
-            .any(|peer| {
-                peer.id != victim.id
-                    && !peer.is_unresponsive()
-                    && peer.covers_at(freshness.next_needed, floor)
-            })
+            .any(|peer| peer.id != victim.id && peer.covers_at(freshness.next_needed, floor))
             .then_some(victim.id)
     }
 }
 
-/// Choose a victim for a stalled pool, a choked or unresponsive one first, retaining at least
-/// one existing outbound upstream.
+/// Choose a victim for a stalled pool, an unresponsive one first and then a choked one,
+/// retaining at least one existing outbound upstream.
 pub(super) fn stalled_victim(peers: &[UpstreamView], inbound: Option<u64>) -> Option<u64> {
     peers
         .iter()
@@ -373,7 +374,8 @@ pub(super) fn stalled_victim(peers: &[UpstreamView], inbound: Option<u64>) -> Op
         })
         .min_by_key(|peer| {
             (
-                peer.unchoked && !peer.is_unresponsive(),
+                !peer.is_unresponsive(),
+                peer.unchoked,
                 peer.max_piece,
                 peer.id,
             )
