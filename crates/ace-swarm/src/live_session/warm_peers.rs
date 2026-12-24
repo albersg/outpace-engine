@@ -117,7 +117,7 @@ fn normalize(path: &Path) -> Option<PathBuf> {
     }
     Some(result)
 }
-pub(super) fn endpoint_allowed(addr: SocketAddrV4, allow_loopback: bool) -> bool {
+pub(crate) fn endpoint_allowed(addr: SocketAddrV4, allow_loopback: bool) -> bool {
     let ip = addr.ip();
     let octets = ip.octets();
     addr.port() != 0

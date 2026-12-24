@@ -377,11 +377,14 @@ async fn dht_walk_with_bootstraps(
         bootstraps,
         resolver,
         cache,
+        true,
         on_response,
     )
     .await
 }
 
+/// `filter_non_global` drops the non-global nodes and peers of every reply. Every mainline
+/// walk sets it: a public node must not steer our traffic into a private network.
 #[allow(clippy::too_many_arguments)]
 async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
     query: LookupQuery,
@@ -391,6 +394,7 @@ async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
     bootstraps: &[&str],
     resolver: Resolver,
     cache: Option<&NodeCache>,
+    filter_non_global: bool,
     on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> R,
 ) -> DhtWalkMetrics {
     let deadline = tokio::time::Instant::now() + budget;
@@ -410,6 +414,7 @@ async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
         cache,
         MAX_QUERIES,
         query,
+        filter_non_global,
         on_response,
     )
     .await
@@ -488,6 +493,7 @@ async fn dht_walk_from_bootstrap_seeds(
         cache,
         MAX_QUERIES,
         LookupQuery::GetPeers,
+        false,
         on_response,
     )
     .await
@@ -511,6 +517,7 @@ async fn dht_walk_frontier(
         None,
         MAX_QUERIES,
         LookupQuery::GetPeers,
+        false,
         on_response,
     )
     .await
@@ -908,6 +915,7 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
     cache: Option<&NodeCache>,
     max_queries: usize,
     lookup: LookupQuery,
+    filter_non_global: bool,
     mut on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> R,
 ) -> DhtWalkMetrics {
     let node_id = session_node_id();
@@ -1098,7 +1106,7 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
         let Ok((n, SocketAddr::V4(src))) = received else {
             continue;
         };
-        let Some(resp) = parse_response(&buf[..n]) else {
+        let Some(mut resp) = parse_response(&buf[..n]) else {
             // Rejected before correlation: either a node's KRPC error or genuinely
             // malformed/hostile traffic. Bucket the two apart for diagnostics.
             let error_txid = krpc_error_txid(&buf[..n]);
@@ -1143,6 +1151,16 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
         }
         metrics.valid_responses += 1;
         responded.insert(src);
+        if filter_non_global {
+            // Before anything reads the reply: an address that is never used must neither
+            // count as a result, which would skip the recovery round, nor keep an announce
+            // waiting for a closer node.
+            let allowed = |addr: &SocketAddrV4| {
+                crate::live_session::warm_peers::endpoint_allowed(*addr, false)
+            };
+            resp.nodes.retain(|(_, addr)| allowed(addr));
+            resp.peers.retain(allowed);
+        }
         if let Some(node) = bootstraps.iter_mut().find(|node| node.addr == src) {
             node.answered = true;
             if let Some(stats) = stats {
@@ -1550,7 +1568,7 @@ mod tests {
         use std::sync::{Arc, Condvar, Mutex};
         let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let seed = v4_addr(&responder);
-        let peer: SocketAddrV4 = "127.0.0.1:43210".parse().unwrap();
+        let peer: SocketAddrV4 = "1.2.3.4:43210".parse().unwrap();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let slow_started = Arc::new(AtomicUsize::new(0));
         let slow_finished = Arc::new(AtomicUsize::new(0));
@@ -1644,7 +1662,7 @@ mod tests {
         let healthy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let silent_addr = v4_addr(&silent);
         let healthy_addr = v4_addr(&healthy);
-        let peer: SocketAddrV4 = "127.0.0.1:43211".parse().unwrap();
+        let peer: SocketAddrV4 = "1.2.3.4:43211".parse().unwrap();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let resolver = Resolver::controlled({
             let gate = gate.clone();
@@ -2510,6 +2528,7 @@ mod tests {
             None,
             MAX_QUERIES,
             LookupQuery::GetPeers,
+            false,
             |_src, resp| {
                 accepted |= resp.peers.contains(&peer);
                 false
@@ -2520,6 +2539,63 @@ mod tests {
         assert!(!accepted, "reply past INFLIGHT_TTL was correlated");
         assert_eq!(metrics.valid_responses, 0);
         assert_eq!(metrics.uncorrelated_responses, 1);
+    }
+
+    #[tokio::test]
+    async fn dht_walk_drops_non_global_referred_nodes_when_filtering() {
+        let seed_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let seed = v4_addr(&seed_sock);
+        let referred_loopback = v4_addr(&target_sock);
+        let referred_private: SocketAddrV4 = "192.168.1.1:6881".parse().unwrap();
+
+        let replier = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, caller) = seed_sock.recv_from(&mut buf).await.unwrap();
+            let resp = response_with(
+                &buf_txid(&buf[..n]),
+                &[],
+                &[
+                    ([1u8; 20], referred_loopback),
+                    ([2u8; 20], referred_private),
+                ],
+            );
+            seed_sock.send_to(&resp, caller).await.unwrap();
+        });
+
+        let mut frontier = BTreeMap::new();
+        frontier.insert([0xff; 20], seed);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut offered = 0;
+        let metrics = dht_walk_owned(
+            &[0u8; 20],
+            Instant::now() + Duration::from_millis(400),
+            &client,
+            frontier,
+            Vec::new(),
+            tokio::task::JoinSet::new(),
+            None,
+            MAX_QUERIES,
+            LookupQuery::GetPeers,
+            true,
+            |_, resp| {
+                offered += resp.nodes.len();
+                false
+            },
+        )
+        .await;
+        replier.await.unwrap();
+
+        let mut probe = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), target_sock.recv_from(&mut probe))
+                .await
+                .is_err(),
+            "DHT walk must not send queries to referred non-global nodes"
+        );
+        assert_eq!(metrics.nodes_queried, 1);
+        // An announce waits for closer nodes it is told about, so it must not hear of these.
+        assert_eq!(offered, 0);
     }
 
     #[tokio::test]
@@ -2697,6 +2773,7 @@ mod tests {
             None,
             CAP,
             LookupQuery::GetPeers,
+            false,
             |_, _| false,
         )
         .await;
@@ -2982,7 +3059,7 @@ mod tests {
             SocketAddr::V4(v4_addr(&dead)),
             SocketAddr::V4(v4_addr(&live)),
         ];
-        let peer: SocketAddrV4 = "10.0.0.9:9999".parse().unwrap();
+        let peer: SocketAddrV4 = "1.2.3.4:9999".parse().unwrap();
         let server = answer_once(live, move |txid| response_with(txid, &[peer], &[]));
         let resolver = Resolver::controlled(move |_| Ok(addrs.clone()));
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3269,6 +3346,45 @@ mod tests {
         assert!(elapsed < Duration::from_millis(300), "took {elapsed:?}");
     }
 
+    #[tokio::test]
+    async fn only_usable_peers_reach_the_caller_and_suppress_the_recovery_round() {
+        let global: SocketAddrV4 = "1.2.3.4:8621".parse().unwrap();
+        let non_global: Vec<SocketAddrV4> =
+            ["127.0.0.1:43210", "192.168.1.1:80", "100.64.0.1:8621"]
+                .map(|peer| peer.parse().unwrap())
+                .to_vec();
+        for (usable, rounds) in [(vec![], 1), (vec![global], 0)] {
+            let router_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let router = v4_addr(&router_sock);
+            let peers = [non_global.clone(), usable.clone()].concat();
+            let (router_task, _asked) = scripted_router(router_sock, move |_, _, txid| {
+                Some(response_with(txid, &peers, &[]))
+            });
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut collected = BTreeSet::new();
+            let metrics = dht_walk_owned(
+                &[0; 20],
+                Instant::now() + Duration::from_secs(2),
+                &client,
+                BTreeMap::from([([0xff; 20], router)]),
+                vec![BootstrapNode {
+                    addr: router,
+                    answered: false,
+                }],
+                tokio::task::JoinSet::new(),
+                None,
+                MAX_QUERIES,
+                LookupQuery::GetPeers,
+                true,
+                |_, resp| collect_response_peers(resp, &mut collected, 8, &mut |_| true),
+            )
+            .await;
+            router_task.abort();
+            assert_eq!(collected.into_iter().collect::<Vec<_>>(), usable);
+            assert_eq!(metrics.recovery_queries, rounds, "{metrics:?}");
+        }
+    }
+
     /// A reply carrying a BEP-44 item (`r.v`) and neither peers nor nodes.
     fn item_only_response(txid: &[u8]) -> Vec<u8> {
         let mut r: BTreeMap<Vec<u8>, Bencode> = BTreeMap::new();
@@ -3310,6 +3426,7 @@ mod tests {
                 None,
                 MAX_QUERIES,
                 lookup,
+                false,
                 |_, resp| WalkStep {
                     stop: false,
                     accepted: accept && resp.item.is_some(),
@@ -3597,7 +3714,7 @@ mod tests {
         // Before #522 it ended at once with no peers.
         let remembered_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let remembered = v4_addr(&remembered_sock);
-        let peer: SocketAddrV4 = "10.0.0.4:4444".parse().unwrap();
+        let peer: SocketAddrV4 = "1.2.3.4:4444".parse().unwrap();
         let server = answer_once(remembered_sock, move |txid| {
             response_with(txid, &[peer], &[])
         });
@@ -3665,13 +3782,15 @@ mod tests {
         let release = gate.clone();
         let cache = NodeCache::new();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let metrics = dht_walk_with_bootstraps(
+        let metrics = dht_query_walk_with_bootstraps(
+            LookupQuery::GetPeers,
             &[0; 20],
             Duration::from_secs(3),
             &client,
             &["first.invalid:1", "late.invalid:1"],
             resolver.clone(),
             Some(&cache),
+            false, // both routers are on loopback
             |_, response| {
                 // B's reply has been accepted while B is still unresolved: only now let
                 // its lookup finish.

@@ -202,7 +202,7 @@ pub(crate) mod inbound;
 mod reconnect;
 mod solo;
 use reconnect::{referral_allowed, CandidateKind, SessionCandidates};
-mod warm_peers;
+pub(crate) mod warm_peers;
 pub use warm_peers::WarmPeerCache;
 pub(super) struct ConnectedUpstream {
     pub(super) session: PeerSession<TcpStream>,

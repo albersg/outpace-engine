@@ -68,6 +68,16 @@ impl TrackerPolicy {
             allow_non_global: TRACKER_ALLOW_NON_GLOBAL.load(Ordering::Relaxed),
         }
     }
+
+    /// Whether a peer that a tracker returned may be dialed. Port 0 is never dialable; a
+    /// metadata lookup announces it (#577), so trackers can hand such entries back, and
+    /// dialing one can cost a full connect timeout. A public tracker must not steer us to a
+    /// non-global address, but the peers of an allowed private tracker live at such addresses.
+    fn permits_peer(self, peer: SocketAddrV4) -> bool {
+        peer.port() != 0
+            && (self.allow_non_global
+                || crate::live_session::warm_peers::endpoint_allowed(peer, false))
+    }
 }
 
 /// Maximum number of tracker URLs processed from one (untrusted) list.
@@ -94,6 +104,15 @@ pub(crate) async fn resolve_trackers_with_resolver(
     policy: TrackerPolicy,
     resolver: &Resolver,
 ) -> Vec<SocketAddrV4> {
+    resolve_trackers_scoped_with_resolver(trackers, policy, resolver, None).await
+}
+
+pub(crate) async fn resolve_trackers_scoped_with_resolver(
+    trackers: &[String],
+    policy: TrackerPolicy,
+    resolver: &Resolver,
+    scope: Option<u64>,
+) -> Vec<SocketAddrV4> {
     let mut out = Vec::new();
     for t in trackers.iter().take(MAX_TRACKERS) {
         if t.len() > MAX_TRACKER_URL_LEN {
@@ -107,13 +126,14 @@ pub(crate) async fn resolve_trackers_with_resolver(
         if hostport.is_empty() {
             continue;
         }
-        if let Ok(addrs) = resolver.lookup(hostport).await {
+        let resolved = hostport.parse::<std::net::SocketAddr>().is_err();
+        if let Ok(addrs) = resolver.lookup_scoped(scope, hostport).await {
             for a in addrs {
                 if let std::net::SocketAddr::V4(v4) = a {
-                    if policy.allow_non_global || !is_non_global_v4(v4.ip()) {
+                    if policy.allow_non_global || tracker_host_allowed(*v4.ip(), resolved) {
                         out.push(v4);
+                        break; // one resolved addr per tracker is enough
                     }
-                    break; // one resolved addr per tracker is enough
                 }
             }
         }
@@ -121,17 +141,16 @@ pub(crate) async fn resolve_trackers_with_resolver(
     out
 }
 
-/// True for IPv4 destinations we refuse to send untrusted-tracker traffic to by default:
-/// loopback, private, link-local (incl. the 169.254.169.254 cloud metadata endpoint),
-/// multicast, broadcast, unspecified, and documentation ranges.
-fn is_non_global_v4(ip: &std::net::Ipv4Addr) -> bool {
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || ip.is_documentation()
+/// Whether untrusted-tracker traffic may go to `ip` by default: only a globally routable
+/// destination, by the same rule as for referred peers. `resolved` says that the tracker was
+/// named and `ip` is the answer. Proxies that answer every lookup with a placeholder of their
+/// own ("fake IP") take it from 198.18.0.0/15, so refusing that range for a name would cut such
+/// a host off from every public tracker. A descriptor that spells out the address has no such
+/// excuse.
+fn tracker_host_allowed(ip: std::net::Ipv4Addr, resolved: bool) -> bool {
+    let [a, b, ..] = ip.octets();
+    crate::live_session::warm_peers::endpoint_allowed(SocketAddrV4::new(ip, 1), false)
+        || (resolved && a == 198 && (18..=19).contains(&b))
 }
 
 /// Discover peers for `infohash` from both the UDP trackers and the mainline DHT. A source
@@ -239,6 +258,8 @@ async fn stream_tracker_peers(
         return;
     }
     let mut jobs = tokio::task::JoinSet::new();
+    let resolver = Resolver::global();
+    let scope = resolver.next_scope();
     let mut urls = trackers.iter().take(MAX_TRACKERS);
     loop {
         while jobs.len() < TRACKER_PARALLELISM {
@@ -249,11 +270,12 @@ async fn stream_tracker_peers(
                 continue;
             }
             let url = url.clone();
+            let resolver = resolver.clone();
             let infohash = *infohash;
             let peer_id = *peer_id;
             jobs.spawn(async move {
                 tracker_exchange(
-                    resolve_trackers_with_policy(&[url], policy),
+                    resolve_trackers_scoped_with_resolver(&[url], policy, &resolver, Some(scope)),
                     &infohash,
                     &peer_id,
                     port,
@@ -267,9 +289,7 @@ async fn stream_tracker_peers(
             break;
         };
         if let Ok(found) = result {
-            // Port 0 is never dialable; a metadata lookup announces it (#577), so trackers
-            // can hand such entries back. Dialing one can cost a full connect timeout.
-            for peer in found.into_iter().filter(|peer| peer.port() != 0) {
+            for peer in found.into_iter().filter(|peer| policy.permits_peer(*peer)) {
                 if peers.send(peer).await.is_err() {
                     return;
                 }
@@ -982,6 +1002,87 @@ mod tests {
         )
         .await;
         assert!(peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tracker_hosts_must_be_global_but_may_resolve_to_a_fake_ip() {
+        let resolver = Resolver::controlled(|host| {
+            let addresses: &[&str] = match host {
+                "fake-ip.invalid:80" => &["198.18.0.7:80"],
+                "overlay.invalid:80" => &["100.64.0.7:80"],
+                "mixed.invalid:80" => &["100.64.0.7:80", "1.2.3.4:80", "1.2.3.5:80"],
+                "public.invalid:80" => &["1.2.3.4:80"],
+                other => panic!("a literal reached the resolver: {other}"),
+            };
+            Ok(addresses.iter().map(|a| a.parse().unwrap()).collect())
+        });
+        let mut resolved = Vec::new();
+        for (policy, host) in [
+            (false, "127.0.0.1"),
+            (false, "192.168.1.5"),
+            (false, "169.254.169.254"),
+            (false, "0.1.2.3"),
+            (false, "100.64.0.1"),
+            (false, "192.0.0.1"),
+            (false, "192.88.99.1"),
+            (false, "198.18.0.1"),
+            (false, "240.0.0.1"),
+            (false, "overlay.invalid"),
+            (false, "fake-ip.invalid"),
+            (false, "mixed.invalid"),
+            (false, "public.invalid"),
+            (false, "1.2.3.4"),
+            (true, "100.64.0.1"),
+            (true, "overlay.invalid"),
+        ] {
+            let urls = [format!("udp://{host}:80/announce")];
+            let policy = TrackerPolicy {
+                allow_non_global: policy,
+            };
+            let found = resolve_trackers_with_resolver(&urls, policy, &resolver).await;
+            if let [address] = found[..] {
+                resolved.push((policy.allow_non_global, host));
+                // A refused address does not hide an allowed one after it.
+                assert!(host != "mixed.invalid" || address == "1.2.3.4:80".parse().unwrap());
+            }
+        }
+        resolver.finish_controlled().await;
+        assert_eq!(
+            resolved,
+            [
+                (false, "fake-ip.invalid"),
+                (false, "mixed.invalid"),
+                (false, "public.invalid"),
+                (false, "1.2.3.4"),
+                (true, "100.64.0.1"),
+                (true, "overlay.invalid"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tracker_peers_must_be_global_unless_private_trackers_are_allowed() {
+        let deny = TrackerPolicy::default();
+        let allow = TrackerPolicy {
+            allow_non_global: true,
+        };
+        for peer in [
+            "127.0.0.1:8621",
+            "192.168.1.5:8621",
+            "100.64.0.1:8621",
+            "169.254.169.254:80",
+            "198.18.0.1:8621",
+            "0.1.2.3:8621",
+            "240.0.0.1:8621",
+        ] {
+            let peer = peer.parse().unwrap();
+            assert!(!deny.permits_peer(peer), "{peer} from a public tracker");
+            assert!(allow.permits_peer(peer), "{peer} from a private tracker");
+        }
+        for policy in [deny, allow] {
+            assert!(policy.permits_peer("1.2.3.4:8621".parse().unwrap()));
+            assert!(!policy.permits_peer("1.2.3.4:0".parse().unwrap()));
+        }
     }
 
     #[test]
