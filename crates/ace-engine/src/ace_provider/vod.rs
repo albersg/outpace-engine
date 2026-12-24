@@ -532,6 +532,12 @@ impl RangeDownloads {
         loop {
             let changed = self.changed.notified();
             let mut active = self.active.lock().await;
+            // Look in the cache first, so a cached piece never depends on what a download does:
+            // the batch for it may be stuck, or a write may have found the disk full. The lock
+            // keeps a batch from ending, and so from caching the piece, between here and below.
+            if let Some(bytes) = cached_piece(&download.store, &download.info, pieces.start).await {
+                return Some(RangeRead::Cached(bytes));
+            }
             if download.no_space.load(Ordering::Acquire) {
                 return None;
             }
@@ -542,10 +548,6 @@ impl RangeDownloads {
                 if let Some(results) = &batch.results {
                     return Some(RangeRead::Batch(batch.pieces.clone(), results.subscribe()));
                 }
-            } else if let Some(bytes) =
-                cached_piece(&download.store, &download.info, pieces.start).await
-            {
-                return Some(RangeRead::Cached(bytes));
             } else if active.len() < MAX_RANGE_DOWNLOADS {
                 let mut end = pieces
                     .end

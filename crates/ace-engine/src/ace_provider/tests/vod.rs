@@ -1168,19 +1168,6 @@ async fn long_cached_vod() -> (Vec<u8>, AceVodContent) {
     let store = registry.lease_store(info.infohash, || {
         PieceStore::new(PIECE, CHUNK, content.len() as u64)
     });
-    for (index, piece) in content.chunks(PIECE as usize).enumerate() {
-        for (chunk, data) in piece.chunks(CHUNK as usize).enumerate() {
-            PieceStore::shared_try_put_chunk_with_header(
-                &store.0,
-                index as u64,
-                chunk as u16,
-                [0; 8],
-                data,
-            )
-            .await
-            .unwrap();
-        }
-    }
     let vod = AceVodContent {
         peer_policy: Default::default(),
         info: Arc::new(info),
@@ -1192,7 +1179,34 @@ async fn long_cached_vod() -> (Vec<u8>, AceVodContent) {
         no_space: Default::default(),
         file_preflight: None,
     };
+    for index in 0..vod.info.piece_count() {
+        cache_piece(&vod, &content, index).await;
+    }
     (content, vod)
+}
+
+async fn cache_piece(vod: &AceVodContent, content: &[u8], index: u64) {
+    let piece = content
+        .chunks(vod.info.piece_length as usize)
+        .nth(index as usize)
+        .unwrap();
+    for (chunk, data) in piece.chunks(vod.info.chunk_length as usize).enumerate() {
+        PieceStore::shared_try_put_chunk_with_header(
+            &vod.store.0,
+            index,
+            chunk as u16,
+            [0; 8],
+            data,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+async fn read_all_soon(source: Box<dyn VodByteSource>) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(30), read_all(source))
+        .await
+        .expect("the range ends")
 }
 
 #[tokio::test]
@@ -1208,26 +1222,68 @@ async fn long_cached_range_does_not_wait_for_another_ranges_peer_search() {
     .await
     .expect("a cached range does not wait for a search")
     .unwrap();
-    assert!(read_all(source).await == content);
+    assert!(read_all_soon(source).await == content);
+}
+
+/// Another handle of the same torrent can cache a piece that a stuck batch of this one still
+/// waits for, and a write of another range can find the disk full. Neither stops a range whose
+/// pieces are all cached.
+#[tokio::test]
+async fn long_cached_range_does_not_depend_on_other_downloads() {
+    let (content, mut vod) = long_cached_vod().await;
+    let info = vod.info.clone();
+    // This peer accepts the connection and never says anything.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(addr) = silent.local_addr().unwrap() else {
+        unreachable!()
+    };
+    vod.bootstrap_peers = vec![addr];
+    *vod.store.0.lock().await =
+        PieceStore::new(info.piece_length, info.chunk_length, content.len() as u64);
+    let _stuck = vod
+        .open_range(2 * info.piece_length, content.len() as u64 - 1)
+        .await
+        .unwrap();
+    let _connection = silent.accept().await.unwrap();
+    for index in 0..info.piece_count() {
+        cache_piece(&vod, &content, index).await;
+    }
+
+    let source = vod.open_range(0, content.len() as u64 - 1).await.unwrap();
+    assert!(read_all_soon(source).await == content, "stuck batch");
+
+    let source = vod.open_range(0, content.len() as u64 - 1).await.unwrap();
+    vod.no_space.store(true, Ordering::Release);
+    assert!(read_all_soon(source).await == content, "full disk");
 }
 
 /// A cached piece may be evicted before the body reaches it. Configured peers, private or
-/// bootstrap, need no search, so they must still be there to fetch it again.
+/// bootstrap, need no search, so they must still be there to fetch it again. Without any, the
+/// download searches for peers then.
 #[tokio::test]
-async fn long_cached_range_refetches_an_evicted_piece_from_configured_peers() {
-    for private in [true, false] {
+async fn long_cached_range_refetches_an_evicted_piece() {
+    for mode in ["private", "bootstrap", "public"] {
         let (content, mut vod) = long_cached_vod().await;
         let info = vod.info.as_ref().clone();
         let served = Arc::new(AtomicU64::new(0));
         let addr = spawn_counting_vod_seeder(content.clone(), info.clone(), served.clone()).await;
-        if private {
+        if mode == "private" {
             vod.peer_policy =
                 ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some(&addr.to_string()))
                     .unwrap();
-        } else {
+        } else if mode == "bootstrap" {
             vod.bootstrap_peers = vec![addr];
         }
-        let source = vod.open_range(0, content.len() as u64 - 1).await.unwrap();
+        let searches = Arc::new(AtomicU64::new(0));
+        let counted = searches.clone();
+        let discover = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            vec![addr]
+        });
+        let source = super::super::vod::VOD_DISCOVERY
+            .scope(discover, vod.open_range(0, content.len() as u64 - 1))
+            .await
+            .unwrap();
         // The range's task has not run yet. Other pieces push out the three whole ones.
         {
             let mut store = vod.store.0.try_lock().unwrap();
@@ -1239,12 +1295,15 @@ async fn long_cached_range_refetches_an_evicted_piece_from_configured_peers() {
             }
             assert!(!store.has_piece(2));
         }
-        let got = tokio::time::timeout(Duration::from_secs(30), read_all(source))
-            .await
-            .expect("the evicted piece is fetched again");
-        assert_eq!(got.len(), content.len(), "private: {private}");
-        assert!(got == content);
-        assert_eq!(served.load(Ordering::SeqCst), info.piece_length);
+        let got = read_all_soon(source).await;
+        assert_eq!(got.len(), content.len(), "{mode}");
+        assert!(got == content, "{mode}");
+        assert_eq!(served.load(Ordering::SeqCst), info.piece_length, "{mode}");
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            u64::from(mode == "public"),
+            "{mode}"
+        );
     }
 }
 
