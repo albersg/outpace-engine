@@ -21,10 +21,14 @@ async fn discover_vod_peers(info: &VodInfo, announce_port: u16) -> Vec<SocketAdd
     )
     .await
 }
+/// Pieces queued for a reader that is slower than the swarm, and the bytes they may hold.
 const RANGE_QUEUE: usize = 64;
-const DOWNLOAD_BATCH: u64 = 64;
 const MAX_RANGE_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+/// Pieces fetched by one batch, which keeps them all in memory until it ends, and the bytes
+/// they may hold. Every batch dials its peers again, so a smaller limit costs throughput: this
+/// one leaves batches of pieces up to 1 MiB as they were.
+const DOWNLOAD_BATCH: u64 = 64;
+const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RANGE_DOWNLOADS: usize = 2;
 
 fn range_queue_cap(piece_length: u64) -> usize {
@@ -86,9 +90,10 @@ fn remember_peers(slot: &mut Option<Vec<SocketAddrV4>>, discovered: &[SocketAddr
     }
 }
 
-/// The leading run of `[first_piece, end_piece)` already present in `cache`. Returns those pieces'
-/// bytes plus `download_from`, the first index still needing download — so `open_range` serves the
-/// cached prefix from memory and only fetches `[download_from, end_piece)`. For the common
+/// The leading run of `[first_piece, end_piece)` already present in `cache`, up to
+/// [`MAX_RANGE_QUEUE_BYTES`]. Returns those pieces' bytes plus the first index not among them, so
+/// `open_range` serves the prefix from memory and leaves the rest to [`RangeDownloads::serve`],
+/// which reads further cached pieces one at a time and downloads the missing ones. For the common
 /// sequential-read pattern (each segment covers a still-hot piece plus at most one new one), the
 /// shared piece is served from cache and never re-downloaded.
 async fn cached_prefix(
@@ -114,6 +119,23 @@ async fn cached_prefix(
         }
     }
     (prefix, p)
+}
+
+/// Whether every piece of `pieces` is in the cache, without reading any.
+async fn all_cached(
+    store: &Arc<tokio::sync::Mutex<PieceStore>>,
+    info: &VodInfo,
+    pieces: Range<u64>,
+) -> bool {
+    // `PieceStore::has_piece` expects a full piece, which a short final one is not.
+    let last = info.piece_count() - 1;
+    let short_last = pieces.contains(&last) && info.piece_size(last) < info.piece_length;
+    let whole = pieces.start..pieces.end - u64::from(short_last);
+    let held = {
+        let store = store.lock().await;
+        whole.into_iter().all(|piece| store.has_piece(piece))
+    };
+    held && (!short_last || cached_piece(store, info, last).await.is_some())
 }
 
 /// A resolved VOD ready to serve byte ranges. Holds the descriptor geometry plus the discovery
@@ -229,7 +251,15 @@ impl VodContent for AceVodContent {
 
         let (tx, rx) = mpsc::channel(range_queue_cap(piece_length));
         if download_from < end_piece {
-            let peers = self.peers().await;
+            // A longer cached range than the prefix may hold needs no peers, so it must not
+            // wait for a search, or fail when that finds nobody. If a piece is evicted before
+            // it is read, the download searches for peers then.
+            let cached = all_cached(&self.store.0, &self.info, download_from..end_piece).await;
+            let peers = if cached {
+                self.peers.lock().await.clone().unwrap_or_default()
+            } else {
+                self.peers().await
+            };
             if self.no_space.load(Ordering::Acquire) {
                 return Err(no_space_mid_download());
             }
@@ -242,7 +272,7 @@ impl VodContent for AceVodContent {
             // An empty first search is not a failed cached list. The next range
             // read tries again. Rediscovery below runs only after a nonempty list
             // was unable to supply a piece.
-            if peers.is_empty() {
+            if peers.is_empty() && !cached {
                 return Err(ProviderError::NoPeers("no VOD peers discovered".into()));
             }
             let download = RangeDownload {
@@ -697,13 +727,13 @@ mod remember_peers_tests {
     fn vod_queue_and_batch_caps_bound_bytes_for_large_pieces() {
         let mib = 1024 * 1024;
         assert_eq!(range_queue_cap(8 * mib), 2);
-        assert_eq!(download_batch_cap(8 * mib), 2);
+        assert_eq!(download_batch_cap(8 * mib), 8);
         assert_eq!(range_queue_cap(mib), 16);
-        assert_eq!(download_batch_cap(mib), 16);
+        assert_eq!(download_batch_cap(mib), 64);
         assert_eq!(range_queue_cap(256 * 1024), 64);
         assert_eq!(download_batch_cap(256 * 1024), 64);
         assert_eq!(range_queue_cap(32 * mib), 1);
-        assert_eq!(download_batch_cap(32 * mib), 1);
+        assert_eq!(download_batch_cap(128 * mib), 1);
         assert_eq!(range_queue_cap(0), 1);
         assert_eq!(download_batch_cap(0), 1);
         assert!(prefix_fits(0, 32 * mib));

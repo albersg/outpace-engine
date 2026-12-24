@@ -1104,6 +1104,60 @@ async fn full_disk_mid_download_ends_the_range_with_no_space() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fully cached range longer than the in-memory prefix is still served from the cache alone:
+/// it must not search for peers, which would delay it, or fail it when the swarm is dead.
+#[tokio::test]
+async fn long_cached_range_is_served_without_peers() {
+    const CHUNK: u64 = 256 * 1024;
+    const PIECE: u64 = 8 * 1024 * 1024;
+    // Three whole pieces, one more than the prefix holds, and a short final one.
+    let (content, info) = make_vod_content(PIECE, CHUNK, 3 * PIECE + CHUNK / 2);
+    let last = info.piece_count() - 1;
+    let registry = SeedRegistry::new();
+    let store = registry.lease_store(info.infohash, || PieceStore::new(PIECE, CHUNK, 5 * PIECE));
+    for (index, piece) in content.chunks(PIECE as usize).enumerate() {
+        for (chunk, data) in piece.chunks(CHUNK as usize).enumerate() {
+            PieceStore::shared_try_put_chunk_with_header(
+                &store.0,
+                index as u64,
+                chunk as u16,
+                [0; 8],
+                data,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let vod = AceVodContent {
+        peer_policy: Default::default(),
+        info: Arc::new(info),
+        bootstrap_peers: Vec::new(),
+        announce_peer_port: tokio::sync::watch::channel(None).1,
+        store,
+        peers: Arc::new(tokio::sync::Mutex::new(None)),
+        downloads: Default::default(),
+        no_space: Default::default(),
+        file_preflight: None,
+    };
+    let discoveries = Arc::new(AtomicU64::new(0));
+    let counted = discoveries.clone();
+    let discover = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Vec::<SocketAddrV4>::new()
+    });
+    let end = content.len() as u64 - 1;
+    // The whole file, and a range that stops before the short final piece.
+    for (start, end) in [(0, end), (10, last * PIECE - 1)] {
+        let source = super::super::vod::VOD_DISCOVERY
+            .scope(discover.clone(), vod.open_range(start, end))
+            .await
+            .expect("a cached range needs no peers");
+        let got = read_all(source).await;
+        assert!(got == content[start as usize..=end as usize]);
+    }
+    assert_eq!(discoveries.load(Ordering::SeqCst), 0);
+}
+
 /// Bounded synthetic VOD serving benchmark (release mode): cold whole-file download from a
 /// local seeder, then warm whole-file and 1 MiB segment reads served from the piece cache.
 ///   cargo test --release --locked -p ace-engine vod_native_serving_measurement -- --ignored --nocapture
