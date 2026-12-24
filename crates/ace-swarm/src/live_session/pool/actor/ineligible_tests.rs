@@ -237,8 +237,11 @@ async fn pool_chunk_receive_measurement() {
 async fn repeated_unchokes_log_only_on_state_change() {
     if std::env::var_os("OUTPACE_S6_UNCHOKE_CHILD").is_some() {
         with_actor(async |actor, _requests| {
-            for _ in 0..1000 {
-                actor.on_message(1, ADDR, PeerMessage::Unchoke).await;
+            for _ in 0..2 {
+                actor.on_message(1, ADDR, PeerMessage::Choke).await;
+                for _ in 0..500 {
+                    actor.on_message(1, ADDR, PeerMessage::Unchoke).await;
+                }
             }
         })
         .await;
@@ -259,5 +262,5 @@ async fn repeated_unchokes_log_only_on_state_change() {
         .lines()
         .filter(|line| line.contains("UNCHOKE -> scheduling"))
         .count();
-    assert!(count <= 1, "1000 repeated Unchokes wrote {count} log lines");
+    assert_eq!(count, 2, "one line for each time the peer unchoked us");
 }

@@ -1481,5 +1481,8 @@ fn repeated_resync_losses_rate_limit_log_lines() {
         .lines()
         .filter(|line| line.contains("[mpegts] transport resync discarded boundary bytes"))
         .count();
-    assert!(count <= 2, "1000 resync losses wrote {count} log lines");
+    assert!(
+        (1..=2).contains(&count),
+        "1000 resync losses wrote {count} log lines"
+    );
 }

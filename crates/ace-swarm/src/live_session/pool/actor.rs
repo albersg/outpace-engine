@@ -1189,6 +1189,7 @@ impl PoolActor<'_> {
         }
         match msg {
             PeerMessage::Unchoke => {
+                // Repeating it changes nothing: the requests went out when it first came.
                 if self.continuity.set_peer_unchoked(peer_id, true) {
                     crate::alog!(
                         "[ace] {addr}: UNCHOKE -> scheduling from piece {} toward head {}",

@@ -237,9 +237,9 @@ impl Continuity {
                 refresh_backoff: Default::default(),
                 next_log: 1 << 20,
                 authenticated_logged: false,
-                resync_log: ResyncLog::default(),
-                resume_log: ResumeLog::default(),
-                repeat_log: RepeatLog::default(),
+                resync_log: LogLimit::default(),
+                resume_log: LogLimit::default(),
+                repeat_log: LogLimit::default(),
             },
             start,
         )
@@ -836,7 +836,15 @@ impl Continuity {
         if let Some(reason) = output.resumed {
             self.interrupted_gate = None;
             if let Some(recovery) = self.transport_recovery.take() {
-                self.resume_log.record_and_maybe_log(reason, recovery);
+                if let Some(suppressed) = self.resume_log.admit(Instant::now()) {
+                    crate::alog!(
+                        "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={} suppressed={suppressed}",
+                        recovery.discarded_bytes,
+                        recovery.withheld_bytes,
+                        recovery.started.elapsed().as_millis(),
+                        recovery.loss_events
+                    );
+                }
             }
         }
         if !output.bytes.is_empty() {
@@ -884,8 +892,13 @@ impl Continuity {
                 self.repeat_credit.add_spans(report.bytes.len(), spans);
                 let output = repeats.push(report, Instant::now());
                 for repeat in &output.skipped {
-                    self.repeat_log
-                        .record_and_maybe_log(repeat.duration.as_millis(), repeat.frames);
+                    if let Some(suppressed) = self.repeat_log.admit(Instant::now()) {
+                        crate::alog!(
+                            "[ace] left out a repeat by the emitter: back_ms={} frames={} suppressed={suppressed}",
+                            repeat.duration.as_millis(),
+                            repeat.frames
+                        );
+                    }
                 }
                 let spans = self.repeat_credit.settle(&output.selected, output.consumed);
                 let gate = output.rejoined.and_then(|_| self.interrupted_gate.take());
@@ -916,11 +929,14 @@ impl Continuity {
                 // Media goes on elsewhere after a repeat; no bytes were lost.
                 continue;
             }
-            self.resync_log.record_and_maybe_log(
-                boundary.discarded_bytes,
-                boundary.output_offset,
-                emitted,
-            );
+            if let Some(suppressed) = self.resync_log.admit(Instant::now()) {
+                crate::alog!(
+                    "[mpegts] transport resync discarded boundary bytes: discarded_bytes={} batch_aligned_offset={} stream_output_offset={} suppressed={suppressed}",
+                    boundary.discarded_bytes,
+                    boundary.output_offset,
+                    emitted
+                );
+            }
             let recovery = self
                 .transport_recovery
                 .get_or_insert_with(|| TransportRecovery {
@@ -1092,102 +1108,45 @@ pub(super) fn within_received(head: u64, received_edge: u64, horizon: u64) -> u6
 
 const RECOVERY_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Writes at most one line per [`RECOVERY_LOG_INTERVAL`] about one kind of event. A line
+/// describes its own event only, and says how many before it were left out: figures added up
+/// across events would be reported with whichever one comes next, perhaps hours later.
 #[derive(Default)]
-pub(super) struct ResyncLog {
+pub(super) struct LogLimit {
     last: Option<Instant>,
-    discarded_bytes: usize,
+    suppressed: u64,
 }
-impl ResyncLog {
-    fn record_and_maybe_log(
-        &mut self,
-        discarded_bytes: usize,
-        batch_offset: usize,
-        stream_offset: u64,
-    ) {
-        self.discarded_bytes += discarded_bytes;
-        let now = Instant::now();
+impl LogLimit {
+    /// How many events were left out since the last line, if this one gets a line.
+    fn admit(&mut self, now: Instant) -> Option<u64> {
         if self
             .last
             .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_LOG_INTERVAL)
         {
-            return;
+            self.suppressed += 1;
+            return None;
         }
-        let total = std::mem::take(&mut self.discarded_bytes);
         self.last = Some(now);
-        crate::alog!(
-            "[mpegts] transport resync discarded boundary bytes: discarded_bytes={} batch_aligned_offset={} stream_output_offset={}",
-            total,
-            batch_offset,
-            stream_offset
-        );
+        Some(std::mem::take(&mut self.suppressed))
     }
 }
 
-#[derive(Default)]
-pub(super) struct ResumeLog {
-    last: Option<Instant>,
-    discarded_bytes: usize,
-    withheld_bytes: usize,
-    loss_events: usize,
-    started: Option<Instant>,
-}
-impl ResumeLog {
-    fn record_and_maybe_log(
-        &mut self,
-        reason: ace_media::mpegts::GateResume,
-        recovery: TransportRecovery,
-    ) {
-        self.discarded_bytes += recovery.discarded_bytes;
-        self.withheld_bytes += recovery.withheld_bytes;
-        self.loss_events += recovery.loss_events;
-        let started = *self.started.get_or_insert(recovery.started);
-        let now = Instant::now();
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_LOG_INTERVAL)
-        {
-            return;
-        }
-        let discarded = std::mem::take(&mut self.discarded_bytes);
-        let withheld = std::mem::take(&mut self.withheld_bytes);
-        let events = std::mem::take(&mut self.loss_events);
-        self.started = None;
-        self.last = Some(now);
-        crate::alog!(
-            "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={}",
-            discarded,
-            withheld,
-            now.saturating_duration_since(started).as_millis(),
-            events
-        );
-    }
-}
+#[cfg(test)]
+mod log_limit_tests {
+    use super::*;
 
-#[derive(Default)]
-pub(super) struct RepeatLog {
-    last: Option<Instant>,
-    back_ms: u128,
-    frames: u64,
-}
-impl RepeatLog {
-    fn record_and_maybe_log(&mut self, back_ms: u128, frames: u32) {
-        self.back_ms += back_ms;
-        self.frames += u64::from(frames);
-        let now = Instant::now();
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_LOG_INTERVAL)
-        {
-            return;
+    #[test]
+    fn one_line_per_interval_says_how_many_were_left_out() {
+        let mut limit = LogLimit::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(limit.admit(at(0)), Some(0));
+        for ms in 1..=5 {
+            assert_eq!(limit.admit(at(ms)), None);
         }
-        let back_ms = std::mem::take(&mut self.back_ms);
-        let frames = std::mem::take(&mut self.frames);
-        self.last = Some(now);
-        crate::alog!(
-            "[ace] left out a repeat by the emitter: back_ms={} frames={}",
-            back_ms,
-            frames
-        );
+        assert_eq!(limit.admit(at(999)), None);
+        assert_eq!(limit.admit(at(1_000)), Some(6));
+        assert_eq!(limit.admit(at(60_000)), Some(0), "reported once");
     }
 }
 

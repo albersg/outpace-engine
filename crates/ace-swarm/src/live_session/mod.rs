@@ -844,9 +844,9 @@ pub(super) struct Continuity {
     pub(super) refresh_backoff: pool::actor::refresh::RefreshBackoff,
     next_log: u64,
     authenticated_logged: bool,
-    resync_log: continuity::ResyncLog,
-    resume_log: continuity::ResumeLog,
-    repeat_log: continuity::RepeatLog,
+    resync_log: continuity::LogLimit,
+    resume_log: continuity::LogLimit,
+    repeat_log: continuity::LogLimit,
 }
 
 pub(super) struct OutputCredit {
