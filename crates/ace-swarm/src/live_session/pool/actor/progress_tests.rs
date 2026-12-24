@@ -820,12 +820,10 @@ async fn a_peer_is_unresponsive_only_after_silence_through_several_timeouts() {
         // Throughout, the only source was asked again for all it was asked before.
         assert_eq!(actor.continuity.active_peers.in_flight_count(1), 3);
 
-        // A piece it completes shows that it answers after all.
+        // A chunk that nobody asked it for proves nothing, but one that was asked for does.
+        actor.on_message(1, addr(1), chunk_message(9, 0)).await;
+        assert_eq!(unanswered(actor), 3);
         actor.on_message(1, addr(1), chunk_message(0, 0)).await;
-        assert_eq!(unanswered(actor), 3, "one chunk is not an answer yet");
-        for chunk in 1..CHUNKS {
-            actor.on_message(1, addr(1), chunk_message(0, chunk)).await;
-        }
         assert_eq!(unanswered(actor), 0);
     })
     .await;

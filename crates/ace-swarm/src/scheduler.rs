@@ -787,7 +787,7 @@ impl ActivePeers {
         }
     }
 
-    /// Peer `id` completed a piece, so it answers requests.
+    /// Peer `id` sent a new chunk of a piece it was asked for, so it answers requests.
     pub(crate) fn note_answered(&mut self, id: u64) {
         if !self.unanswered.is_empty() {
             self.unanswered.remove(&id);
