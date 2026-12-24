@@ -40,10 +40,12 @@ impl Observation {
             &mut self.batches_observed,
             response.peers.len(),
         );
-        collect_response_peers(response, &mut self.peers, 8, &mut |_| {
+        // The comparison runs against offline nodes, whose peers are loopback addresses.
+        let mut on_peer = |_| {
             self.first_peer.get_or_insert(elapsed.as_secs_f64());
             true
-        })
+        };
+        collect_response_peers_with_policy(response, &mut self.peers, 8, &mut on_peer, false)
     }
 }
 #[test]

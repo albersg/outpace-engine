@@ -377,11 +377,14 @@ async fn dht_walk_with_bootstraps(
         bootstraps,
         resolver,
         cache,
+        true,
         on_response,
     )
     .await
 }
 
+/// `filter_non_global` keeps the walk away from non-global nodes that a reply refers. Every
+/// mainline walk sets it: a public node must not steer our queries into a private network.
 #[allow(clippy::too_many_arguments)]
 async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
     query: LookupQuery,
@@ -391,6 +394,7 @@ async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
     bootstraps: &[&str],
     resolver: Resolver,
     cache: Option<&NodeCache>,
+    filter_non_global: bool,
     on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> R,
 ) -> DhtWalkMetrics {
     let deadline = tokio::time::Instant::now() + budget;
@@ -410,7 +414,7 @@ async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
         cache,
         MAX_QUERIES,
         query,
-        true,
+        filter_non_global,
         on_response,
     )
     .await
@@ -3759,13 +3763,15 @@ mod tests {
         let release = gate.clone();
         let cache = NodeCache::new();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let metrics = dht_walk_with_bootstraps(
+        let metrics = dht_query_walk_with_bootstraps(
+            LookupQuery::GetPeers,
             &[0; 20],
             Duration::from_secs(3),
             &client,
             &["first.invalid:1", "late.invalid:1"],
             resolver.clone(),
             Some(&cache),
+            false, // both routers are on loopback
             |_, response| {
                 // B's reply has been accepted while B is still unresolved: only now let
                 // its lookup finish.

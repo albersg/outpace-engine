@@ -368,7 +368,9 @@ Other environment variables parsed by the daemon include:
 - `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` - set to `1` to allow announcing to trackers that resolve
   to non-globally-routable addresses (private/LAN/loopback/link-local/multicast). Default deny;
   the SSRF guard on tracker destinations stays closed for normal use. Opt in only for controlled
-  self-hosted or offline/test swarms on a trusted network. Scoped to tracker traffic.
+  self-hosted or offline/test swarms on a trusted network. Scoped to tracker traffic and the
+  peers trackers return: without it, a private, CGNAT, loopback or reserved peer address in a
+  tracker's answer is dropped.
 - `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` - set to `1` to allow fetching a transport descriptor
   file from a private/LAN/loopback host. Default deny; this relaxes the SSRF guard on the
   transport-file fetch **specifically** (not peer or tracker traffic), and even when enabled it

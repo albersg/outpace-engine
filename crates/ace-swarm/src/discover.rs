@@ -68,6 +68,16 @@ impl TrackerPolicy {
             allow_non_global: TRACKER_ALLOW_NON_GLOBAL.load(Ordering::Relaxed),
         }
     }
+
+    /// Whether a peer that a tracker returned may be dialed. Port 0 is never dialable; a
+    /// metadata lookup announces it (#577), so trackers can hand such entries back, and
+    /// dialing one can cost a full connect timeout. A public tracker must not steer us to a
+    /// non-global address, but the peers of an allowed private tracker live at such addresses.
+    fn permits_peer(self, peer: SocketAddrV4) -> bool {
+        peer.port() != 0
+            && (self.allow_non_global
+                || crate::live_session::warm_peers::endpoint_allowed(peer, false))
+    }
 }
 
 /// Maximum number of tracker URLs processed from one (untrusted) list.
@@ -125,7 +135,13 @@ pub(crate) async fn resolve_trackers_with_resolver(
 /// loopback, private, link-local (incl. the 169.254.169.254 cloud metadata endpoint),
 /// multicast, broadcast, unspecified, and documentation ranges.
 fn is_non_global_v4(ip: &std::net::Ipv4Addr) -> bool {
-    !crate::live_session::warm_peers::endpoint_allowed(SocketAddrV4::new(*ip, 1), false)
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_documentation()
 }
 
 /// Discover peers for `infohash` from both the UDP trackers and the mainline DHT. A source
@@ -261,11 +277,7 @@ async fn stream_tracker_peers(
             break;
         };
         if let Ok(found) = result {
-            // Port 0 is never dialable; a metadata lookup announces it (#577), so trackers
-            // can hand such entries back. Also refuse non-global targets unless opted in.
-            for peer in found.into_iter().filter(|peer| {
-                peer.port() != 0 && (policy.allow_non_global || !is_non_global_v4(peer.ip()))
-            }) {
+            for peer in found.into_iter().filter(|peer| policy.permits_peer(*peer)) {
                 if peers.send(peer).await.is_err() {
                     return;
                 }
@@ -981,18 +993,28 @@ mod tests {
     }
 
     #[test]
-    fn is_non_global_v4_rejects_unspecified_cgnat_and_benchmarking() {
-        for ip in [
-            std::net::Ipv4Addr::new(0, 1, 2, 3),
-            std::net::Ipv4Addr::new(100, 64, 0, 1),
-            std::net::Ipv4Addr::new(198, 18, 0, 1),
-            std::net::Ipv4Addr::new(192, 0, 0, 1),
-            std::net::Ipv4Addr::new(192, 88, 99, 1),
-            std::net::Ipv4Addr::new(240, 0, 0, 1),
+    fn tracker_peers_must_be_global_unless_private_trackers_are_allowed() {
+        let deny = TrackerPolicy::default();
+        let allow = TrackerPolicy {
+            allow_non_global: true,
+        };
+        for peer in [
+            "127.0.0.1:8621",
+            "192.168.1.5:8621",
+            "100.64.0.1:8621",
+            "169.254.169.254:80",
+            "198.18.0.1:8621",
+            "0.1.2.3:8621",
+            "240.0.0.1:8621",
         ] {
-            assert!(is_non_global_v4(&ip), "{ip} must be classified non-global");
+            let peer = peer.parse().unwrap();
+            assert!(!deny.permits_peer(peer), "{peer} from a public tracker");
+            assert!(allow.permits_peer(peer), "{peer} from a private tracker");
         }
-        assert!(!is_non_global_v4(&std::net::Ipv4Addr::new(1, 2, 3, 4)));
+        for policy in [deny, allow] {
+            assert!(policy.permits_peer("1.2.3.4:8621".parse().unwrap()));
+            assert!(!policy.permits_peer("1.2.3.4:0".parse().unwrap()));
+        }
     }
 
     #[test]

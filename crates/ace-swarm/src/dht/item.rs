@@ -482,6 +482,7 @@ pub(super) async fn walk(
                 BOOTSTRAP,
                 Resolver::global(),
                 Some(NodeCache::global()),
+                true,
                 on_response,
             )
             .await;
