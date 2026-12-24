@@ -237,6 +237,9 @@ impl Continuity {
                 refresh_backoff: Default::default(),
                 next_log: 1 << 20,
                 authenticated_logged: false,
+                resync_log: ResyncLog::default(),
+                resume_log: ResumeLog::default(),
+                repeat_log: RepeatLog::default(),
             },
             start,
         )
@@ -833,13 +836,7 @@ impl Continuity {
         if let Some(reason) = output.resumed {
             self.interrupted_gate = None;
             if let Some(recovery) = self.transport_recovery.take() {
-                crate::alog!(
-                    "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={}",
-                    recovery.discarded_bytes,
-                    recovery.withheld_bytes,
-                    recovery.started.elapsed().as_millis(),
-                    recovery.loss_events
-                );
+                self.resume_log.record_and_maybe_log(reason, recovery);
             }
         }
         if !output.bytes.is_empty() {
@@ -887,11 +884,8 @@ impl Continuity {
                 self.repeat_credit.add_spans(report.bytes.len(), spans);
                 let output = repeats.push(report, Instant::now());
                 for repeat in &output.skipped {
-                    crate::alog!(
-                        "[ace] left out a repeat by the emitter: back_ms={} frames={}",
-                        repeat.duration.as_millis(),
-                        repeat.frames
-                    );
+                    self.repeat_log
+                        .record_and_maybe_log(repeat.duration.as_millis(), repeat.frames);
                 }
                 let spans = self.repeat_credit.settle(&output.selected, output.consumed);
                 let gate = output.rejoined.and_then(|_| self.interrupted_gate.take());
@@ -922,11 +916,10 @@ impl Continuity {
                 // Media goes on elsewhere after a repeat; no bytes were lost.
                 continue;
             }
-            crate::alog!(
-                "[mpegts] transport resync discarded boundary bytes: discarded_bytes={} batch_aligned_offset={} stream_output_offset={}",
+            self.resync_log.record_and_maybe_log(
                 boundary.discarded_bytes,
                 boundary.output_offset,
-                emitted
+                emitted,
             );
             let recovery = self
                 .transport_recovery
@@ -969,8 +962,8 @@ impl Continuity {
         self.active_peers.insert(id, addr, window);
     }
 
-    pub(super) fn set_peer_unchoked(&mut self, id: u64, unchoked: bool) {
-        self.active_peers.set_unchoked(id, unchoked);
+    pub(super) fn set_peer_unchoked(&mut self, id: u64, unchoked: bool) -> bool {
+        self.active_peers.set_unchoked(id, unchoked)
     }
 
     /// `peer_id` sent Choke and will drop the requests it has not answered (#764).
@@ -1095,6 +1088,107 @@ fn slice_credit(
 /// no horizon at all (#606).
 pub(super) fn within_received(head: u64, received_edge: u64, horizon: u64) -> u64 {
     head.min(received_edge.saturating_add(horizon))
+}
+
+const RECOVERY_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(super) struct ResyncLog {
+    last: Option<Instant>,
+    discarded_bytes: usize,
+}
+impl ResyncLog {
+    fn record_and_maybe_log(
+        &mut self,
+        discarded_bytes: usize,
+        batch_offset: usize,
+        stream_offset: u64,
+    ) {
+        self.discarded_bytes += discarded_bytes;
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_LOG_INTERVAL)
+        {
+            return;
+        }
+        let total = std::mem::take(&mut self.discarded_bytes);
+        self.last = Some(now);
+        crate::alog!(
+            "[mpegts] transport resync discarded boundary bytes: discarded_bytes={} batch_aligned_offset={} stream_output_offset={}",
+            total,
+            batch_offset,
+            stream_offset
+        );
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ResumeLog {
+    last: Option<Instant>,
+    discarded_bytes: usize,
+    withheld_bytes: usize,
+    loss_events: usize,
+    started: Option<Instant>,
+}
+impl ResumeLog {
+    fn record_and_maybe_log(
+        &mut self,
+        reason: ace_media::mpegts::GateResume,
+        recovery: TransportRecovery,
+    ) {
+        self.discarded_bytes += recovery.discarded_bytes;
+        self.withheld_bytes += recovery.withheld_bytes;
+        self.loss_events += recovery.loss_events;
+        let started = *self.started.get_or_insert(recovery.started);
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_LOG_INTERVAL)
+        {
+            return;
+        }
+        let discarded = std::mem::take(&mut self.discarded_bytes);
+        let withheld = std::mem::take(&mut self.withheld_bytes);
+        let events = std::mem::take(&mut self.loss_events);
+        self.started = None;
+        self.last = Some(now);
+        crate::alog!(
+            "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={}",
+            discarded,
+            withheld,
+            now.saturating_duration_since(started).as_millis(),
+            events
+        );
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RepeatLog {
+    last: Option<Instant>,
+    back_ms: u128,
+    frames: u64,
+}
+impl RepeatLog {
+    fn record_and_maybe_log(&mut self, back_ms: u128, frames: u32) {
+        self.back_ms += back_ms;
+        self.frames += u64::from(frames);
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_LOG_INTERVAL)
+        {
+            return;
+        }
+        let back_ms = std::mem::take(&mut self.back_ms);
+        let frames = std::mem::take(&mut self.frames);
+        self.last = Some(now);
+        crate::alog!(
+            "[ace] left out a repeat by the emitter: back_ms={} frames={}",
+            back_ms,
+            frames
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1439,3 +1439,47 @@ fn interleaved_chunks_from_every_admitted_peer_keep_one_clock_each() {
     }
     assert_eq!(c.chunk_at.len(), 12, "no copies of a renewed entry");
 }
+
+#[test]
+fn repeated_resync_losses_rate_limit_log_lines() {
+    if std::env::var_os("OUTPACE_S6_RESYNC_CHILD").is_some() {
+        let packet = |b: u8| {
+            let mut p = [0u8; 188];
+            p[0] = 0x47;
+            p[1] = b;
+            p
+        };
+        let (mut c, _) = Continuity::fresh(
+            &info(),
+            100,
+            149,
+            PREFETCH_PIECES,
+            LiveRecoveryConfig::default(),
+        );
+        let initial = [packet(1), packet(2), packet(3)].concat();
+        let _ = c.resync_output(&initial);
+        for i in 0..1000u32 {
+            let mut cycle = vec![0x00u8];
+            cycle.extend_from_slice(&packet((i & 0x1f) as u8));
+            cycle.extend_from_slice(&packet(((i + 1) & 0x1f) as u8));
+            let _ = c.resync_output(&cycle);
+        }
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("OUTPACE_S6_RESYNC_CHILD", "1")
+        .args([
+            "--exact",
+            "live_session::tests::continuity::repeated_resync_losses_rate_limit_log_lines",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let count = stderr
+        .lines()
+        .filter(|line| line.contains("[mpegts] transport resync discarded boundary bytes"))
+        .count();
+    assert!(count <= 2, "1000 resync losses wrote {count} log lines");
+}

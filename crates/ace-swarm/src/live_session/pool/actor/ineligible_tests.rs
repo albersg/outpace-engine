@@ -232,3 +232,32 @@ async fn pool_chunk_receive_measurement() {
         }
     }
 }
+
+#[tokio::test]
+async fn repeated_unchokes_log_only_on_state_change() {
+    if std::env::var_os("OUTPACE_S6_UNCHOKE_CHILD").is_some() {
+        with_actor(async |actor, _requests| {
+            for _ in 0..1000 {
+                actor.on_message(1, ADDR, PeerMessage::Unchoke).await;
+            }
+        })
+        .await;
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("OUTPACE_S6_UNCHOKE_CHILD", "1")
+        .args([
+            "--exact",
+            "live_session::pool::actor::ineligible_tests::repeated_unchokes_log_only_on_state_change",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let count = stderr
+        .lines()
+        .filter(|line| line.contains("UNCHOKE -> scheduling"))
+        .count();
+    assert!(count <= 1, "1000 repeated Unchokes wrote {count} log lines");
+}

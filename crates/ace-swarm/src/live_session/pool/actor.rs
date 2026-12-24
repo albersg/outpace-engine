@@ -1189,18 +1189,22 @@ impl PoolActor<'_> {
         }
         match msg {
             PeerMessage::Unchoke => {
-                self.continuity.set_peer_unchoked(peer_id, true);
-                crate::alog!(
-                    "[ace] {addr}: UNCHOKE -> scheduling from piece {} toward head {}",
-                    self.continuity.reasm.next_needed(),
-                    self.continuity.request_head(),
-                    addr = self.seed.peer_policy.log_endpoint(addr)
-                );
-                let newly_lost =
-                    advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
-                        .await;
-                record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
-                made_activity = true;
+                if self.continuity.set_peer_unchoked(peer_id, true) {
+                    crate::alog!(
+                        "[ace] {addr}: UNCHOKE -> scheduling from piece {} toward head {}",
+                        self.continuity.reasm.next_needed(),
+                        self.continuity.request_head(),
+                        addr = self.seed.peer_policy.log_endpoint(addr)
+                    );
+                    let newly_lost = advance_pool_requests(
+                        &mut self.peers,
+                        self.continuity,
+                        self.chunks_per_piece,
+                    )
+                    .await;
+                    record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+                    made_activity = true;
+                }
             }
             PeerMessage::Choke => {
                 // Queued requests are dropped. Free pieces this peer alone held so

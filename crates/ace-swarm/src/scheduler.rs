@@ -211,12 +211,16 @@ impl ActivePeers {
         }
     }
 
-    pub fn set_unchoked(&mut self, id: u64, unchoked: bool) {
+    pub fn set_unchoked(&mut self, id: u64, unchoked: bool) -> bool {
         if let Some(peer) = self.peers.get_mut(&id) {
+            let changed = peer.unchoked != unchoked;
             peer.unchoked = unchoked;
             if unchoked {
                 peer.ever_unchoked = true;
             }
+            changed
+        } else {
+            false
         }
     }
 
