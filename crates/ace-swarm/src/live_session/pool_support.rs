@@ -760,6 +760,7 @@ pub(super) async fn retransmit_stalled_requests(
             request_timeout,
             continuity.reasm.next_needed()
         );
+        continuity.note_request_timeout(&timed_out, now);
         for &piece in &timed_out {
             continuity
                 .active_peers

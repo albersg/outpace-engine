@@ -85,7 +85,7 @@ pub(super) struct UpstreamView {
     pub(super) ever_unchoked: bool,
     /// The peer has contributed to our contiguous output.
     pub(super) produced_output: bool,
-    /// Consecutive timed-out requests with no completed delivery.
+    /// Request timeouts in a row without a new chunk from this peer.
     pub(super) unanswered_timeouts: u32,
 }
 
@@ -96,6 +96,12 @@ impl UpstreamView {
 
     pub(super) fn is_unresponsive(&self) -> bool {
         self.unanswered_timeouts >= crate::scheduler::UNANSWERED_TIMEOUT_LIMIT
+    }
+
+    /// The peer does not serve the window it advertises, so its slot is worth more to a peer
+    /// that does, even one whose window is no newer.
+    pub(super) fn serves_nothing(&self) -> bool {
+        self.is_choked_zero_output() || self.is_unresponsive()
     }
 
     pub(super) fn covers(self, freshness: Freshness) -> bool {
@@ -296,8 +302,7 @@ impl UpstreamRefresh {
     fn eligible_victim(&self, now: Instant, floor: u64, peer: &UpstreamView) -> bool {
         let tenure = now.saturating_duration_since(self.tenure_start(peer.id));
         (peer.max_piece < floor && tenure >= MIN_UPSTREAM_TENURE)
-            || ((peer.is_choked_zero_output() || peer.is_unresponsive())
-                && tenure >= CHOKED_REPLACE_GRACE)
+            || (peer.serves_nothing() && tenure >= CHOKED_REPLACE_GRACE)
     }
 
     pub(super) fn victim_lags(
@@ -317,7 +322,7 @@ impl UpstreamRefresh {
     }
 
     /// The lagging upstream to replace, if any, among those past their minimum tenure:
-    /// one that chokes us first, then one with nothing in flight, then the oldest window
+    /// one that serves nothing first, then one that chokes us, then one with nothing in flight, then the oldest window
     /// end, the fewest requests in flight and the lowest id. Only while another upstream
     /// that is not lagging, has unchoked us and has produced output covers the cursor, so
     /// replacement never removes our only working source of the next needed piece, and a
@@ -336,7 +341,7 @@ impl UpstreamRefresh {
             .filter(|peer| self.eligible_victim(now, floor, peer))
             .min_by_key(|peer| {
                 (
-                    !(peer.is_choked_zero_output() || peer.is_unresponsive()),
+                    !peer.serves_nothing(),
                     peer.unchoked,
                     peer.in_flight > 0,
                     peer.max_piece,
@@ -351,7 +356,7 @@ impl UpstreamRefresh {
     }
 }
 
-/// Choose a victim for a stalled pool, retaining at least one existing outbound upstream.
+/// Choose a victim for a stalled pool, a choked or unresponsive one first, retaining at least one existing outbound upstream.
 pub(super) fn stalled_victim(peers: &[UpstreamView], inbound: Option<u64>) -> Option<u64> {
     peers
         .iter()
@@ -362,8 +367,7 @@ pub(super) fn stalled_victim(peers: &[UpstreamView], inbound: Option<u64>) -> Op
         })
         .min_by_key(|peer| {
             (
-                !peer.is_unresponsive(),
-                peer.unchoked,
+                peer.unchoked && !peer.is_unresponsive(),
                 peer.max_piece,
                 peer.id,
             )
@@ -392,9 +396,9 @@ pub(super) fn covers_for_swap(
         && max <= u32::MAX as u64
 }
 
-/// Check whether a probed replacement may take over a persistent choked zero-output slot.
-/// Unlike a lagging incumbent, a choked peer never unchoked to serve its advertised window,
-/// so the replacement only needs to cover the cursor and reach the admission floor.
+/// Check whether a probed replacement may take over the slot of a peer that serves nothing:
+/// a persistent choked zero-output or an unresponsive one. Unlike a lagging incumbent, such a
+/// peer does not serve its advertised window, so the replacement only needs to cover the cursor and reach the admission floor.
 pub(super) fn covers_for_choked_swap(freshness: Freshness, window: &WireLivePosition) -> bool {
     let (Ok(min), Ok(max)) = (
         u64::try_from(window.min_piece),

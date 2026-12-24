@@ -600,6 +600,19 @@ impl Continuity {
         })
     }
 
+    /// Count the timed-out requests for `due` against the peers that hold them, except a peer
+    /// that sent a new chunk of any piece it was asked for within the request timeout.
+    pub(super) fn note_request_timeout(&mut self, due: &[u64], now: EffectiveInstant) {
+        let timeout = self.live_recovery.request_timeout();
+        let chunk_at = &self.chunk_at;
+        self.active_peers
+            .note_timeout(due, now.0, timeout, |peer_id| {
+                chunk_at
+                    .iter()
+                    .any(|&(_, id, at)| id == peer_id && now.duration_since(at) < timeout)
+            });
+    }
+
     /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
     /// again for the whole piece only repeats the transfer (#824). Leave such a piece alone,
     /// unless another peer can take it, which keeps the cross-peer retry. `queue_room` is how

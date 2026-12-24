@@ -1402,6 +1402,7 @@ impl PoolActor<'_> {
                 }
             };
             if outcome.completed {
+                self.continuity.active_peers.note_answered(peer_id);
                 if !self.continuity.solo.is_empty() {
                     self.continuity.solo.complete(piece);
                 }

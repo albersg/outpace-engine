@@ -31,6 +31,10 @@ pub(super) async fn peer_worker<S>(
     .await;
 }
 
+/// How long an upstream may send nothing at all before it is lost, whatever we send it. The
+/// session's own read timeout is shorter, but each command we handle starts it again, and a
+/// live pool sends a HAVE for every piece. Matches the inbound limit: BitTorrent peers send a
+/// keep-alive every two minutes.
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
 
 pub(super) async fn peer_worker_with_stats<S>(
@@ -44,18 +48,12 @@ pub(super) async fn peer_worker_with_stats<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let idle = tokio::time::sleep(PEER_IDLE_TIMEOUT);
-    tokio::pin!(idle);
+    // Checked when a command has been handled, because only commands keep a silent peer past
+    // the read timeout. So a received message costs one flag, not a timer or a clock read.
+    let mut heard = false;
+    let mut silent_since = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            _ = &mut idle => {
-                let _ = events.send(PeerEvent::Lost {
-                    peer_id,
-                    addr,
-                    reason: PeerLossReason::Read(PeerLossCause::Timeout),
-                }).await;
-                return;
-            }
             command = commands.recv() => {
                 match command {
                     Some(PeerCommand::RequestPiece { piece, chunks_per_piece }) => {
@@ -88,11 +86,18 @@ pub(super) async fn peer_worker_with_stats<S>(
                     }
                     Some(PeerCommand::Stop) | None => return,
                 }
+                if std::mem::take(&mut heard) {
+                    silent_since = tokio::time::Instant::now();
+                } else if silent_since.elapsed() >= PEER_IDLE_TIMEOUT {
+                    let reason = PeerLossReason::Read(PeerLossCause::Timeout);
+                    let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
+                    return;
+                }
             }
             message = session.read_message() => {
                 match message {
                     Ok(msg) => {
-                        idle.as_mut().reset(tokio::time::Instant::now() + PEER_IDLE_TIMEOUT);
+                        heard = true;
                         // Relaxed atomics on this peer's own entry: no lookup, lock or
                         // allocation, and no work for the single pool actor.
                         stats.observe_received(&msg);
@@ -508,39 +513,142 @@ pub(super) async fn connect_pool_with_cancel(
 mod idle_tests {
     use super::*;
 
+    const ADDR: SocketAddrV4 = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
+
+    fn is_idle_loss(event: &PeerEvent) -> bool {
+        matches!(
+            event,
+            PeerEvent::Lost {
+                reason: PeerLossReason::Read(PeerLossCause::Timeout),
+                ..
+            }
+        )
+    }
+
+    /// The worker of one peer, its command and event channels, and the peer's end of the socket.
+    fn spawn_worker(
+        event_capacity: usize,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::Sender<PeerCommand>,
+        mpsc::Receiver<PeerEvent>,
+        PeerSession<tokio::io::DuplexStream>,
+    ) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (commands, command_rx) = mpsc::channel(16);
+        let (events, event_rx) = mpsc::channel(event_capacity);
+        let floor = Arc::new(AtomicU64::new(0));
+        let session = PeerSession::new(client);
+        let worker = tokio::spawn(peer_worker(1, ADDR, session, command_rx, events, floor));
+        (worker, commands, event_rx, PeerSession::new(server))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn silent_peer_times_out_despite_outgoing_live_have() {
-        let (client, server) = tokio::io::duplex(4096);
-        let _server = server;
-        let session = PeerSession::new(client);
-        let (commands, rx) = mpsc::channel(16);
-        let (events, mut event_rx) = mpsc::channel(16);
-        let floor = Arc::new(AtomicU64::new(0));
-        let addr: SocketAddrV4 = "127.0.0.1:1".parse().unwrap();
-        let worker = tokio::spawn(peer_worker(1, addr, session, rx, events, floor));
+        let (worker, commands, mut events, _peer) = spawn_worker(16);
+        let start = tokio::time::Instant::now();
+        let lost = loop {
+            tokio::select! {
+                event = events.recv() => break event.expect("the worker reports the loss"),
+                () = tokio::time::sleep(Duration::from_secs(1)) => {
+                    let _ = commands.try_send(PeerCommand::LiveHave(1));
+                }
+            }
+        };
+        assert!(is_idle_loss(&lost), "{lost:?}");
+        let silence = start.elapsed().as_secs();
+        let limit = PEER_IDLE_TIMEOUT.as_secs();
+        assert!((limit..=limit + 1).contains(&silence), "{silence}");
+        worker.await.unwrap();
+    }
 
-        let mut lost = None;
-        for _ in 0..160 {
-            let _ = commands.send(PeerCommand::LiveHave(1)).await;
-            tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
-            if let Ok(event) = event_rx.try_recv() {
-                lost = Some(event);
-                break;
+    #[tokio::test(start_paused = true)]
+    async fn any_message_restarts_the_idle_limit() {
+        let (worker, commands, mut events, mut peer) = spawn_worker(16);
+        // A keep-alive every two minutes and nothing else, for far longer than the limit.
+        for second in 1..=600u32 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            commands.send(PeerCommand::LiveHave(second)).await.unwrap();
+            if second % 120 == 0 {
+                peer.send(&PeerMessage::KeepAlive).await.unwrap();
             }
         }
-        drop(commands);
+        while let Ok(event) = events.try_recv() {
+            assert!(matches!(event, PeerEvent::Message { .. }), "{event:?}");
+        }
+        assert!(!worker.is_finished());
         worker.abort();
-        let _ = worker.await;
-        assert!(
-            matches!(
-                lost,
-                Some(PeerEvent::Lost {
-                    reason: PeerLossReason::Read(PeerLossCause::Timeout),
-                    ..
-                })
-            ),
-            "expected idle timeout despite outgoing LiveHave, got {lost:?}"
-        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_busy_pool_is_not_the_silence_of_the_peer() {
+        // Room for one event: the second message waits until the pool reads the first.
+        let (worker, commands, mut events, mut peer) = spawn_worker(1);
+        for piece in 0..3 {
+            peer.send(&PeerMessage::Have(piece)).await.unwrap();
+        }
+        tokio::time::sleep(PEER_IDLE_TIMEOUT * 2).await;
+        for piece in 0..3 {
+            commands.send(PeerCommand::LiveHave(piece)).await.unwrap();
+        }
+        for _ in 0..3 {
+            let event = events.recv().await.unwrap();
+            assert!(matches!(event, PeerEvent::Message { .. }), "{event:?}");
+        }
+        // Every command is handled by now, and none of them reported a silent peer.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(commands.capacity(), commands.max_capacity());
+        assert!(!worker.is_finished());
+        worker.abort();
+    }
+
+    /// Bounded synthetic benchmark of the worker's receive loop, from the socket to the pool's
+    /// event channel, for full live chunks and for the smallest frames.
+    ///   cargo test --release --locked -p ace-swarm peer_worker_receive_measurement -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "bounded synthetic peer worker receive benchmark; run explicitly in release mode"]
+    async fn peer_worker_receive_measurement() {
+        use tokio::io::AsyncWriteExt;
+        const BATCH: usize = 64;
+        let chunk = ace_wire::live_codec::build_piece(0, 1, 0, [0; 8], &[0x55; 16 * 1024]);
+        for (name, message, batches) in [
+            ("chunk", chunk, 1_000usize),
+            ("have", PeerMessage::Have(1), 10_000),
+        ] {
+            let batch = message.encode().repeat(BATCH);
+            for trial in 0..=7 {
+                let (worker, _commands, mut events, peer) = {
+                    let (client, server) = tokio::io::duplex(1 << 20);
+                    let (commands, command_rx) = mpsc::channel(16);
+                    let (events, event_rx) = mpsc::channel(256);
+                    let floor = Arc::new(AtomicU64::new(0));
+                    let session = PeerSession::new(client);
+                    let worker =
+                        tokio::spawn(peer_worker(1, ADDR, session, command_rx, events, floor));
+                    (worker, commands, event_rx, server)
+                };
+                let batch = batch.clone();
+                let start = std::time::Instant::now();
+                let writer = tokio::spawn(async move {
+                    let mut peer = peer;
+                    for _ in 0..batches {
+                        peer.write_all(&batch).await.unwrap();
+                    }
+                    peer
+                });
+                for _ in 0..batches * BATCH {
+                    std::hint::black_box(events.recv().await.unwrap());
+                }
+                let elapsed = start.elapsed();
+                drop(writer.await.unwrap());
+                worker.abort();
+                if trial > 0 {
+                    eprintln!(
+                        "peer_worker_receive {name} trial={trial}: {:.1} ns/message",
+                        elapsed.as_nanos() as f64 / (batches * BATCH) as f64
+                    );
+                }
+            }
+        }
     }
 }

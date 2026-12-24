@@ -1697,8 +1697,18 @@ fn persistent_choked_zero_output_peer_is_replaced_after_grace_when_covered() {
         ..view(2, 10_000)
     };
     let mixed = [view(1, 100), unresponsive];
+    assert_eq!(refresh.lagging_victim(before_grace, f, &mixed), None);
     assert_eq!(refresh.lagging_victim(at_grace, f, &mixed), Some(2));
     assert_eq!(stalled_victim(&mixed, None), Some(2));
+    // One timeout fewer is an ordinary slow moment of a peer at the live edge.
+    let slow = UpstreamView {
+        unanswered_timeouts: crate::scheduler::UNANSWERED_TIMEOUT_LIMIT - 1,
+        ..unresponsive
+    };
+    assert_eq!(
+        refresh.lagging_victim(at_grace, f, &[view(1, 100), slow]),
+        None
+    );
 
     // Swap eligibility accepts a fresh covering peer matching the choked peer's advertised head.
     assert!(!covers_for_swap(f, 100, &window(0, 100), false));

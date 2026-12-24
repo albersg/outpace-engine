@@ -8,6 +8,7 @@
 //! [`ace_wire::live::LivePicker`] / [`ace_wire::reassembly::PieceReassembler`].
 
 use ace_wire::extended::LivePosition;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
@@ -59,6 +60,7 @@ pub struct PeerAssignment {
     pub piece: u64,
 }
 
+/// Request timeouts in a row without a new chunk after which a peer counts as unresponsive.
 pub(crate) const UNANSWERED_TIMEOUT_LIMIT: u32 = 3;
 
 #[derive(Debug, Clone)]
@@ -73,23 +75,14 @@ struct ActivePeer {
     ever_unchoked: bool,
     in_flight: BTreeSet<u64>,
     delivery_ms: u16,
-    consecutive_timeouts: u32,
 }
 
 impl ActivePeer {
-    fn effective_limit(&self, max_in_flight: usize) -> usize {
-        if self.consecutive_timeouts >= UNANSWERED_TIMEOUT_LIMIT {
-            1
-        } else {
-            max_in_flight
-        }
-    }
-
     fn has_request_room(&self, piece: u64, max_in_flight: usize) -> bool {
         self.unchoked
             && self.min_piece <= piece
             && piece <= self.max_piece
-            && self.in_flight.len() < self.effective_limit(max_in_flight)
+            && self.in_flight.len() < max_in_flight
     }
 }
 
@@ -108,6 +101,9 @@ pub struct ActivePeers {
     /// assignment places such a piece on another covering peer first. Usually empty;
     /// bounded by the request window and pruned as the cursor moves.
     reissued: Vec<(u64, u64)>,
+    /// Peers that left request timeouts unanswered: how many in a row, and when the last one
+    /// counted. Usually empty, which keeps [`note_answered`](Self::note_answered) cheap.
+    unanswered: BTreeMap<u64, (u32, std::time::Instant)>,
 }
 
 /// One host's trusted-head vote: its highest advertised edge and the connection holding it.
@@ -142,9 +138,9 @@ impl ActivePeers {
                 ever_unchoked: false,
                 in_flight: BTreeSet::new(),
                 delivery_ms: 0,
-                consecutive_timeouts: 0,
             },
         );
+        self.unanswered.remove(&id);
         if replaced.is_some() && self.holds_top_edge(id) {
             // A re-registered id may have moved host; recompute rather than patch.
             self.rebuild_top_edges();
@@ -166,7 +162,6 @@ impl ActivePeers {
             return;
         }
         if let Some(peer) = self.peers.get_mut(&id) {
-            peer.consecutive_timeouts = 0;
             if peer.in_flight.contains(&piece) {
                 let sample = elapsed.as_millis().clamp(25, 2_000) as u16;
                 peer.delivery_ms = if peer.delivery_ms == 0 {
@@ -397,24 +392,14 @@ impl ActivePeers {
         head: u64,
         queue_slots: Option<&BTreeMap<u64, usize>>,
     ) -> Vec<PeerAssignment> {
-        let max_in_flight = scheduler.max_in_flight;
         let views = self.peers.iter().map(|(&id, peer)| {
-            let in_flight = if peer.consecutive_timeouts >= UNANSWERED_TIMEOUT_LIMIT {
-                if peer.in_flight.is_empty() {
-                    max_in_flight.saturating_sub(1)
-                } else {
-                    max_in_flight
-                }
-            } else {
-                peer.in_flight.len()
-            };
             (
                 PeerView {
                     id,
                     min_piece: peer.min_piece,
                     max_piece: peer.max_piece,
                     unchoked: peer.unchoked,
-                    in_flight,
+                    in_flight: peer.in_flight.len(),
                 },
                 peer.delivery_ms,
             )
@@ -467,7 +452,7 @@ impl ActivePeers {
                         && peer.unchoked
                         && peer.min_piece <= piece
                         && piece <= peer.max_piece
-                        && peer.in_flight.len() < peer.effective_limit(scheduler.max_in_flight)
+                        && peer.in_flight.len() < scheduler.max_in_flight
                         && !silent.iter().any(|&(_, quiet)| quiet == *id)
                         && slots.is_none_or(|slots| slots.get(id).is_some_and(|&n| n > 0))
                 })
@@ -717,6 +702,7 @@ impl ActivePeers {
         let Some(peer) = self.peers.remove(&id) else {
             return Vec::new();
         };
+        self.unanswered.remove(&id);
         if self.holds_top_edge(id) {
             self.rebuild_top_edges();
         }
@@ -767,20 +753,59 @@ impl ActivePeers {
         self.reissued.drain(start..end);
     }
 
+    /// The requests for `due` timed out at `now`. Count it against each peer that holds one of
+    /// them, once however many it holds and at most once per `timeout`, unless `delivering`
+    /// says that the peer is still sending. Decides only which peer to replace first: request
+    /// placement does not read it.
+    pub(crate) fn note_timeout(
+        &mut self,
+        due: &[u64],
+        now: std::time::Instant,
+        timeout: std::time::Duration,
+        delivering: impl Fn(u64) -> bool,
+    ) {
+        for (&id, peer) in &self.peers {
+            if !due.iter().any(|piece| peer.in_flight.contains(piece)) {
+                continue;
+            }
+            if delivering(id) {
+                self.unanswered.remove(&id);
+                continue;
+            }
+            match self.unanswered.entry(id) {
+                Entry::Vacant(entry) => {
+                    entry.insert((1, now));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (count, last) = entry.get_mut();
+                    if now.saturating_duration_since(*last) >= timeout {
+                        *count = count.saturating_add(1);
+                        *last = now;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Peer `id` completed a piece, so it answers requests.
+    pub(crate) fn note_answered(&mut self, id: u64) {
+        if !self.unanswered.is_empty() {
+            self.unanswered.remove(&id);
+        }
+    }
+
+    /// Request timeouts in a row that peer `id` left unanswered.
+    pub(crate) fn unanswered_timeouts(&self, id: u64) -> u32 {
+        self.unanswered.get(&id).map_or(0, |&(count, _)| count)
+    }
+
     /// A request for `piece` timed out: requeue it, and prefer a covering peer other than
     /// the one still holding its stale slot. Without this, a peer that advertises a piece
     /// but never sends it can win every retry on spare capacity and wedge the cursor.
-    pub fn consecutive_timeouts(&self, id: u64) -> u32 {
-        self.peers
-            .get(&id)
-            .map_or(0, |peer| peer.consecutive_timeouts)
-    }
-
     pub fn reissue(&mut self, scheduler: &mut Scheduler, piece: u64) {
         scheduler.on_drop(piece);
-        for (&id, peer) in &mut self.peers {
+        for (&id, peer) in &self.peers {
             if peer.in_flight.contains(&piece) {
-                peer.consecutive_timeouts = peer.consecutive_timeouts.saturating_add(1);
                 if let Err(at) = self.reissued.binary_search(&(piece, id)) {
                     self.reissued.insert(at, (piece, id));
                 }
