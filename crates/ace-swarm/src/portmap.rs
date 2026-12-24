@@ -277,6 +277,22 @@ impl PortMapHandle {
         }
     }
 
+    /// Test hook: wrap an existing shutdown channel and background task in a [`PortMapHandle`].
+    #[doc(hidden)]
+    pub fn from_shutdown_task_for_test(
+        shutdown_tx: oneshot::Sender<()>,
+        task: JoinHandle<()>,
+    ) -> Self {
+        let (_ep_tx, endpoint_rx) = watch::channel(None);
+        let (_st_tx, status_rx) = watch::channel(PortMapStatus::default());
+        Self {
+            endpoint_rx,
+            status_rx,
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
+        }
+    }
+
     /// Gracefully tear down: signal the background task to delete the gateway mapping (if it
     /// established one, or to abandon in-flight discovery) and wait for it to finish.
     pub async fn shutdown(mut self) {

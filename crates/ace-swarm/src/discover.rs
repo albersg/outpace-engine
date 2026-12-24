@@ -104,6 +104,15 @@ pub(crate) async fn resolve_trackers_with_resolver(
     policy: TrackerPolicy,
     resolver: &Resolver,
 ) -> Vec<SocketAddrV4> {
+    resolve_trackers_scoped_with_resolver(trackers, policy, resolver, None).await
+}
+
+pub(crate) async fn resolve_trackers_scoped_with_resolver(
+    trackers: &[String],
+    policy: TrackerPolicy,
+    resolver: &Resolver,
+    scope: Option<u64>,
+) -> Vec<SocketAddrV4> {
     let mut out = Vec::new();
     for t in trackers.iter().take(MAX_TRACKERS) {
         if t.len() > MAX_TRACKER_URL_LEN {
@@ -118,7 +127,7 @@ pub(crate) async fn resolve_trackers_with_resolver(
             continue;
         }
         let resolved = hostport.parse::<std::net::SocketAddr>().is_err();
-        if let Ok(addrs) = resolver.lookup(hostport).await {
+        if let Ok(addrs) = resolver.lookup_scoped(scope, hostport).await {
             for a in addrs {
                 if let std::net::SocketAddr::V4(v4) = a {
                     if policy.allow_non_global || tracker_host_allowed(*v4.ip(), resolved) {
@@ -249,6 +258,8 @@ async fn stream_tracker_peers(
         return;
     }
     let mut jobs = tokio::task::JoinSet::new();
+    let resolver = Resolver::global();
+    let scope = resolver.next_scope();
     let mut urls = trackers.iter().take(MAX_TRACKERS);
     loop {
         while jobs.len() < TRACKER_PARALLELISM {
@@ -259,11 +270,12 @@ async fn stream_tracker_peers(
                 continue;
             }
             let url = url.clone();
+            let resolver = resolver.clone();
             let infohash = *infohash;
             let peer_id = *peer_id;
             jobs.spawn(async move {
                 tracker_exchange(
-                    resolve_trackers_with_policy(&[url], policy),
+                    resolve_trackers_scoped_with_resolver(&[url], policy, &resolver, Some(scope)),
                     &infohash,
                     &peer_id,
                     port,
