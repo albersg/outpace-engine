@@ -1,18 +1,24 @@
 //! Process-wide bounded native hostname resolution for tracker and DHT discovery.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const WORKERS: usize = 4;
 const QUEUED: usize = 8;
+const PER_SCOPE_RUNNING: usize = 2;
+const PER_SCOPE_QUEUED: usize = QUEUED / 2;
+const NEGATIVE_TTL: Duration = Duration::from_secs(60);
+const MAX_NEGATIVE_ENTRIES: usize = 256;
 const MAX_HOST: usize = 256;
 const MAX_ADDRESSES: usize = 16;
 type Operation = dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 type Reply = tokio::sync::oneshot::Sender<io::Result<Vec<SocketAddr>>>;
 struct Request {
     id: u64,
+    scope: Option<u64>,
     host: String,
     reply: Reply,
 }
@@ -20,13 +26,46 @@ struct Request {
 struct State {
     queue: VecDeque<Request>,
     next_id: u64,
+    next_scope: u64,
     running: usize,
+    running_by_scope: HashMap<u64, usize>,
+    failed_hosts: HashMap<String, Instant>,
     workers: usize,
     stop: bool,
     #[cfg(test)]
     peak_running: usize,
     #[cfg(test)]
     peak_queued: usize,
+}
+impl State {
+    fn is_negatively_cached(&mut self, host: &str, now: Instant) -> bool {
+        self.failed_hosts.retain(|_, expires| *expires > now);
+        self.failed_hosts.contains_key(host)
+    }
+    fn remember_failure(&mut self, host: &str, now: Instant) {
+        self.failed_hosts.retain(|_, expires| *expires > now);
+        if self.failed_hosts.len() >= MAX_NEGATIVE_ENTRIES && !self.failed_hosts.contains_key(host)
+        {
+            if let Some(oldest) = self
+                .failed_hosts
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(key, _)| key.clone())
+            {
+                self.failed_hosts.remove(&oldest);
+            }
+        }
+        self.failed_hosts
+            .insert(host.to_owned(), now + NEGATIVE_TTL);
+    }
+    fn scope_can_run(&self, scope: Option<u64>) -> bool {
+        match scope {
+            None => true,
+            Some(scope) => {
+                self.running_by_scope.get(&scope).copied().unwrap_or(0) < PER_SCOPE_RUNNING
+            }
+        }
+    }
 }
 struct Shared {
     state: Mutex<State>,
@@ -47,11 +86,17 @@ pub(crate) struct Resolver {
 struct QueuedCancellation {
     shared: Arc<Shared>,
     id: u64,
+    host: String,
+    finished: bool,
 }
 impl Drop for QueuedCancellation {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap();
+        let before = state.queue.len();
         state.queue.retain(|request| request.id != self.id);
+        if !self.finished && state.queue.len() == before {
+            state.remember_failure(&self.host, Instant::now());
+        }
     }
 }
 impl Resolver {
@@ -97,7 +142,20 @@ impl Resolver {
             }),
         }
     }
+    pub(crate) fn next_scope(&self) -> u64 {
+        let mut state = self.service.shared.state.lock().unwrap();
+        let scope = state.next_scope;
+        state.next_scope = state.next_scope.wrapping_add(1);
+        scope
+    }
     pub(crate) async fn lookup(&self, host: &str) -> io::Result<Vec<SocketAddr>> {
+        self.lookup_scoped(None, host).await
+    }
+    pub(crate) async fn lookup_scoped(
+        &self,
+        scope: Option<u64>,
+        host: &str,
+    ) -> io::Result<Vec<SocketAddr>> {
         if host.len() > MAX_HOST {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -111,8 +169,21 @@ impl Resolver {
         let shared = &self.service.shared;
         let id = {
             let mut state = shared.state.lock().unwrap();
+            if state.is_negatively_cached(host, Instant::now()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "hostname resolution recently failed",
+                ));
+            }
             state.queue.retain(|request| !request.reply.is_closed());
-            if state.stop || state.workers == 0 || state.queue.len() >= QUEUED {
+            let scope_queued = scope
+                .map(|s| state.queue.iter().filter(|r| r.scope == Some(s)).count())
+                .unwrap_or(0);
+            if state.stop
+                || state.workers == 0
+                || state.queue.len() >= QUEUED
+                || (scope.is_some() && scope_queued >= PER_SCOPE_QUEUED)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "discovery resolver unavailable or overloaded",
@@ -122,6 +193,7 @@ impl Resolver {
             state.next_id = state.next_id.wrapping_add(1);
             state.queue.push_back(Request {
                 id,
+                scope,
                 host: host.to_owned(),
                 reply,
             });
@@ -131,14 +203,18 @@ impl Resolver {
             }
             id
         };
-        let _cancel = QueuedCancellation {
+        let mut cancel = QueuedCancellation {
             shared: shared.clone(),
             id,
+            host: host.to_owned(),
+            finished: false,
         };
-        shared.wake.notify_one();
-        receive
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "discovery resolver stopped"))?
+        shared.wake.notify_all();
+        let result = receive.await.map_err(|_| {
+            io::Error::new(io::ErrorKind::Interrupted, "discovery resolver stopped")
+        })?;
+        cancel.finished = true;
+        result
     }
     #[cfg(test)]
     pub(crate) fn controlled(
@@ -184,11 +260,17 @@ fn worker(shared: Arc<Shared>) {
                 if state.stop {
                     return;
                 }
-                if let Some(request) = state.queue.pop_front() {
-                    if request.reply.is_closed() {
-                        continue;
-                    }
+                state.queue.retain(|request| !request.reply.is_closed());
+                if let Some(index) = state
+                    .queue
+                    .iter()
+                    .position(|request| state.scope_can_run(request.scope))
+                {
+                    let request = state.queue.remove(index).unwrap();
                     state.running += 1;
+                    if let Some(scope) = request.scope {
+                        *state.running_by_scope.entry(scope).or_insert(0) += 1;
+                    }
                     #[cfg(test)]
                     {
                         state.peak_running = state.peak_running.max(state.running);
@@ -206,7 +288,23 @@ fn worker(shared: Arc<Shared>) {
             addresses.truncate(MAX_ADDRESSES);
             addresses
         });
-        shared.state.lock().unwrap().running -= 1;
+        let failed = result.is_err() || request.reply.is_closed();
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.running -= 1;
+            if let Some(scope) = request.scope {
+                if let Some(count) = state.running_by_scope.get_mut(&scope) {
+                    *count -= 1;
+                    if *count == 0 {
+                        state.running_by_scope.remove(&scope);
+                    }
+                }
+            }
+            if failed {
+                state.remember_failure(&request.host, Instant::now());
+            }
+        }
+        shared.wake.notify_all();
         let _ = request.reply.send(result);
     }
 }
@@ -443,5 +541,75 @@ mod tests {
             resolver.lookup("127.0.0.1:9").await.unwrap(),
             vec!["127.0.0.1:9".parse::<SocketAddr>().unwrap()]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_failed_hostname_is_negatively_cached() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = Resolver::controlled({
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(io::ErrorKind::NotFound, "nxdomain"))
+            }
+        });
+        assert!(resolver.lookup("dead.invalid:7").await.is_err());
+        assert!(resolver.lookup("dead.invalid:7").await.is_err());
+        let seen = calls.load(Ordering::SeqCst);
+        resolver.finish_controlled().await;
+        assert_eq!(seen, 1, "failed hostname should not re-enter native DNS");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_scope_cannot_starve_other_run_workers() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let slow_started = Arc::new(AtomicUsize::new(0));
+        let resolver = Resolver::controlled({
+            let gate = gate.clone();
+            let slow_started = slow_started.clone();
+            move |host| {
+                if host.starts_with("slow-") {
+                    slow_started.fetch_add(1, Ordering::SeqCst);
+                    let mut released = gate.0.lock().unwrap();
+                    while !*released {
+                        released = gate.1.wait(released).unwrap();
+                    }
+                }
+                Ok(vec!["127.0.0.1:7".parse().unwrap()])
+            }
+        });
+        let slow_scope = resolver.next_scope();
+        let good_scope = resolver.next_scope();
+        let mut slow_tasks = Vec::new();
+        for i in 0..WORKERS {
+            let resolver = resolver.clone();
+            slow_tasks.push(tokio::spawn(async move {
+                resolver
+                    .lookup_scoped(Some(slow_scope), &format!("slow-{i}.invalid:7"))
+                    .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slow_started.load(Ordering::SeqCst) < PER_SCOPE_RUNNING {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let good = tokio::time::timeout(
+            Duration::from_secs(1),
+            resolver.lookup_scoped(Some(good_scope), "good.invalid:7"),
+        )
+        .await
+        .expect("other run must not be starved")
+        .unwrap();
+        assert_eq!(good.len(), 1);
+        assert_eq!(slow_started.load(Ordering::SeqCst), PER_SCOPE_RUNNING);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        for task in slow_tasks {
+            assert!(task.await.unwrap().is_ok());
+        }
+        resolver.finish_controlled().await;
     }
 }
