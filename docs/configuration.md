@@ -366,7 +366,8 @@ Other environment variables parsed by the daemon include:
   private/local tracker (announcing to a private-address tracker also requires the non-global
   tracker allowance, tracked separately).
 - `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` - set to `1` to allow announcing to trackers that resolve
-  to non-globally-routable addresses (private/LAN/loopback/link-local/multicast). Default deny;
+  to non-globally-routable addresses (private/LAN/loopback/link-local/multicast, shared
+  `100.64.0.0/10` addresses such as Tailscale's, and other reserved ranges). Default deny;
   the SSRF guard on tracker destinations stays closed for normal use. Opt in only for controlled
   self-hosted or offline/test swarms on a trusted network. Scoped to tracker traffic and the
   peers trackers return: without it, a private, CGNAT, loopback or reserved peer address in a

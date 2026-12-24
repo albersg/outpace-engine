@@ -117,10 +117,11 @@ pub(crate) async fn resolve_trackers_with_resolver(
         if hostport.is_empty() {
             continue;
         }
+        let resolved = hostport.parse::<std::net::SocketAddr>().is_err();
         if let Ok(addrs) = resolver.lookup(hostport).await {
             for a in addrs {
                 if let std::net::SocketAddr::V4(v4) = a {
-                    if policy.allow_non_global || !is_non_global_v4(v4.ip()) {
+                    if policy.allow_non_global || tracker_host_allowed(*v4.ip(), resolved) {
                         out.push(v4);
                     }
                     break; // one resolved addr per tracker is enough
@@ -131,17 +132,16 @@ pub(crate) async fn resolve_trackers_with_resolver(
     out
 }
 
-/// True for IPv4 destinations we refuse to send untrusted-tracker traffic to by default:
-/// loopback, private, link-local (incl. the 169.254.169.254 cloud metadata endpoint),
-/// multicast, broadcast, unspecified, and documentation ranges.
-fn is_non_global_v4(ip: &std::net::Ipv4Addr) -> bool {
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || ip.is_documentation()
+/// Whether untrusted-tracker traffic may go to `ip` by default: only a globally routable
+/// destination, by the same rule as for referred peers. `resolved` says that the tracker was
+/// named and `ip` is the answer. Proxies that answer every lookup with a placeholder of their
+/// own ("fake IP") take it from 198.18.0.0/15, so refusing that range for a name would cut such
+/// a host off from every public tracker. A descriptor that spells out the address has no such
+/// excuse.
+fn tracker_host_allowed(ip: std::net::Ipv4Addr, resolved: bool) -> bool {
+    let [a, b, ..] = ip.octets();
+    crate::live_session::warm_peers::endpoint_allowed(SocketAddrV4::new(ip, 1), false)
+        || (resolved && a == 198 && (18..=19).contains(&b))
 }
 
 /// Discover peers for `infohash` from both the UDP trackers and the mainline DHT. A source
@@ -990,6 +990,59 @@ mod tests {
         )
         .await;
         assert!(peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tracker_hosts_must_be_global_but_may_resolve_to_a_fake_ip() {
+        let resolver = Resolver::controlled(|host| {
+            let address = match host {
+                "fake-ip.invalid:80" => "198.18.0.7:80",
+                "overlay.invalid:80" => "100.64.0.7:80",
+                "public.invalid:80" => "1.2.3.4:80",
+                other => panic!("a literal reached the resolver: {other}"),
+            };
+            Ok(vec![address.parse().unwrap()])
+        });
+        let mut resolved = Vec::new();
+        for (policy, host) in [
+            (false, "127.0.0.1"),
+            (false, "192.168.1.5"),
+            (false, "169.254.169.254"),
+            (false, "0.1.2.3"),
+            (false, "100.64.0.1"),
+            (false, "192.0.0.1"),
+            (false, "192.88.99.1"),
+            (false, "198.18.0.1"),
+            (false, "240.0.0.1"),
+            (false, "overlay.invalid"),
+            (false, "fake-ip.invalid"),
+            (false, "public.invalid"),
+            (false, "1.2.3.4"),
+            (true, "100.64.0.1"),
+            (true, "overlay.invalid"),
+        ] {
+            let urls = [format!("udp://{host}:80/announce")];
+            let policy = TrackerPolicy {
+                allow_non_global: policy,
+            };
+            if !resolve_trackers_with_resolver(&urls, policy, &resolver)
+                .await
+                .is_empty()
+            {
+                resolved.push((policy.allow_non_global, host));
+            }
+        }
+        resolver.finish_controlled().await;
+        assert_eq!(
+            resolved,
+            [
+                (false, "fake-ip.invalid"),
+                (false, "public.invalid"),
+                (false, "1.2.3.4"),
+                (true, "100.64.0.1"),
+                (true, "overlay.invalid"),
+            ]
+        );
     }
 
     #[test]
