@@ -503,6 +503,7 @@ pub(super) async fn walk(
                 None,
                 super::MAX_QUERIES,
                 query,
+                false,
                 on_response,
             )
             .await;

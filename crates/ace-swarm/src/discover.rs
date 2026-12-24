@@ -125,13 +125,7 @@ pub(crate) async fn resolve_trackers_with_resolver(
 /// loopback, private, link-local (incl. the 169.254.169.254 cloud metadata endpoint),
 /// multicast, broadcast, unspecified, and documentation ranges.
 fn is_non_global_v4(ip: &std::net::Ipv4Addr) -> bool {
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || ip.is_documentation()
+    !crate::live_session::warm_peers::endpoint_allowed(SocketAddrV4::new(*ip, 1), false)
 }
 
 /// Discover peers for `infohash` from both the UDP trackers and the mainline DHT. A source
@@ -268,8 +262,10 @@ async fn stream_tracker_peers(
         };
         if let Ok(found) = result {
             // Port 0 is never dialable; a metadata lookup announces it (#577), so trackers
-            // can hand such entries back. Dialing one can cost a full connect timeout.
-            for peer in found.into_iter().filter(|peer| peer.port() != 0) {
+            // can hand such entries back. Also refuse non-global targets unless opted in.
+            for peer in found.into_iter().filter(|peer| {
+                peer.port() != 0 && (policy.allow_non_global || !is_non_global_v4(peer.ip()))
+            }) {
                 if peers.send(peer).await.is_err() {
                     return;
                 }
@@ -982,6 +978,21 @@ mod tests {
         )
         .await;
         assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn is_non_global_v4_rejects_unspecified_cgnat_and_benchmarking() {
+        for ip in [
+            std::net::Ipv4Addr::new(0, 1, 2, 3),
+            std::net::Ipv4Addr::new(100, 64, 0, 1),
+            std::net::Ipv4Addr::new(198, 18, 0, 1),
+            std::net::Ipv4Addr::new(192, 0, 0, 1),
+            std::net::Ipv4Addr::new(192, 88, 99, 1),
+            std::net::Ipv4Addr::new(240, 0, 0, 1),
+        ] {
+            assert!(is_non_global_v4(&ip), "{ip} must be classified non-global");
+        }
+        assert!(!is_non_global_v4(&std::net::Ipv4Addr::new(1, 2, 3, 4)));
     }
 
     #[test]

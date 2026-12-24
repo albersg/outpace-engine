@@ -410,6 +410,7 @@ async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
         cache,
         MAX_QUERIES,
         query,
+        true,
         on_response,
     )
     .await
@@ -488,6 +489,7 @@ async fn dht_walk_from_bootstrap_seeds(
         cache,
         MAX_QUERIES,
         LookupQuery::GetPeers,
+        false,
         on_response,
     )
     .await
@@ -511,6 +513,7 @@ async fn dht_walk_frontier(
         None,
         MAX_QUERIES,
         LookupQuery::GetPeers,
+        false,
         on_response,
     )
     .await
@@ -908,6 +911,7 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
     cache: Option<&NodeCache>,
     max_queries: usize,
     lookup: LookupQuery,
+    filter_non_global: bool,
     mut on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> R,
 ) -> DhtWalkMetrics {
     let node_id = session_node_id();
@@ -1155,7 +1159,10 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
         metrics.nodes_discovered += resp.nodes.len();
         metrics.items_discovered += usize::from(resp.item.is_some());
         for (id, addr) in &resp.nodes {
-            frontier.entry(distance(id, infohash)).or_insert(*addr);
+            if !filter_non_global || crate::live_session::warm_peers::endpoint_allowed(*addr, false)
+            {
+                frontier.entry(distance(id, infohash)).or_insert(*addr);
+            }
         }
         // Cap frontier growth: keep the 64 closest.
         while frontier.len() > 64 {
@@ -1258,7 +1265,20 @@ fn collect_response_peers(
     target: usize,
     on_peer: &mut impl FnMut(SocketAddrV4) -> bool,
 ) -> bool {
+    collect_response_peers_with_policy(response, peers, target, on_peer, true)
+}
+
+fn collect_response_peers_with_policy(
+    response: &GetPeersResponse,
+    peers: &mut BTreeSet<SocketAddrV4>,
+    target: usize,
+    on_peer: &mut impl FnMut(SocketAddrV4) -> bool,
+    filter_non_global: bool,
+) -> bool {
     for &peer in &response.peers {
+        if filter_non_global && !crate::live_session::warm_peers::endpoint_allowed(peer, false) {
+            continue;
+        }
         if peers.len() >= 1024 {
             return true;
         }
@@ -1292,7 +1312,7 @@ async fn dht_peers_from_seeds_with_observer(
     };
     let mut peers = BTreeSet::new();
     dht_walk_from_seeds(infohash, budget, &socket, seeds, |_, response| {
-        collect_response_peers(response, &mut peers, target, &mut observer)
+        collect_response_peers_with_policy(response, &mut peers, target, &mut observer, false)
     })
     .await;
     peers.into_iter().collect()
@@ -1923,6 +1943,26 @@ mod tests {
     }
 
     #[test]
+    fn collects_only_global_peers_from_dht_response() {
+        let response = GetPeersResponse {
+            peers: vec![
+                "127.0.0.1:43210".parse().unwrap(),
+                "192.168.1.1:80".parse().unwrap(),
+                "100.64.0.1:8621".parse().unwrap(),
+                "1.2.3.4:8621".parse().unwrap(),
+            ],
+            ..Default::default()
+        };
+        let mut peers = BTreeSet::new();
+        collect_response_peers(&response, &mut peers, 8, &mut |_| true);
+        assert_eq!(
+            peers.into_iter().collect::<Vec<_>>(),
+            vec!["1.2.3.4:8621".parse().unwrap()],
+            "DHT peer collection must refuse loopback, LAN and CGNAT addresses"
+        );
+    }
+
+    #[test]
     fn skips_invalid_compact_peer_values() {
         // Wrong-length entries, a port-0 entry, and a non-bytes entry are all skipped;
         // only the one valid compact peer survives.
@@ -2510,6 +2550,7 @@ mod tests {
             None,
             MAX_QUERIES,
             LookupQuery::GetPeers,
+            false,
             |_src, resp| {
                 accepted |= resp.peers.contains(&peer);
                 false
@@ -2520,6 +2561,57 @@ mod tests {
         assert!(!accepted, "reply past INFLIGHT_TTL was correlated");
         assert_eq!(metrics.valid_responses, 0);
         assert_eq!(metrics.uncorrelated_responses, 1);
+    }
+
+    #[tokio::test]
+    async fn dht_walk_drops_non_global_referred_nodes_when_filtering() {
+        let seed_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let seed = v4_addr(&seed_sock);
+        let referred_loopback = v4_addr(&target_sock);
+        let referred_private: SocketAddrV4 = "192.168.1.1:6881".parse().unwrap();
+
+        let replier = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, caller) = seed_sock.recv_from(&mut buf).await.unwrap();
+            let resp = response_with(
+                &buf_txid(&buf[..n]),
+                &[],
+                &[
+                    ([1u8; 20], referred_loopback),
+                    ([2u8; 20], referred_private),
+                ],
+            );
+            seed_sock.send_to(&resp, caller).await.unwrap();
+        });
+
+        let mut frontier = BTreeMap::new();
+        frontier.insert([0xff; 20], seed);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let metrics = dht_walk_owned(
+            &[0u8; 20],
+            Instant::now() + Duration::from_millis(400),
+            &client,
+            frontier,
+            Vec::new(),
+            tokio::task::JoinSet::new(),
+            None,
+            MAX_QUERIES,
+            LookupQuery::GetPeers,
+            true,
+            |_, _| false,
+        )
+        .await;
+        replier.await.unwrap();
+
+        let mut probe = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), target_sock.recv_from(&mut probe))
+                .await
+                .is_err(),
+            "DHT walk must not send queries to referred non-global nodes"
+        );
+        assert_eq!(metrics.nodes_queried, 1);
     }
 
     #[tokio::test]
@@ -2697,6 +2789,7 @@ mod tests {
             None,
             CAP,
             LookupQuery::GetPeers,
+            false,
             |_, _| false,
         )
         .await;
@@ -3310,6 +3403,7 @@ mod tests {
                 None,
                 MAX_QUERIES,
                 lookup,
+                false,
                 |_, resp| WalkStep {
                     stop: false,
                     accepted: accept && resp.item.is_some(),
