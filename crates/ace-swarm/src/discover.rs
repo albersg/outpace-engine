@@ -123,8 +123,8 @@ pub(crate) async fn resolve_trackers_with_resolver(
                 if let std::net::SocketAddr::V4(v4) = a {
                     if policy.allow_non_global || tracker_host_allowed(*v4.ip(), resolved) {
                         out.push(v4);
+                        break; // one resolved addr per tracker is enough
                     }
-                    break; // one resolved addr per tracker is enough
                 }
             }
         }
@@ -995,13 +995,14 @@ mod tests {
     #[tokio::test]
     async fn tracker_hosts_must_be_global_but_may_resolve_to_a_fake_ip() {
         let resolver = Resolver::controlled(|host| {
-            let address = match host {
-                "fake-ip.invalid:80" => "198.18.0.7:80",
-                "overlay.invalid:80" => "100.64.0.7:80",
-                "public.invalid:80" => "1.2.3.4:80",
+            let addresses: &[&str] = match host {
+                "fake-ip.invalid:80" => &["198.18.0.7:80"],
+                "overlay.invalid:80" => &["100.64.0.7:80"],
+                "mixed.invalid:80" => &["100.64.0.7:80", "1.2.3.4:80", "1.2.3.5:80"],
+                "public.invalid:80" => &["1.2.3.4:80"],
                 other => panic!("a literal reached the resolver: {other}"),
             };
-            Ok(vec![address.parse().unwrap()])
+            Ok(addresses.iter().map(|a| a.parse().unwrap()).collect())
         });
         let mut resolved = Vec::new();
         for (policy, host) in [
@@ -1016,6 +1017,7 @@ mod tests {
             (false, "240.0.0.1"),
             (false, "overlay.invalid"),
             (false, "fake-ip.invalid"),
+            (false, "mixed.invalid"),
             (false, "public.invalid"),
             (false, "1.2.3.4"),
             (true, "100.64.0.1"),
@@ -1025,11 +1027,11 @@ mod tests {
             let policy = TrackerPolicy {
                 allow_non_global: policy,
             };
-            if !resolve_trackers_with_resolver(&urls, policy, &resolver)
-                .await
-                .is_empty()
-            {
+            let found = resolve_trackers_with_resolver(&urls, policy, &resolver).await;
+            if let [address] = found[..] {
                 resolved.push((policy.allow_non_global, host));
+                // A refused address does not hide an allowed one after it.
+                assert!(host != "mixed.invalid" || address == "1.2.3.4:80".parse().unwrap());
             }
         }
         resolver.finish_controlled().await;
@@ -1037,6 +1039,7 @@ mod tests {
             resolved,
             [
                 (false, "fake-ip.invalid"),
+                (false, "mixed.invalid"),
                 (false, "public.invalid"),
                 (false, "1.2.3.4"),
                 (true, "100.64.0.1"),

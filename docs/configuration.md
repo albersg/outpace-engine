@@ -371,7 +371,9 @@ Other environment variables parsed by the daemon include:
   the SSRF guard on tracker destinations stays closed for normal use. Opt in only for controlled
   self-hosted or offline/test swarms on a trusted network. Scoped to tracker traffic and the
   peers trackers return: without it, a private, CGNAT, loopback or reserved peer address in a
-  tracker's answer is dropped.
+  tracker's answer is dropped. One exception needs no opt-in: a tracker *name* may resolve to
+  `198.18.0.0/15`, the range that "fake IP" proxies answer lookups from. A tracker URL that
+  spells out such an address, and peers in that range, stay refused.
 - `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` - set to `1` to allow fetching a transport descriptor
   file from a private/LAN/loopback host. Default deny; this relaxes the SSRF guard on the
   transport-file fetch **specifically** (not peer or tracker traffic), and even when enabled it
