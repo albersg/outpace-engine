@@ -826,6 +826,16 @@ async fn a_peer_is_unresponsive_only_after_silence_through_several_timeouts() {
         assert_eq!(unanswered(actor), 3);
         actor.on_message(1, addr(1), chunk_message(0, 0)).await;
         assert_eq!(unanswered(actor), 0);
+
+        // The same chunk again brings nothing new, so it does not clear a later timeout.
+        actor.on_message(1, addr(1), PeerMessage::Unchoke).await;
+        age_requests(actor.continuity, Duration::from_secs(10));
+        sweep(actor, start, timeout * 4).await;
+        assert_eq!(unanswered(actor), 1);
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        assert_eq!(unanswered(actor), 1);
+        actor.on_message(1, addr(1), chunk_message(0, 1)).await;
+        assert_eq!(unanswered(actor), 0);
     })
     .await;
 }
