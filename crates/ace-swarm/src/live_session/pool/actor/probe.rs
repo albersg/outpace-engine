@@ -160,6 +160,7 @@ impl PoolActor<'_> {
             unchoked: self.continuity.active_peers.is_unchoked(id),
             ever_unchoked: self.continuity.active_peers.ever_unchoked(id) || peer.produced_output,
             produced_output: peer.produced_output,
+            unanswered_timeouts: self.continuity.active_peers.consecutive_timeouts(id),
         }
     }
 

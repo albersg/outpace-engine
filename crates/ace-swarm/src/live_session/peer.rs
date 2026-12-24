@@ -31,6 +31,8 @@ pub(super) async fn peer_worker<S>(
     .await;
 }
 
+const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+
 pub(super) async fn peer_worker_with_stats<S>(
     peer_id: u64,
     addr: SocketAddrV4,
@@ -42,8 +44,18 @@ pub(super) async fn peer_worker_with_stats<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let idle = tokio::time::sleep(PEER_IDLE_TIMEOUT);
+    tokio::pin!(idle);
     loop {
         tokio::select! {
+            _ = &mut idle => {
+                let _ = events.send(PeerEvent::Lost {
+                    peer_id,
+                    addr,
+                    reason: PeerLossReason::Read(PeerLossCause::Timeout),
+                }).await;
+                return;
+            }
             command = commands.recv() => {
                 match command {
                     Some(PeerCommand::RequestPiece { piece, chunks_per_piece }) => {
@@ -80,6 +92,7 @@ pub(super) async fn peer_worker_with_stats<S>(
             message = session.read_message() => {
                 match message {
                     Ok(msg) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + PEER_IDLE_TIMEOUT);
                         // Relaxed atomics on this peer's own entry: no lookup, lock or
                         // allocation, and no work for the single pool actor.
                         stats.observe_received(&msg);
@@ -489,4 +502,45 @@ pub(super) async fn connect_pool_with_cancel(
         crate::alog!("[ace] no usable upstreams: {}", stats.summary());
     }
     (Vec::new(), None)
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_peer_times_out_despite_outgoing_live_have() {
+        let (client, server) = tokio::io::duplex(4096);
+        let _server = server;
+        let session = PeerSession::new(client);
+        let (commands, rx) = mpsc::channel(16);
+        let (events, mut event_rx) = mpsc::channel(16);
+        let floor = Arc::new(AtomicU64::new(0));
+        let addr: SocketAddrV4 = "127.0.0.1:1".parse().unwrap();
+        let worker = tokio::spawn(peer_worker(1, addr, session, rx, events, floor));
+
+        let mut lost = None;
+        for _ in 0..160 {
+            let _ = commands.send(PeerCommand::LiveHave(1)).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            if let Ok(event) = event_rx.try_recv() {
+                lost = Some(event);
+                break;
+            }
+        }
+        drop(commands);
+        worker.abort();
+        let _ = worker.await;
+        assert!(
+            matches!(
+                lost,
+                Some(PeerEvent::Lost {
+                    reason: PeerLossReason::Read(PeerLossCause::Timeout),
+                    ..
+                })
+            ),
+            "expected idle timeout despite outgoing LiveHave, got {lost:?}"
+        );
+    }
 }

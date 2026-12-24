@@ -59,6 +59,8 @@ pub struct PeerAssignment {
     pub piece: u64,
 }
 
+pub(crate) const UNANSWERED_TIMEOUT_LIMIT: u32 = 3;
+
 #[derive(Debug, Clone)]
 struct ActivePeer {
     /// The peer's host. Every connection to one host shares a single trusted-head vote
@@ -71,14 +73,23 @@ struct ActivePeer {
     ever_unchoked: bool,
     in_flight: BTreeSet<u64>,
     delivery_ms: u16,
+    consecutive_timeouts: u32,
 }
 
 impl ActivePeer {
+    fn effective_limit(&self, max_in_flight: usize) -> usize {
+        if self.consecutive_timeouts >= UNANSWERED_TIMEOUT_LIMIT {
+            1
+        } else {
+            max_in_flight
+        }
+    }
+
     fn has_request_room(&self, piece: u64, max_in_flight: usize) -> bool {
         self.unchoked
             && self.min_piece <= piece
             && piece <= self.max_piece
-            && self.in_flight.len() < max_in_flight
+            && self.in_flight.len() < self.effective_limit(max_in_flight)
     }
 }
 
@@ -131,6 +142,7 @@ impl ActivePeers {
                 ever_unchoked: false,
                 in_flight: BTreeSet::new(),
                 delivery_ms: 0,
+                consecutive_timeouts: 0,
             },
         );
         if replaced.is_some() && self.holds_top_edge(id) {
@@ -154,6 +166,7 @@ impl ActivePeers {
             return;
         }
         if let Some(peer) = self.peers.get_mut(&id) {
+            peer.consecutive_timeouts = 0;
             if peer.in_flight.contains(&piece) {
                 let sample = elapsed.as_millis().clamp(25, 2_000) as u16;
                 peer.delivery_ms = if peer.delivery_ms == 0 {
@@ -384,14 +397,24 @@ impl ActivePeers {
         head: u64,
         queue_slots: Option<&BTreeMap<u64, usize>>,
     ) -> Vec<PeerAssignment> {
+        let max_in_flight = scheduler.max_in_flight;
         let views = self.peers.iter().map(|(&id, peer)| {
+            let in_flight = if peer.consecutive_timeouts >= UNANSWERED_TIMEOUT_LIMIT {
+                if peer.in_flight.is_empty() {
+                    max_in_flight.saturating_sub(1)
+                } else {
+                    max_in_flight
+                }
+            } else {
+                peer.in_flight.len()
+            };
             (
                 PeerView {
                     id,
                     min_piece: peer.min_piece,
                     max_piece: peer.max_piece,
                     unchoked: peer.unchoked,
-                    in_flight: peer.in_flight.len(),
+                    in_flight,
                 },
                 peer.delivery_ms,
             )
@@ -444,7 +467,7 @@ impl ActivePeers {
                         && peer.unchoked
                         && peer.min_piece <= piece
                         && piece <= peer.max_piece
-                        && peer.in_flight.len() < scheduler.max_in_flight
+                        && peer.in_flight.len() < peer.effective_limit(scheduler.max_in_flight)
                         && !silent.iter().any(|&(_, quiet)| quiet == *id)
                         && slots.is_none_or(|slots| slots.get(id).is_some_and(|&n| n > 0))
                 })
@@ -747,10 +770,17 @@ impl ActivePeers {
     /// A request for `piece` timed out: requeue it, and prefer a covering peer other than
     /// the one still holding its stale slot. Without this, a peer that advertises a piece
     /// but never sends it can win every retry on spare capacity and wedge the cursor.
+    pub fn consecutive_timeouts(&self, id: u64) -> u32 {
+        self.peers
+            .get(&id)
+            .map_or(0, |peer| peer.consecutive_timeouts)
+    }
+
     pub fn reissue(&mut self, scheduler: &mut Scheduler, piece: u64) {
         scheduler.on_drop(piece);
-        for (&id, peer) in &self.peers {
+        for (&id, peer) in &mut self.peers {
             if peer.in_flight.contains(&piece) {
+                peer.consecutive_timeouts = peer.consecutive_timeouts.saturating_add(1);
                 if let Err(at) = self.reissued.binary_search(&(piece, id)) {
                     self.reissued.insert(at, (piece, id));
                 }

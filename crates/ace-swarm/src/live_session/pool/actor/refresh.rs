@@ -85,11 +85,17 @@ pub(super) struct UpstreamView {
     pub(super) ever_unchoked: bool,
     /// The peer has contributed to our contiguous output.
     pub(super) produced_output: bool,
+    /// Consecutive timed-out requests with no completed delivery.
+    pub(super) unanswered_timeouts: u32,
 }
 
 impl UpstreamView {
     pub(super) fn is_choked_zero_output(&self) -> bool {
         !self.ever_unchoked && !self.produced_output
+    }
+
+    pub(super) fn is_unresponsive(&self) -> bool {
+        self.unanswered_timeouts >= crate::scheduler::UNANSWERED_TIMEOUT_LIMIT
     }
 
     pub(super) fn covers(self, freshness: Freshness) -> bool {
@@ -290,7 +296,8 @@ impl UpstreamRefresh {
     fn eligible_victim(&self, now: Instant, floor: u64, peer: &UpstreamView) -> bool {
         let tenure = now.saturating_duration_since(self.tenure_start(peer.id));
         (peer.max_piece < floor && tenure >= MIN_UPSTREAM_TENURE)
-            || (peer.is_choked_zero_output() && tenure >= CHOKED_REPLACE_GRACE)
+            || ((peer.is_choked_zero_output() || peer.is_unresponsive())
+                && tenure >= CHOKED_REPLACE_GRACE)
     }
 
     pub(super) fn victim_lags(
@@ -329,7 +336,7 @@ impl UpstreamRefresh {
             .filter(|peer| self.eligible_victim(now, floor, peer))
             .min_by_key(|peer| {
                 (
-                    !peer.is_choked_zero_output(),
+                    !(peer.is_choked_zero_output() || peer.is_unresponsive()),
                     peer.unchoked,
                     peer.in_flight > 0,
                     peer.max_piece,
@@ -353,7 +360,14 @@ pub(super) fn stalled_victim(peers: &[UpstreamView], inbound: Option<u64>) -> Op
                 .iter()
                 .any(|other| other.id != peer.id && Some(other.id) != inbound)
         })
-        .min_by_key(|peer| (peer.unchoked, peer.max_piece, peer.id))
+        .min_by_key(|peer| {
+            (
+                !peer.is_unresponsive(),
+                peer.unchoked,
+                peer.max_piece,
+                peer.id,
+            )
+        })
         .map(|peer| peer.id)
 }
 
