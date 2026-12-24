@@ -23,7 +23,28 @@ async fn discover_vod_peers(info: &VodInfo, announce_port: u16) -> Vec<SocketAdd
 }
 const RANGE_QUEUE: usize = 64;
 const DOWNLOAD_BATCH: u64 = 64;
+const MAX_RANGE_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RANGE_DOWNLOADS: usize = 2;
+
+fn range_queue_cap(piece_length: u64) -> usize {
+    if piece_length == 0 {
+        return 1;
+    }
+    let by_bytes = usize::try_from(MAX_RANGE_QUEUE_BYTES / piece_length).unwrap_or(RANGE_QUEUE);
+    by_bytes.clamp(1, RANGE_QUEUE)
+}
+
+fn download_batch_cap(piece_length: u64) -> u64 {
+    if piece_length == 0 {
+        return 1;
+    }
+    (MAX_BATCH_BYTES / piece_length).clamp(1, DOWNLOAD_BATCH)
+}
+
+fn prefix_fits(held_bytes: u64, next_piece_bytes: u64) -> bool {
+    held_bytes == 0 || held_bytes.saturating_add(next_piece_bytes) <= MAX_RANGE_QUEUE_BYTES
+}
 
 /// One whole verified piece from the cache, assembled chunk by chunk. `shared_block` is the
 /// peer-facing API and refuses anything over one 16 KiB BitTorrent request, so asking it for a
@@ -77,10 +98,15 @@ async fn cached_prefix(
     end_piece: u64,
 ) -> (Vec<Bytes>, u64) {
     let mut prefix = Vec::new();
+    let mut held_bytes = 0u64;
     let mut p = first_piece;
     while p < end_piece {
+        if !prefix_fits(held_bytes, info.piece_size(p)) {
+            break;
+        }
         match cached_piece(store, info, p).await {
             Some(bytes) => {
+                held_bytes = held_bytes.saturating_add(bytes.len() as u64);
                 prefix.push(bytes);
                 p += 1;
             }
@@ -201,7 +227,7 @@ impl VodContent for AceVodContent {
         let (prefix, download_from) =
             cached_prefix(&self.store.0, &self.info, first_piece, end_piece).await;
 
-        let (tx, rx) = mpsc::channel(RANGE_QUEUE);
+        let (tx, rx) = mpsc::channel(range_queue_cap(piece_length));
         if download_from < end_piece {
             let peers = self.peers().await;
             if self.no_space.load(Ordering::Acquire) {
@@ -487,7 +513,9 @@ impl RangeDownloads {
             {
                 return Some(RangeRead::Cached(bytes));
             } else if active.len() < MAX_RANGE_DOWNLOADS {
-                let mut end = pieces.end.min(pieces.start + DOWNLOAD_BATCH);
+                let mut end = pieces
+                    .end
+                    .min(pieces.start + download_batch_cap(download.info.piece_length));
                 for batch in &*active {
                     if batch.pieces.start > pieces.start {
                         end = end.min(batch.pieces.start);
@@ -663,5 +691,23 @@ mod remember_peers_tests {
         let peer = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 6881);
         remember_peers(&mut slot, &[peer]);
         assert_eq!(slot, Some(vec![peer]));
+    }
+
+    #[test]
+    fn vod_queue_and_batch_caps_bound_bytes_for_large_pieces() {
+        let mib = 1024 * 1024;
+        assert_eq!(range_queue_cap(8 * mib), 2);
+        assert_eq!(download_batch_cap(8 * mib), 2);
+        assert_eq!(range_queue_cap(mib), 16);
+        assert_eq!(download_batch_cap(mib), 16);
+        assert_eq!(range_queue_cap(256 * 1024), 64);
+        assert_eq!(download_batch_cap(256 * 1024), 64);
+        assert_eq!(range_queue_cap(32 * mib), 1);
+        assert_eq!(download_batch_cap(32 * mib), 1);
+        assert_eq!(range_queue_cap(0), 1);
+        assert_eq!(download_batch_cap(0), 1);
+        assert!(prefix_fits(0, 32 * mib));
+        assert!(prefix_fits(8 * mib, 8 * mib));
+        assert!(!prefix_fits(8 * mib, 8 * mib + 1));
     }
 }
