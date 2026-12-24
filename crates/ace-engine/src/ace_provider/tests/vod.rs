@@ -1158,6 +1158,96 @@ async fn long_cached_range_is_served_without_peers() {
     assert_eq!(discoveries.load(Ordering::SeqCst), 0);
 }
 
+/// A fully cached VOD longer than the in-memory prefix: three whole 8 MiB pieces, one more than
+/// the prefix holds, and a short final one. The store has no room beyond the content.
+async fn long_cached_vod() -> (Vec<u8>, AceVodContent) {
+    const CHUNK: u64 = 256 * 1024;
+    const PIECE: u64 = 8 * 1024 * 1024;
+    let (content, info) = make_vod_content(PIECE, CHUNK, 3 * PIECE + CHUNK / 2);
+    let registry = SeedRegistry::new();
+    let store = registry.lease_store(info.infohash, || {
+        PieceStore::new(PIECE, CHUNK, content.len() as u64)
+    });
+    for (index, piece) in content.chunks(PIECE as usize).enumerate() {
+        for (chunk, data) in piece.chunks(CHUNK as usize).enumerate() {
+            PieceStore::shared_try_put_chunk_with_header(
+                &store.0,
+                index as u64,
+                chunk as u16,
+                [0; 8],
+                data,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let vod = AceVodContent {
+        peer_policy: Default::default(),
+        info: Arc::new(info),
+        bootstrap_peers: Vec::new(),
+        announce_peer_port: tokio::sync::watch::channel(None).1,
+        store,
+        peers: Arc::new(tokio::sync::Mutex::new(None)),
+        downloads: Default::default(),
+        no_space: Default::default(),
+        file_preflight: None,
+    };
+    (content, vod)
+}
+
+#[tokio::test]
+async fn long_cached_range_does_not_wait_for_another_ranges_peer_search() {
+    let (content, vod) = long_cached_vod().await;
+    // Another range's search holds the peer list until it ends.
+    let peers = vod.peers.clone();
+    let _searching = peers.lock().await;
+    let source = tokio::time::timeout(
+        Duration::from_secs(3),
+        vod.open_range(0, content.len() as u64 - 1),
+    )
+    .await
+    .expect("a cached range does not wait for a search")
+    .unwrap();
+    assert!(read_all(source).await == content);
+}
+
+/// A cached piece may be evicted before the body reaches it. Configured peers, private or
+/// bootstrap, need no search, so they must still be there to fetch it again.
+#[tokio::test]
+async fn long_cached_range_refetches_an_evicted_piece_from_configured_peers() {
+    for private in [true, false] {
+        let (content, mut vod) = long_cached_vod().await;
+        let info = vod.info.as_ref().clone();
+        let served = Arc::new(AtomicU64::new(0));
+        let addr = spawn_counting_vod_seeder(content.clone(), info.clone(), served.clone()).await;
+        if private {
+            vod.peer_policy =
+                ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some(&addr.to_string()))
+                    .unwrap();
+        } else {
+            vod.bootstrap_peers = vec![addr];
+        }
+        let source = vod.open_range(0, content.len() as u64 - 1).await.unwrap();
+        // The range's task has not run yet. Other pieces push out the three whole ones.
+        {
+            let mut store = vod.store.0.try_lock().unwrap();
+            let data = vec![0; info.chunk_length as usize];
+            let chunks = info.piece_length / info.chunk_length;
+            for n in 0..2 * chunks + 1 {
+                let piece = info.piece_count() + n / chunks;
+                store.put_chunk(piece, (n % chunks) as u16, &data);
+            }
+            assert!(!store.has_piece(2));
+        }
+        let got = tokio::time::timeout(Duration::from_secs(30), read_all(source))
+            .await
+            .expect("the evicted piece is fetched again");
+        assert_eq!(got.len(), content.len(), "private: {private}");
+        assert!(got == content);
+        assert_eq!(served.load(Ordering::SeqCst), info.piece_length);
+    }
+}
+
 /// Bounded synthetic VOD serving benchmark (release mode): cold whole-file download from a
 /// local seeder, then warm whole-file and 1 MiB segment reads served from the piece cache.
 ///   cargo test --release --locked -p ace-engine vod_native_serving_measurement -- --ignored --nocapture

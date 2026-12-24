@@ -255,10 +255,14 @@ impl VodContent for AceVodContent {
             // wait for a search, or fail when that finds nobody. If a piece is evicted before
             // it is read, the download searches for peers then.
             let cached = all_cached(&self.store.0, &self.info, download_from..end_piece).await;
-            let peers = if cached {
-                self.peers.lock().await.clone().unwrap_or_default()
-            } else {
+            let peers = if !cached {
                 self.peers().await
+            } else if self.peer_policy.is_private() {
+                self.peer_policy.endpoints()
+            } else {
+                // Empty without bootstrap peers: the download reads the remembered list itself.
+                // Reading it here could wait for another range's search, which holds its lock.
+                self.bootstrap_peers.clone()
             };
             if self.no_space.load(Ordering::Acquire) {
                 return Err(no_space_mid_download());
