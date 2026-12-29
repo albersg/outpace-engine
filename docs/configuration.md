@@ -150,7 +150,8 @@ Other environment variables parsed by the daemon include:
   below), default `<data_dir>/cache`. Only used when `OUTPACE_CACHE_TYPE=disk`. Startup wipes
   this directory only when it is empty or already contains a regular `.outpace-cache` sentinel
   file (written automatically on first successful disk-cache start). A symlink is not accepted
-  as a sentinel. An unmarked non-empty path is refused rather than deleted.
+  as a sentinel. An unmarked non-empty path is refused rather than deleted. The recent peer
+  hints (`recent-peers-v1`) are put back after the wipe, except in private peer mode.
 - `OUTPACE_VOD_DISK_RESERVE_BYTES` - free space (bytes) a disk-mode VOD start must leave on the
   `OUTPACE_CACHE_DIR` filesystem, default `268435456` (256 MiB). The start needs
   `min(file size, OUTPACE_SEED_STORE_BYTES)` minus bytes already cached, plus the larger of this

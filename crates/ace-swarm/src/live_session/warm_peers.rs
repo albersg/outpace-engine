@@ -647,6 +647,25 @@ fn worker(shared: Arc<Shared>, path: PathBuf) {
     }
 }
 
+/// The hint file in `directory`, to put back with [`restore_hints`] after the directory is wiped.
+/// `None` unless a normal load would accept it.
+pub fn saved_hints(directory: &Path) -> Option<Vec<u8>> {
+    let bytes = secure::Directory::open(&secure::resolve_ancestors(directory))
+        .ok()?
+        .read()
+        .ok()?;
+    parse(&bytes, false).ok()?;
+    Some(bytes)
+}
+
+/// Write back what [`saved_hints`] returned. The hints only save time, so a failure is not an
+/// error: the cache reports it at its next write.
+pub fn restore_hints(directory: &Path, hints: &[u8]) {
+    if let Ok(directory) = secure::Directory::open(&secure::resolve_ancestors(directory)) {
+        let _ = directory.write(hints);
+    }
+}
+
 /// The warm-peer file inside its private directory; I/O hardening lives in
 /// [`crate::private_dir`].
 mod secure {

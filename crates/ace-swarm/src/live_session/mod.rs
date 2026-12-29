@@ -203,7 +203,7 @@ mod reconnect;
 mod solo;
 use reconnect::{referral_allowed, CandidateKind, SessionCandidates};
 pub(crate) mod warm_peers;
-pub use warm_peers::WarmPeerCache;
+pub use warm_peers::{restore_hints, saved_hints, WarmPeerCache};
 pub(super) struct ConnectedUpstream {
     pub(super) session: PeerSession<TcpStream>,
     pub(super) addr: SocketAddrV4,

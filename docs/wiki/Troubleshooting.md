@@ -48,8 +48,8 @@ With Compose, remember that most settings must go in `compose.override.yml`. If 
 ## Slow startup
 
 Outpace keeps recent productive peer hints in its cache directory (`OUTPACE_CACHE_DIR`,
-`<data dir>/cache` by default) to help later starts. With `OUTPACE_CACHE_TYPE=disk` the
-startup cache wipe clears them, so they help only within one run.
+`<data dir>/cache` by default) to help later starts. They expire after 5 minutes. A
+restart within that time can use them, with either `OUTPACE_CACHE_TYPE`.
 On Linux and Android, this works through execute-only parent directories, including
 Android app storage and Termux. Symlinks among the parent directories (such as Android's
 `/data/user/0`, a link to `/data/data` inside each app) are resolved once at startup. The

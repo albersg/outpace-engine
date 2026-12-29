@@ -73,7 +73,7 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_ALLOWED_HOSTS`<br>`http.allowed_hosts` | unset | Extra `Host` names the HTTP API answers. Other public DNS names get `403`. See [Allowed host names](#allowed-host-names). |
 | `OUTPACE_MEDIA_CORS_ORIGINS`<br>`http.media_cors_origins` | unset (off) | Lets pages from the listed origins read media (HLS, TS, VOD) cross-origin. Never JSON or control routes. See [Media CORS for direct video](#media-cors-for-direct-video). |
 | `OUTPACE_DATA_DIR`<br>`engine.data_dir` | platform data dir + `outpace` | Node identity, broadcast signing keys and the key-name seed. |
-| `OUTPACE_CACHE_DIR`<br>`store.cache.dir` | `<data dir>/cache` | Disk cache and recent peer hints. **Wiped at startup** when disk caching is on. |
+| `OUTPACE_CACHE_DIR`<br>`store.cache.dir` | `<data dir>/cache` | Disk cache and recent peer hints. When disk caching is on, **wiped at startup** except for the hints. |
 
 ### Security notes
 
@@ -362,14 +362,15 @@ See [Seeding and Peers](Seeding-and-Peers).
 | --- | --- | --- | --- | --- |
 | `OUTPACE_DATA_DIR`<br>`engine.data_dir` | platform data dir + `outpace` | directory | all | Identity, broadcast state and [last-known-good descriptors](#last-known-good-descriptors). Container: `/var/lib/outpace`. Keep it persistent and private. |
 | `OUTPACE_CACHE_TYPE`<br>`store.cache.type` | `memory` | `memory` or `disk` | all | Where retained pieces for seeding are kept. `disk` saves RAM on small machines. |
-| `OUTPACE_CACHE_DIR`<br>`store.cache.dir` | `<data dir>/cache` | directory | all | Disk cache root, used only with `disk`. Wiped at startup. It may be inside the data directory, but it must not be the data directory, contain it, or sit inside `<data dir>/descriptors`. A cache you kept under `descriptors/` must move elsewhere before you upgrade. |
+| `OUTPACE_CACHE_DIR`<br>`store.cache.dir` | `<data dir>/cache` | directory | all | Disk cache root for `disk`, and recent peer hints with either type. With `disk`, wiped at startup except for the hints. It may be inside the data directory, but it must not be the data directory, contain it, or sit inside `<data dir>/descriptors`. A cache you kept under `descriptors/` must move elsewhere before you upgrade. |
 | `OUTPACE_SEED_STORE_BYTES`<br>`store.seed.max_bytes` | `134217728` (128 MiB) | bytes | all | Ceiling on retained pieces **per stream** (not a total). In memory mode it is capped per platform (about 512 MiB on 32-bit, 8 GiB on 64-bit). It must hold at least one full piece of every broadcast you run. |
 | `OUTPACE_SEED_RETENTION_SECS`<br>`store.seed.retention_secs` | `45` | seconds, `0` = byte cap only | all | For live streams, keep only about this many seconds of recent pieces, so memory follows the bitrate instead of filling the byte cap. VOD always uses the byte cap. |
 | `OUTPACE_VOD_DISK_RESERVE_BYTES`<br>`store.vod_disk_reserve_bytes` | `268435456` (256 MiB) | bytes, `0` = 5% margin only | 1.2.0 | Free space a VOD download must leave on the cache filesystem with `disk`. See [VOD free-space check](#vod-free-space-check). |
 
 ### How the disk cache wipe works
 
-Disk-cache contents are throwaway live data and are never reused after a restart. To avoid
+Disk-cache contents are throwaway live data and are never reused after a restart. Only the
+[recent peer hints](Troubleshooting#slow-startup) are kept, except in private peer mode. To avoid
 deleting the wrong directory, Outpace only wipes a cache directory that is empty or contains a
 regular file named `.outpace-cache`. It writes that file itself the first time it uses an empty
 directory. If you point `OUTPACE_CACHE_DIR` at a non-empty directory without that file, startup

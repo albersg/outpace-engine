@@ -1139,10 +1139,16 @@ pub async fn build_runtime(
     // Fail fast on a misconfigured disk cache, and start from a clean slate: wipe the cache root
     // so per-infohash dirs orphaned by a hard crash (no `Drop` ran) don't survive a restart. The
     // cache is ephemeral (piece data goes stale; broadcasts rebuild theirs from live ingest), so
-    // wiping a dedicated cache is safe. An unmarked operator path is not wiped.
+    // wiping a dedicated cache is safe. An unmarked operator path is not wiped. The recent peer
+    // hints are put back: they expire on their own and shorten the first start after a restart.
     if config.cache_type == CacheType::Disk {
+        let mut hints = None;
         if config.cache_dir.exists() {
             ensure_disk_cache_is_dedicated(&config.cache_dir)?;
+            // Private peer mode keeps no hints, not even those of an earlier public run.
+            if !config.peer_policy.is_private() {
+                hints = ace_swarm::live_session::saved_hints(&config.cache_dir);
+            }
             std::fs::remove_dir_all(&config.cache_dir).map_err(|e| {
                 format!(
                     "cannot clear OUTPACE_CACHE_DIR {}: {e}",
@@ -1157,6 +1163,9 @@ pub async fn build_runtime(
             )
         })?;
         mark_disk_cache_dir(&config.cache_dir)?;
+        if let Some(hints) = hints {
+            ace_swarm::live_session::restore_hints(&config.cache_dir, &hints);
+        }
     }
 
     // Register enabled providers. Only "ace" exists today; the registry is the path for more.

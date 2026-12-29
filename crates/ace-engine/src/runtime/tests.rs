@@ -1697,6 +1697,62 @@ async fn disk_cache_with_sentinel_still_wipes_leftover_files() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn disk_cache_wipe_keeps_the_recent_peer_hints_of_public_mode_only() {
+    use std::os::unix::fs::PermissionsExt;
+    for private in [false, true] {
+        let root = crate::test_dir::TestDir::absent("cache-hints");
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join(DISK_CACHE_SENTINEL), b"").unwrap();
+        let set_mode = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(&cache_dir, 0o700);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let saved = format!(
+            "OUTPACE-WARM-1\n{} {now} D 1.2.3.4 23456\n",
+            "00".repeat(20)
+        );
+        let hints = cache_dir.join("recent-peers-v1");
+        std::fs::write(&hints, &saved).unwrap();
+        set_mode(&hints, 0o600);
+        let pieces = cache_dir.join("pieces");
+        std::fs::create_dir(&pieces).unwrap();
+        std::fs::write(pieces.join("0"), b"stale").unwrap();
+
+        let mut config = Config {
+            data_dir,
+            cache_type: CacheType::Disk,
+            cache_dir: cache_dir.clone(),
+            enable_inbound: false,
+            ..Config::default()
+        };
+        if private {
+            config.peer_policy =
+                ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some("127.0.0.1:1234"))
+                    .unwrap();
+        }
+        build_runtime(config, vec![]).await.unwrap();
+        assert!(!pieces.exists(), "stale pieces must still be cleared");
+        let mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode();
+        if !private && mode & 0o022 != 0 {
+            continue; // A umask that lets others write here: no hints are stored, as always.
+        }
+        assert_eq!(
+            std::fs::read_to_string(&hints).ok(),
+            (!private).then_some(saved),
+            "private={private}"
+        );
+    }
+}
+
 #[test]
 fn simulated_32_bit_memory_cache_enforces_conservative_boundary() {
     let object_limit = i32::MAX as u64;

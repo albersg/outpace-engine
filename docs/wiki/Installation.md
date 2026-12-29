@@ -518,7 +518,7 @@ USER outpace
 | `identity.seed` | This node's stable peer identity. | Yes |
 | `broadcasts/` | Signing keys and piece reservations of your [broadcasts](Broadcasting). These files are private keys. | Yes, and protect them |
 | `acestream-device-id` | The stable device id, only with [engine camouflage](Engine-Camouflage) on. | Optional |
-| `cache/` | Recent peer hints, and the disk piece cache when enabled. Wiped on start with the disk cache. | No |
+| `cache/` | Recent peer hints, and the disk piece cache when enabled. With the disk cache, wiped on start except for the hints. | No |
 
 The default is the platform data directory plus `outpace`: `~/.local/share/outpace` on Linux and the BSDs,
 `~/Library/Application Support/outpace` on macOS, and `%APPDATA%\outpace` on Windows. In the
